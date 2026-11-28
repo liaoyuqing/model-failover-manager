@@ -3356,11 +3356,25 @@ ok('㊸ 监听在 0.0.0.0 并给出可复制的 baseUrl 与局域网地址',
   && String(lanOn?.baseUrl ?? '').endsWith('/v1'),
   JSON.stringify({ bindHost: lanOn?.bindHost, baseUrl: lanOn?.baseUrl, addresses: lanOn?.addresses }))
 
-const lanCall = (method, path, body) => new Promise((resolve, reject) => {
+// 访问令牌：开网关时自动生成、落在 lan-token.txt 里，界面通过
+// GET /lan-gateway/token 取。这里按界面同一条路取，绝不假设某个固定值。
+const lanTokenRes = await api('GET', '/lan-gateway/token')
+const lanToken = typeof lanTokenRes.body?.token === 'string' ? lanTokenRes.body.token : ''
+ok('㊸ 开关打开后就能取到访问令牌（界面靠它复制给客户端）',
+  lanToken.length >= 32 && lanTokenRes.body?.authRequired === true,
+  JSON.stringify({ len: lanToken.length, authRequired: lanTokenRes.body?.authRequired }))
+ok('㊸ /status 只说「有令牌」，不回传令牌本身（它每 3 秒轮询一次）',
+  lanOn?.authRequired === true && lanOn?.tokenConfigured === true && !JSON.stringify(lanOn ?? {}).includes(lanToken.slice(0, 16)),
+  JSON.stringify({ authRequired: lanOn?.authRequired, tokenConfigured: lanOn?.tokenConfigured }))
+
+const lanCall = (method, path, body, options = {}) => new Promise((resolve, reject) => {
   const payload = body === undefined ? null : JSON.stringify(body)
+  const headers = payload === null ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }
+  // 默认带上正确的令牌：下面各段测的是路由与方言，鉴权本身另有专项断言。
+  if (options.token !== null) headers.authorization = 'Bearer ' + (options.token ?? lanToken)
+  if (options.origin !== undefined) headers.origin = options.origin
   const req = httpRequest({
-    host: '127.0.0.1', port: lanPort, path, method,
-    headers: payload === null ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+    host: '127.0.0.1', port: lanPort, path, method, headers,
   }, (res) => {
     const chunks = []
     res.on('data', (chunk) => chunks.push(chunk))
@@ -3371,6 +3385,44 @@ const lanCall = (method, path, body) => new Promise((resolve, reject) => {
   req.end()
 })
 const lanChat = (body) => lanCall('POST', '/v1/chat/completions', body)
+
+// 鉴权与跨站：这四组断言就是「端口监听 0.0.0.0 也不裸奔」这条承诺的验收线。
+// 顺序放在路由测试之前，后面的调用全部默认带正确令牌。
+{
+  const noToken = await lanCall('GET', '/v1/models', undefined, { token: null })
+  ok('㊸ 不带令牌一律 401（端口监听 0.0.0.0，这是唯一凭据）',
+    noToken.status === 401 && noToken.text.includes('unauthorized'), String(noToken.status))
+  const badToken = await lanCall('GET', '/v1/models', undefined, { token: 'definitely-not-it' })
+  ok('㊸ 令牌不对同样 401（错令牌与没带令牌一个待遇）',
+    badToken.status === 401, String(badToken.status))
+  const xKey = await lanCall('GET', '/v1/models', undefined, { token: null })
+  const xKeyAllowed = await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: '127.0.0.1', port: lanPort, path: '/v1/models', method: 'GET', headers: { 'x-api-key': lanToken },
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, acao: res.headers['access-control-allow-origin'] ?? null }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  ok('㊸ x-api-key 也能带令牌（不同客户端的习惯），且默认不回任何 CORS 头',
+    xKeyAllowed.status === 200 && xKeyAllowed.acao === null && noToken.headers?.['access-control-allow-origin'] === undefined,
+    JSON.stringify({ status: xKeyAllowed.status, acao: xKeyAllowed.acao, xKey: xKey.status }))
+  const health = await lanCall('GET', '/healthz', undefined, { token: null })
+  ok('㊸ /healthz 不需要令牌，但只回 ok 与 build（不泄露分组名）',
+    health.status === 200 && health.text.includes('"build"') && !health.text.includes('lan-a'),
+    health.text.slice(0, 100))
+  const preflight = await lanCall('OPTIONS', '/v1/models', undefined, { token: null, origin: 'http://evil.example' })
+  ok('㊸ CORS 预检放行（浏览器预检之后才带 Authorization），但仍不回 ACAO',
+    preflight.status === 204 && preflight.headers?.['access-control-allow-origin'] === undefined,
+    JSON.stringify({ status: preflight.status, acao: preflight.headers?.['access-control-allow-origin'] ?? null }))
+  const crossOrigin = await lanCall('GET', '/v1/models', undefined, { origin: 'http://evil.example' })
+  ok('㊸ 跨站请求拿不到 ACAO：浏览器里打开的任意网页读不到响应',
+    crossOrigin.status === 200 && crossOrigin.headers?.['access-control-allow-origin'] === undefined,
+    JSON.stringify({ status: crossOrigin.status, acao: crossOrigin.headers?.['access-control-allow-origin'] ?? null }))
+}
 
 // 假 llm：按模型决定这段流怎么走。走的是 host 里 llm/stream 那条链路，
 // 所以并发闸门、失败记账、采样判定与界面会话完全同一套。
@@ -3718,6 +3770,20 @@ ok('㊸ 关掉总开关即停止监听（端口不再响应，无需重启宿主
   offRes.body?.lanGateway?.running === false && refused,
   JSON.stringify({ running: offRes.body?.lanGateway?.running, refused }))
 
+// ⑥' 重置令牌：旧令牌当场失效，在跑的网关热替换同一套接字（无需重启插件）
+{
+  const backOn = await api('POST', '/lan-gateway', { enabled: true, port: lanPort })
+  const wasOn = backOn.body?.lanGateway?.running === true
+  const reset = await api('POST', '/lan-gateway/token', {})
+  const fresh = typeof reset.body?.token === 'string' ? reset.body.token : ''
+  const oldStill = await lanCall('GET', '/v1/models', undefined, { token: lanToken })
+  const freshWorks = await lanCall('GET', '/v1/models', undefined, { token: fresh })
+  ok('㊸ 重置令牌后旧令牌立刻 401、新令牌可用（在跑的网关热替换同一套接字）',
+    wasOn && fresh !== '' && fresh !== lanToken && oldStill.status === 401 && freshWorks.status === 200,
+    JSON.stringify({ wasOn, len: fresh.length, old: oldStill.status, fresh: freshWorks.status }))
+  await api('POST', '/lan-gateway', { enabled: false })
+}
+
 // ⑦ 热替换必须换掉**请求处理函数**，不只是运行时回调 ─────────────────────────
 // 端口上的监听器是在「上一条目那一版模块」里创建时闭包住 handleRequest 的。
 // Loader 重建条目、重新 import 新 lan-gateway.mjs 后，若只把 runtime 换掉，
@@ -3745,10 +3811,10 @@ ok('㊸ 关掉总开关即停止监听（端口不再响应，无需重启宿主
   }
   const quietLogger = { info() {}, warn() {} }
   const gwA = await (await import(pathToFileURL(join(hotDir, 'v1.mjs')).href))
-    .startLanGateway({ port: 0, logger: quietLogger, runtime: hotRuntime })
+    .startLanGateway({ port: 0, logger: quietLogger, runtime: hotRuntime, token: 'hotswap-token' })
   const hotPort = gwA.status().port
   const gwB = await (await import(pathToFileURL(join(hotDir, 'v2.mjs')).href))
-    .startLanGateway({ port: hotPort, logger: quietLogger, runtime: hotRuntime })
+    .startLanGateway({ port: hotPort, logger: quietLogger, runtime: hotRuntime, token: 'hotswap-token' })
   // 这里不能用 lanCall：它指向的是上面已被关掉的那条临时网关，端口早就没人听了。
   const hotHealth = await new Promise((resolve) => {
     const probe = httpRequest({ host: '127.0.0.1', port: hotPort, path: '/healthz', method: 'GET' }, (res) => {

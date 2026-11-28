@@ -264,6 +264,34 @@ window.__ModuleLoader__.load({
       duration: { flex: 'none', fontSize: '11px', opacity: 0.7, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
     }
 
+    /* -------------------------------------------------------- pulse style -- */
+    /** 运行中子代理圆点的呼吸动画名与挂载的样式节点 id。 */
+    var PULSE_ANIMATION = 'dshSubagentPruneBreath'
+    var PULSE_STYLE_ID = 'dsh-subagent-prune-pulse'
+
+    /**
+     * 注入运行中圆点的呼吸动画规则。
+     * 内联样式无法承载 @keyframes，这里只写一次样式节点；重复调用由 id 幂等。
+     */
+    function injectPulseStyle() {
+      if (typeof document === 'undefined' || document.getElementById(PULSE_STYLE_ID)) return
+      var style = document.createElement('style')
+      style.id = PULSE_STYLE_ID
+      style.textContent = [
+        '@keyframes ' + PULSE_ANIMATION + ' {',
+        '  0%, 100% { opacity: 1; transform: scale(1); }',
+        '  50% { opacity: 0.45; transform: scale(0.78); }',
+        '}',
+        '.dsh-subagent-prune-dot-running {',
+        '  animation: ' + PULSE_ANIMATION + ' 2s ease-in-out infinite;',
+        '}',
+        '@media (prefers-reduced-motion: reduce) {',
+        '  .dsh-subagent-prune-dot-running { animation: none; }',
+        '}',
+      ].join('\n')
+      ;(document.head || document.documentElement).appendChild(style)
+    }
+
     /**
      * 接管后的「子智能体」分栏：仍是那棵树，只是每行多一个删除按钮、标题旁多一个清空按钮。
      */
@@ -373,6 +401,7 @@ window.__ModuleLoader__.load({
         },
           React.createElement('span', {
             key: 'dot',
+            className: row.running ? 'dsh-subagent-prune-dot-running' : undefined,
             style: Object.assign({}, S.dot, {
               background: row.running ? '#57ab5a' : 'var(--dsw-alias-label-tertiary, rgba(127,127,127,.45))',
             }),
@@ -431,6 +460,7 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------- register -- */
     function apply(ctx) {
+      injectPulseStyle()
       if (React === null) return
       loadState()
 

@@ -17,15 +17,21 @@
  *     与 POST /v1/responses（Responses）。请求怎么读进来、响应怎么写出去各写一份，
  *     候选挑选、静默切换、失败记账只有一份——同一个分组在两条接口上必须给出
  *     一致的可用性，否则「换个接口就能用」会变成排障时的假线索。
+ *  5. 一律要访问令牌：`Authorization: Bearer <token>`（也认 `x-api-key`）。令牌由
+ *     宿主生成、存在本机，界面上可复制与重置；没有或不对一律 401。它与「监听
+ *     0.0.0.0」配套——端口被同网段的别人扫到，没有令牌也调不动。
  *
  * 监听 0.0.0.0：宿主的 webServer 只绑回环（dsh web 明确拒绝 --host 0.0.0.0），
- * 局域网转发必须自己开端口。服务不做鉴权（用户明确选择内网直用），因此这里
- * 只承诺「能连上就能调」，隔离靠防火墙与内网。
+ * 局域网转发必须自己开端口。
+ *
+ * 跨站请求默认不开放：不返回任何 CORS 头，随便打开一个网页也就读不到响应
+ * （命令行与桌面客户端不受影响，它们不需要 CORS）。确需浏览器网页调用时由用户
+ * 在 config 里显式写出允许的来源（`lanCorsOrigin`），那时才回 CORS 头。
  */
 
 import { createServer } from 'node:http'
 import { networkInterfaces } from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 
 /** 跨重载复用同一个监听套接字与统计：Loader 重建条目时旧实例先 dispose，但端口
  *  尚在 TIME_WAIT 或旧实例还没关完时，新实例直接接管同一个 server 比重新 listen 稳。 */
@@ -37,7 +43,7 @@ const MAX_ATTEMPTS = 8
 /** /status 里保留的最近请求条数。 */
 const RECENT_LIMIT = 20
 /** 本文件的构建号：/healthz 回传它，用来确认端口上跑的到底是哪一版实现。 */
-export const GATEWAY_VERSION = '7'
+export const GATEWAY_VERSION = '8'
 
 /**
  * 启动（或接管）局域网转发服务。
@@ -46,9 +52,11 @@ export const GATEWAY_VERSION = '7'
  * @param {number} options.port - 监听端口（1..65535）。
  * @param {object} options.logger - 宿主的 ctx.logger（info/warn）。
  * @param {object} options.runtime - host.mjs 注入的路由回调，见文件头。
+ * @param {string} options.token - 必填的访问令牌；空串表示拒绝一切请求（配置错误时宁可锁死也不裸奔）。
+ * @param {string|null} [options.corsOrigin] - 允许的跨站来源；null/缺省表示不发 CORS 头。
  * @returns {Promise<{status: () => object, stop: () => Promise<void>}>} 句柄。
  */
-export async function startLanGateway({ port, logger, runtime }) {
+export async function startLanGateway({ port, logger, runtime, token, corsOrigin = null }) {
   const previous = globalThis[STATE_KEY]
   if (previous !== undefined) {
     if (previous.port === port && previous.server !== null) {
@@ -58,8 +66,10 @@ export async function startLanGateway({ port, logger, runtime }) {
       // 构建号也提了，端口上却还是旧路由表（实测：热替换后 POST /v1/responses 仍 404）。
       previous.runtime = runtime
       previous.logger = logger
+      previous.token = typeof token === 'string' ? token : ''
+      previous.corsOrigin = typeof corsOrigin === 'string' && corsOrigin ? corsOrigin : null
       previous.handler = handleRequest
-      logger.info('[model-failover] 局域网转发已热替换实现（继续复用 0.0.0.0:' + port + '）')
+      logger.info('[model-failover] 局域网转发已热替换实现（继续复用 0.0.0.0:' + port + '，令牌与 CORS 设置同步更新）')
       return { status: () => snapshot(previous), stop: previous.stop }
     }
     await previous.stop()
@@ -69,6 +79,10 @@ export async function startLanGateway({ port, logger, runtime }) {
     port,
     runtime,
     logger,
+    /** 必填的访问令牌；空串 = 拒绝一切请求。 */
+    token: typeof token === 'string' ? token : '',
+    /** 允许的跨站来源；null = 不发 CORS 头。 */
+    corsOrigin: typeof corsOrigin === 'string' && corsOrigin ? corsOrigin : null,
     startedAt: Date.now(),
     lastError: null,
     stats: {
@@ -165,6 +179,11 @@ function snapshot(handle) {
     bindHost: '0.0.0.0',
     baseUrl: 'http://' + (localAddresses()[0] ?? '127.0.0.1') + ':' + handle.port + '/v1',
     addresses: localAddresses().map(ip => 'http://' + ip + ':' + handle.port + '/v1'),
+    // 令牌本身不随 /status 回传（界面另走宿主鉴权后的 /lan-gateway/token）；
+    // 这里只承诺「有令牌」还是「配置错误以至于拒绝一切请求」。
+    authRequired: true,
+    tokenConfigured: handle.token !== '',
+    corsOrigin: handle.corsOrigin,
     startedAt: handle.startedAt,
     lastError: handle.lastError,
     routes: typeof handle.runtime.describeRoutes === 'function' ? handle.runtime.describeRoutes() : [],
@@ -203,11 +222,79 @@ function localAddresses() {
  * @param {object} handle - 内部状态。
  * @returns {Promise<void>} 响应写完即 resolve。
  */
-async function handleRequest(req, res, handle) {
-  res.setHeader('access-control-allow-origin', '*')
-  res.setHeader('access-control-allow-headers', 'authorization, content-type')
+/**
+ * 只在用户显式配置了允许来源时回 CORS 头。
+ *
+ * 默认一个头都不发：浏览器里随便打开的一个网页因此既带不出凭据，也读不到响应体，
+ * 这正是审核要求的「不许任意网页直接调用」。命令行与桌面客户端不需要 CORS，
+ * 不受影响。
+ *
+ * @param {import('node:http').IncomingMessage} req - 原始请求。
+ * @param {import('node:http').ServerResponse} res - 原始响应。
+ * @param {object} handle - 内部状态。
+ * @returns {void}
+ */
+function applyCors(req, res, handle) {
+  const origin = handle.corsOrigin
+  if (typeof origin !== 'string' || origin === '') return
+  const requestOrigin = req.headers.origin
+  // 配了具体来源就只回给它；配成 * 时才回通配（那是用户明确要求对公网网页开放）。
+  if (origin !== '*' && typeof requestOrigin === 'string' && requestOrigin !== origin) return
+  res.setHeader('access-control-allow-origin', origin === '*' ? '*' : origin)
+  if (origin !== '*') res.setHeader('vary', 'origin')
+  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key')
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
-  if (req.method === 'OPTIONS') { res.statusCode = 204; res.end(); return }
+  res.setHeader('access-control-max-age', '600')
+}
+
+/**
+ * 判断请求是否带了正确的访问令牌。
+ *
+ * 认三种写法，覆盖各家客户端的习惯：`Authorization: Bearer <token>`、
+ * `x-api-key: <token>`、`?api_key=<token>`（最后一种会被记进日志，仅作兜底）。
+ * 令牌为空串（宿主持久化失败等异常）时一律不放行——宁可端口锁死也不裸奔。
+ *
+ * @param {import('node:http').IncomingMessage} req - 原始请求。
+ * @param {object} handle - 内部状态。
+ * @returns {boolean} 令牌正确为 true。
+ */
+function isAuthorized(req, handle) {
+  const expected = typeof handle.token === 'string' ? handle.token : ''
+  if (expected === '') return false
+  const fromHeader = readToken(req)
+  if (fromHeader === null) return false
+  const a = Buffer.from(fromHeader)
+  const b = Buffer.from(expected)
+  // timingSafeEqual 要求等长，长度不同直接判否（长度本身不是秘密）。
+  if (a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+/**
+ * 从请求里取出待校验的令牌。
+ * @param {import('node:http').IncomingMessage} req - 原始请求。
+ * @returns {string|null} 令牌，取不到为 null。
+ */
+function readToken(req) {
+  const auth = req.headers.authorization
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim())
+    if (match !== null) return match[1].trim()
+  }
+  const apiKey = req.headers['x-api-key']
+  if (typeof apiKey === 'string' && apiKey.trim() !== '') return apiKey.trim()
+  try {
+    const url = new URL(req.url || '/', 'http://lan.local')
+    const query = url.searchParams.get('api_key')
+    if (typeof query === 'string' && query.trim() !== '') return query.trim()
+  } catch {} // 坏 URL 由 handleRequest 统一回 400
+  return null
+}
+
+async function handleRequest(req, res, handle) {
+  // CORS 只在用户显式配置了来源时才回；默认一个头都不发，浏览器里的任意网页
+  // 因此既发不出带凭据的读请求，也读不到响应。
+  applyCors(req, res, handle)
 
   let url
   try { url = new URL(req.url || '/', 'http://lan.local') } catch {
@@ -215,6 +302,20 @@ async function handleRequest(req, res, handle) {
     return
   }
   const path = url.pathname.replace(/\/+$/, '') || '/'
+
+  // 预检不鉴权：浏览器要在预检之后才会带上 Authorization，这里拒绝它反而没法用。
+  if (req.method === 'OPTIONS') { res.statusCode = 204; res.end(); return }
+
+  // /healthz 只回存活与构建号，不带路由清单——它是不鉴权的，不该泄露分组名。
+  if (path === '/healthz') {
+    sendJson(res, 200, { ok: true, service: 'model-failover-manager LAN gateway', build: GATEWAY_VERSION })
+    return
+  }
+
+  if (!isAuthorized(req, handle)) {
+    sendError(res, 401, '缺少或错误的访问令牌：请在 Authorization 头写 Bearer <令牌>，令牌在 DSH 的「模型故障转移 → 局域网」页签里复制', 'invalid_request_error', 'unauthorized')
+    return
+  }
 
   if (path === '/v1/models' && req.method === 'GET') { sendJson(res, 200, modelsPayload(handle)); return }
   if ((path === '/v1/chat/completions' || path === '/chat/completions') && req.method === 'POST') {
@@ -230,7 +331,8 @@ async function handleRequest(req, res, handle) {
     sendError(res, 404, '本网关不保存响应历史（store 恒为 false），不能按 id 取回：请把完整对话放进 input 重新请求', 'invalid_request_error', 'not_found')
     return
   }
-  if (path === '/healthz' || path === '/' || path === '/v1') {
+  // 根路径给发现信息：已过鉴权，可以带上分组清单，方便手动 curl 探活。
+  if (path === '/' || path === '/v1') {
     sendJson(res, 200, { ok: true, service: 'model-failover-manager LAN gateway', build: GATEWAY_VERSION, routes: handle.runtime.describeRoutes() })
     return
   }

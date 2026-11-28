@@ -18,7 +18,7 @@
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 dsh-llm-error-retry 自己的配置页：规则、首字超时、Retry-After 上限、最大续写，保存即生效 |
 | **免费渠道** | Providers Hub / Our Free Model / CodeArts / WorkBuddy / Trae / Qoder 六个能直接补免费模型的插件，带 GitHub 地址（一键复制）与一键安装；Providers Hub 排第一张 |
-| **局域网** | 把分组以 OpenAI 兼容接口开放给局域网：`model` 字段填路由名，总开关加每组开关，失败仍在服务端静默切换；`/v1/chat/completions` 与 `/v1/responses` 两种方言都认 |
+| **局域网** | 把分组以 OpenAI 兼容接口开放给局域网：`model` 字段填路由名，总开关加每组开关，失败仍在服务端静默切换；`/v1/chat/completions` 与 `/v1/responses` 两种方言都认。**默认关闭，只能由你手动打开**；打开后该端口监听 `0.0.0.0`，同网段设备都能连，所以**每个请求都必须带 Bearer 令牌**（首次开启自动生成，页签里可复制与重置），且**默认不返回任何 CORS 头**（浏览器里打开的任何网页都调不动它，除非你在 config 里显式写明 `lanCorsOrigin`） |
 
 ![路由分组页签](preview-routing-groups.png)
 

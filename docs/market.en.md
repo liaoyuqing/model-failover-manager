@@ -20,7 +20,7 @@ Seven tabs, ordered the way you actually triage:
 | **Failed models** | Today's exhausted models with the latest failure reason; restore one or all. |
 | **Error retry** | dsh-llm-error-retry's own configuration page: rules, first-token timeout, Retry-After cap, max continuations. Saving applies immediately. |
 | **Free channels** | Six plugins that add free models — Our Free Model / CodeArts / WorkBuddy / Trae / Qoder / Providers Hub — with a copyable GitHub address and one-click install; Our Free Model comes first and Providers Hub last. |
-| **LAN** | Publishes routing groups over an OpenAI-compatible API for the local network: the `model` field is the route name, a total switch plus per-group switches decide what is exposed, and failures still fail over silently on the server. Both `/v1/chat/completions` and `/v1/responses` are served from the same failover loop. |
+| **LAN** | Publishes routing groups over an OpenAI-compatible API for the local network: the `model` field is the route name, a total switch plus per-group switches decide what is exposed, and failures still fail over silently on the server. Both `/v1/chat/completions` and `/v1/responses` are served from the same failover loop. **Off by default and only ever enabled by you**; once on, the port listens on `0.0.0.0` and any device on the network can reach it, so **every request must carry a Bearer token** (generated on first enable, shown, copied and reset in the tab) and **no CORS header is sent by default** — a page opened in a browser cannot call it unless config's `lanCorsOrigin` explicitly names its origin. |
 
 ![Routing groups tab](preview-routing-groups.png)
 

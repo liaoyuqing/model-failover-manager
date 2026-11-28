@@ -68,7 +68,7 @@
  *   （不至于让只配了 qoder 的分组变成无模型可用）；
  * - 失败时把结论写进 /status.compressionGuard，并给一行可执行的「修法」。
  */
-import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -107,7 +107,7 @@ const TRAE_SHIM_PROVIDERS = new Set(['trae', 'trae-enterprise', 'trae-global'])
 // 和两个 shim 一样用带构建号的动态 import：改网关后重载插件就能换上新代码。
 const LAN_GATEWAY_MODULE = './lan-gateway.mjs'
 /** 构建号：改动 lan-gateway.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
-const LAN_GATEWAY_BUILD = '7'
+const LAN_GATEWAY_BUILD = '8'
 
 export const name = 'model-failover-manager'
 export const inject = ['timer']
@@ -131,7 +131,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v134' // 免费渠道卡片顺序与认领顺序分开：FREE_CHANNEL_LEAD_ID 决定谁排第一张
+const HOST_VERSION = 'v135' // 局域网网关改必选 Bearer 令牌 + 默认不发 CORS 头
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -573,6 +573,13 @@ export function apply(ctx, config = {}) {
   if (lanPortRaw !== undefined && lanGatewayConfigPort !== lanPortRaw) {
     ctx.logger.warn(`[model-failover] config.lanGatewayPort=${JSON.stringify(lanPortRaw)} 非法（需 1..65535 整数），回退 47021`)
   }
+  // 局域网网关的 CORS：默认 null = 一个 CORS 头都不回，浏览器里任意网页读不到响应。
+  // 只有用户显式写出允许来源（或 '*' 明确要求对公网网页开放）时才回 CORS 头。
+  const lanCorsRaw = config.lanCorsOrigin
+  const lanCorsOrigin = typeof lanCorsRaw === 'string' && lanCorsRaw.trim() ? lanCorsRaw.trim() : null
+  if (lanCorsRaw !== undefined && lanCorsRaw !== null && (typeof lanCorsRaw !== 'string' || !lanCorsRaw.trim())) {
+    ctx.logger.warn(`[model-failover] config.lanCorsOrigin=${JSON.stringify(lanCorsRaw)} 非法（需非空字符串，例如 http://localhost:3000），已按「不发 CORS 头」处理`)
+  }
   // 网关发 system 提示时，哪些 provider 只认用户轮（见 DEFAULT_SYSTEM_AS_USER_PROVIDERS）。
   // 写裸 id：候选在注册表里叫 ofm-qoder / cq-qoder，判据会先剥前缀再比。
   const systemAsUserRaw = config.lanSystemAsUserProviders
@@ -669,6 +676,11 @@ export function apply(ctx, config = {}) {
   const settingsFile = join(dataDir, 'settings.json')
   const bindingsFile = join(dataDir, 'session-bindings.json')
   const modelConcurrencyFile = join(dataDir, 'model-concurrency.json')
+  /**
+   * 局域网网关的访问令牌。存成独立文件而不是 settings.json：settings 会被界面整体
+   * 回写，令牌混在里面既容易被误删，也会在于日志/导出里泄露。
+   */
+  const lanTokenFile = join(dataDir, 'lan-token.txt')
 
   /**
    * 按模型的并发上限覆盖：`"provider/model" -> 正整数`。
@@ -789,6 +801,47 @@ export function apply(ctx, config = {}) {
     try { if (!existsSync(path)) return fallback; return JSON.parse(readFileSync(path, 'utf8')) } catch { return fallback }
   }
   function writeJson(path, data) { writeFileSync(path, JSON.stringify(data, null, 2), 'utf8') }
+
+  /** 生成一枚新令牌：32 字节随机数的十六进制，肉眼看得出长度、复制后不必转义。 */
+  function newLanToken() { return randomBytes(32).toString('hex') }
+
+  /**
+   * 读令牌，没有就现生成一枚并落盘（0600）。
+   *
+   * 「升级后自动可用」靠的就是这一步：老部署的 settings.json 里 lanEnabled 已经是
+   * true，升级前没有令牌文件，这里补一枚，界面刷新即可看到并复制，用户不必先关再开。
+   *
+   * @returns {string} 令牌；写盘失败返回刚生成的值（本次进程内仍可用）。
+   */
+  function ensureLanToken() {
+    try {
+      const existing = readFileSync(lanTokenFile, 'utf8').trim()
+      if (existing !== '') return existing
+    } catch {} // 文件不存在 = 首次启用，走下面的生成路径
+    const token = newLanToken()
+    try {
+      writeFileSync(lanTokenFile, token + '\n', { encoding: 'utf8', mode: 0o600 })
+    } catch (err) {
+      ctx.logger.warn('[model-failover] 局域网访问令牌写盘失败（本次进程内仍生效，重启会换新的）：' + String(err && err.message ? err.message : err))
+    }
+    ctx.logger.info('[model-failover] 局域网转发：已生成新的访问令牌（界面的「局域网」页签可复制）')
+    return token
+  }
+
+  /**
+   * 重置令牌并立刻让在跑的网关认新值（旧令牌立即失效）。
+   * @returns {string} 新令牌。
+   */
+  function resetLanToken() {
+    const token = newLanToken()
+    try {
+      writeFileSync(lanTokenFile, token + '\n', { encoding: 'utf8', mode: 0o600 })
+    } catch (err) {
+      ctx.logger.warn('[model-failover] 局域网访问令牌写盘失败：' + String(err && err.message ? err.message : err))
+    }
+    lanToken = token
+    return token
+  }
 
   /** @type {{ id: string; name: string; enabled: boolean; models: { provider: string; model: string; priority: number; effort?: string }[] }[]} */
   let groups = readJson(groupsFile, [])
@@ -5094,6 +5147,25 @@ export function apply(ctx, config = {}) {
       } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
       return
     }
+
+    /* ----- 局域网转发：访问令牌（读取 / 重置） ----- */
+    //
+    // 令牌是局域网端口的唯一凭据，所以它单独一条路由、只走宿主鉴权（这个 API 前缀
+    // 在 webServer 的鉴权之后）。GET 返回当前令牌供界面复制；POST 重置并让在跑的
+    // 网关立刻认新值——旧令牌当场失效，不用重启插件。
+    if (path === `${API_PATH}/lan-gateway/token` && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, token: lanTokenValue(), authRequired: true, corsOrigin: lanCorsOrigin, tokenFile: lanTokenFile })
+      return
+    }
+    if (path === `${API_PATH}/lan-gateway/token` && req.method === 'POST') {
+      try {
+        const token = resetLanToken()
+        // 正在监听时按新令牌热替换同一套接字：调用方看不到闪断，旧令牌立即 401。
+        if (lanHandle !== null) await startLanGatewayNow()
+        sendJson(res, 200, { ok: true, token, authRequired: true, corsOrigin: lanCorsOrigin, lanGateway: describeLanGateway() })
+      } catch (e) { sendJson(res, 500, { ok: false, error: String(e) }) }
+      return
+    }
     // 手动同步一次 CodeArts 凭据（设置页「立即同步」；排障时也用得上）
     if (path === `${API_PATH}/resign-bridge/sync` && req.method === 'POST') {
       if (resignBridgeHandle === null) { sendJson(res, 503, { ok: false, error: 'CodeArts 凭据镜像未挂载' }); return }
@@ -5565,6 +5637,31 @@ export function apply(ctx, config = {}) {
   let lanHandle = null
   /** 启动失败原因，随 /status.lanGateway 回传（界面据此说明为什么开不起来） */
   let lanStartError = null
+  /** 访问令牌的内存副本；空串表示还没读过，用时按需从磁盘补（见 lanTokenValue）。 */
+  let lanToken = ''
+
+  /**
+   * 网关用的令牌：第一次用到时才读盘/生成。
+   *
+   * 懒加载而不是在 apply 里立刻生成，是为了让「从没开过局域网转发」的部署不在磁盘上
+   * 平白多一个令牌文件。
+   *
+   * @returns {string} 令牌（写盘失败时是仅本次进程有效的临时值）。
+   */
+  function lanTokenValue() {
+    if (lanToken === '') lanToken = ensureLanToken()
+    return lanToken
+  }
+
+  /**
+   * 磁盘上有没有令牌，不生成。给 /status 用：只描述状态，不该因为被读一次就
+   * 在从没开过局域网转发的机器上凭空造出一个令牌文件。
+   * @returns {boolean} 已有可用令牌为 true。
+   */
+  function lanTokenConfigured() {
+    if (lanToken !== '') return true
+    try { return readFileSync(lanTokenFile, 'utf8').trim() !== '' } catch { return false }
+  }
 
   /** 总开关与端口的生效值：settings 里覆盖过就用它，否则跟随 config 出厂值 */
   function lanEffective() {
@@ -5669,6 +5766,10 @@ export function apply(ctx, config = {}) {
       configEnabled: lanGatewayConfigEnabled,
       configPort: lanGatewayConfigPort,
       startError: lanStartError,
+      // 鉴权与跨站的生效值：界面据此说明「必须带 Bearer 令牌」「默认不发 CORS 头」。
+      // 令牌本身不在这里——它走 /lan-gateway/token，且要用户主动点「显示」。
+      authRequired: true,
+      corsOrigin: lanCorsOrigin,
       // 排障用：qoder 系为什么收到的是 user 轮、或为什么没收到，看这份生效名单。
       systemAsUserProviders: [...systemAsUserProviders],
     }
@@ -5676,6 +5777,7 @@ export function apply(ctx, config = {}) {
     return {
       enabled: false, running: false, listening: false, port: eff.port, bindHost: '0.0.0.0',
       addresses: [], baseUrl: null, routes: lanDescribeRoutes(), startedAt: null, lastError: null,
+      tokenConfigured: lanTokenConfigured(),
       stats: { requests: 0, ok: 0, failed: 0, retried: 0, active: 0, recent: [], byRoute: [] },
       ...base,
       reason: eff.enabled ? '启动中或启动失败（见日志）' : '总开关未开启',
@@ -5691,7 +5793,14 @@ export function apply(ctx, config = {}) {
     if (!eff.enabled) return
     try {
       const gatewayModule = await import(LAN_GATEWAY_MODULE + '?v=' + LAN_GATEWAY_BUILD)
-      lanHandle = await gatewayModule.startLanGateway({ port: eff.port, logger: ctx.logger, runtime: lanRuntime })
+      lanHandle = await gatewayModule.startLanGateway({
+        port: eff.port,
+        logger: ctx.logger,
+        runtime: lanRuntime,
+        // 令牌必填：网关拿不到就 401 一切请求，所以这里先保证有值。
+        token: lanTokenValue(),
+        corsOrigin: lanCorsOrigin,
+      })
       lanStartError = null
       const st = lanHandle.status()
       const where = (st.addresses ?? []).length > 0 ? st.addresses.join(' ') : st.baseUrl

@@ -833,6 +833,10 @@ window.__ModuleLoader__.load({
       var lanAliasPair = React.useState({}); var lanAliasDraft = lanAliasPair[0]; var setLanAliasDraft = lanAliasPair[1]
       /** 最近一次局域网操作的回执：{ ok, text } */
       var lanMsgPair = React.useState(null); var lanMsg = lanMsgPair[0]; var setLanMsg = lanMsgPair[1]
+      /** 局域网访问令牌：null = 还没读（点「显示」「复制」时才向宿主取，默认不出现在 DOM 里） */
+      var lanTokPair = React.useState(null); var lanToken = lanTokPair[0]; var setLanToken = lanTokPair[1]
+      /** 令牌是否明文显示：默认打码，避免投屏/截图时整屏带走一个能直接调用模型的口令 */
+      var lanShowPair = React.useState(false); var lanShowToken = lanShowPair[0]; var setLanShowToken = lanShowPair[1]
       /** 最近一次复制回执：{ id, ok }，1.5 秒后自动清掉，按钮文字回到默认 */
       var copiedPair = React.useState(null); var copied = copiedPair[0]; var setCopied = copiedPair[1]
       /** 并发输入框的本地草稿（按模型 key），避免每敲一个字符就被轮询回写覆盖 */
@@ -1068,6 +1072,53 @@ window.__ModuleLoader__.load({
           })
           .catch(function (err) {
             setLanMsg({ ok: false, text: '请求失败：' + String((err && err.message) || err) })
+            refreshStatus()
+          })
+      }
+
+      /**
+       * 取局域网访问令牌。
+       *
+       * 单独一条路由（GET /lan-gateway/token）：令牌是能直接调用模型的凭据，不该跟着
+       * 每 3 秒一次的 /status 轮询在网络上反复出现。界面只在用户点「显示」「复制」
+       * 时才取，并且默认打码。
+       */
+      function lanLoadToken() {
+        return apiGet(API + '/lan-gateway/token')
+          .then(function (res) {
+            if (res && res.ok && typeof res.token === 'string') { setLanToken(res.token); return res.token }
+            setLanMsg({ ok: false, text: (res && res.error) || '读取令牌失败' })
+            return null
+          })
+          .catch(function (err) {
+            setLanMsg({ ok: false, text: '读取令牌失败：' + String((err && err.message) || err) })
+            return null
+          })
+      }
+
+      /**
+       * 重置访问令牌：旧令牌当场失效，在跑的网关按新值热替换同一套接字。
+       * 只弹一次确认——它会让已经配好令牌的客户端立刻 401。
+       */
+      function lanResetToken() {
+        var ok = true
+        try { ok = window.confirm('重置后旧令牌立刻失效，已经配好它的客户端会连不上，需要换成新令牌。确定重置？') } catch (err) { ok = true }
+        if (!ok) return
+        setLanMsg(null)
+        apiSend(API + '/lan-gateway/token', 'POST', {})
+          .then(function (res) {
+            if (res && res.ok && typeof res.token === 'string') {
+              setLanToken(res.token)
+              setLanShowToken(true)
+              if (res.lanGateway) setLanGw(res.lanGateway)
+              setLanMsg({ ok: true, text: '令牌已重置，旧令牌已失效' })
+            } else {
+              setLanMsg({ ok: false, text: (res && res.error) || '重置失败' })
+            }
+            refreshStatus()
+          })
+          .catch(function (err) {
+            setLanMsg({ ok: false, text: '重置失败：' + String((err && err.message) || err) })
             refreshStatus()
           })
       }
@@ -1578,7 +1629,9 @@ window.__ModuleLoader__.load({
           e('div', { style: S.lanBar },
             e('button', {
               style: wantOn ? Object.assign({}, S.toggle, S.toggleOn) : S.toggle,
-              title: wantOn ? '关闭后局域网里立刻打不通（分组开关与别名都保留）' : '开启后本机会在 0.0.0.0 上监听，局域网内可直接调用',
+              title: wantOn
+                ? '关闭后局域网里立刻打不通（分组开关与别名都保留）'
+                : '开启后本机会在 0.0.0.0 上监听，同网段设备都能连到这个端口；调用必须带访问令牌',
               onClick: function () { lanSetGateway({ enabled: !wantOn }) },
             }, e('span', { style: wantOn ? Object.assign({}, S.toggleKnob, S.toggleKnobOn) : S.toggleKnob })),
             e('span', { style: { fontSize: '12px', fontWeight: 600 } }, '局域网转发'),
@@ -1608,7 +1661,36 @@ window.__ModuleLoader__.load({
               copied && copied.id === 'lan-base' ? (copied.ok ? '已复制' : '复制失败') : '复制'),
             addresses.length > 1 && e('span', { style: S.channelFact }, '（本机有多个网卡：' + addresses.slice(1).join('  ') + '）')),
           e('div', { style: S.channelFact },
-            '客户端把 model 字段填下面某条路由名即可；兼容 OpenAI 的 /v1/chat/completions、/v1/responses 与 /v1/models，不校验密钥。'),
+            '客户端把 model 字段填下面某条路由名即可；兼容 OpenAI 的 /v1/chat/completions、/v1/responses 与 /v1/models。'),
+          e('div', { style: S.lanRow },
+            e('span', { style: S.channelFact }, '访问令牌'),
+            e('span', { style: Object.assign({}, S.lanAddr, { fontSize: '12px' }) },
+              lanToken === null
+                ? '点「显示」读取'
+                : (lanShowToken ? lanToken : lanToken.slice(0, 4) + '••••••••••••••••' + lanToken.slice(-4))),
+            e('button', {
+              style: S.btn,
+              title: '令牌默认打码，避免投屏时被整屏带走',
+              onClick: function () {
+                if (lanToken === null) { lanLoadToken().then(function () { setLanShowToken(true) }); return }
+                setLanShowToken(!lanShowToken)
+              },
+            }, lanShowToken ? '隐藏' : '显示'),
+            e('button', {
+              style: S.btn,
+              onClick: function () {
+                var t = lanToken !== null ? Promise.resolve(lanToken) : lanLoadToken()
+                t.then(function (v) { if (v) copyText(v, 'lan-token') })
+              },
+            }, copied && copied.id === 'lan-token' ? (copied.ok ? '已复制' : '复制失败') : '复制'),
+            e('button', { style: S.btn, title: '旧令牌立刻失效，已配好的客户端要换成新令牌', onClick: lanResetToken }, '重置'),
+          ),
+          e('div', { style: S.channelFact },
+            '调用时要带 Authorization: Bearer <令牌>（也认 x-api-key 与 ?api_key=），没带或不对一律 401。'),
+          e('div', { style: S.channelFact },
+            gw.corsOrigin
+              ? '跨站请求：只对来源 ' + gw.corsOrigin + ' 回 CORS 头。'
+              : '跨站请求：默认一个 CORS 头都不回，浏览器里打开的其它网页调不动这个端口（curl / 桌面客户端不受影响）。'),
           gw.startError && e('div', { style: S.channelError }, '上次启动失败：' + gw.startError),
           !wantOn && e('div', { style: S.hint }, '总开关关着。打开它，再打开下面至少一个分组，局域网就能调用。'),
           e('div', { style: S.channelFact }, '累计：请求 ' + (stats.requests ?? 0) + ' · 成功 ' + (stats.ok ?? 0)
