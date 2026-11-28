@@ -33,7 +33,10 @@
  */
 
 /**
- * 六个插件的 provider 前缀，顺序与 host.mjs 的 FREE_CHANNELS 一致（＝免费渠道卡片顺序）。
+ * 六个插件的 provider 前缀，顺序与 host.mjs 的 FREE_CHANNELS 一致。
+ *
+ * 注意它跟的是推荐表数组，**不是**「免费渠道」页签里卡片的先后：卡片能不能排前面由
+ * host.mjs 的 FREE_CHANNEL_LEAD_ID 单独决定，与本表无关。
  *
  * 顺序有意义：一个裸名在多个前缀下同时在线时，liveProviderIdOf 按这个顺序取第一个
  * 命中的前缀，所以顺序变了「裸 qoder 解析成哪条路由」就跟着变。

@@ -1434,6 +1434,19 @@ window.__ModuleLoader__.load({
         },
       }
 
+      /**
+       * 排第一的那张卡，与宿主 FREE_CHANNELS 旁的 FREE_CHANNEL_LEAD_ID 一致。
+       *
+       * 只影响展示：宿主的认领顺序与裸 id 解析优先级仍按 FREE_CHANNELS 数组走，
+       * 真正的顺序由后端 /free-channels 给出；这里只在后端还没回话时按同一规则兜底。
+       */
+      var LEAD_CHANNEL_ID = 'codearts-auth'
+      function leadFirst(ids) {
+        var i = ids.indexOf(LEAD_CHANNEL_ID)
+        if (i <= 0) return ids
+        return [ids[i]].concat(ids.slice(0, i), ids.slice(i + 1))
+      }
+
       function channelTab() {
         if (freeChannels === null) return e('div', { style: S.pane }, e('div', { style: S.hint }, '正在读取免费渠道状态…'))
         var list = Array.isArray(freeChannels.channels) ? freeChannels.channels : []
@@ -1441,7 +1454,7 @@ window.__ModuleLoader__.load({
         // 列出来，状态与安装按钮留空——不假装知道装没装，也不给一个注定 404 的安装入口。
         var stale = list.length === 0
         if (stale) {
-          list = Object.keys(FREE_CHANNEL_COPY).map(function (id) {
+          list = leadFirst(Object.keys(FREE_CHANNEL_COPY)).map(function (id) {
             return { id: id, pkg: '', spec: '', installed: null, version: null, providers: [], stale: true }
           })
         }

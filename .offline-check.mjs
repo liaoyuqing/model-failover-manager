@@ -2475,8 +2475,9 @@ const chOf = (id) => fc.channels.find(c => c.id === id) || {}
 ok('㉞ GET /free-channels 回六个推荐渠道：装没装读 profile 依赖，在线渠道读 llm 注册表',
   fc.managerAvailable === true
   && fc.channels.length === 6
-  // 卡片顺序 = FREE_CHANNELS 顺序，Our Free Model 排第一；认领顺序另算（聚合渠道最后认领）
-  && fc.channels.map(c => c.id).join(',') === 'our-free-model,codearts,workbuddy,trae,qoder,codearts-auth'
+  // 卡片顺序 = FREE_CHANNEL_LEAD_ID 那句排在 FREE_CHANNELS 其余项之前；认领顺序另算
+  // （聚合渠道最后认领，且彼此按 FREE_CHANNELS 原数组顺序）
+  && fc.channels.map(c => c.id).join(',') === 'codearts-auth,our-free-model,codearts,workbuddy,trae,qoder'
   && fc.channels.every(c => typeof c.pkg === 'string' && typeof c.spec === 'string')
   // 安装 spec 必须是 npm 包名：github: / git+ 源会拉 codeload tarball，pnpm 每次安装
   // profile 都重拉一遍（不支持 Range），GitHub 慢时会把插件市场的更新拖过超时。
@@ -2599,7 +2600,7 @@ const PREFIX_CHANNELS = [
 const claims = (ids, isInstalled = () => false) => JSON.stringify(
   Object.fromEntries(claimFreeChannels({ channels: PREFIX_CHANNELS, providerIds: ids, isInstalled })))
 
-ok('㊴ PROVIDER_PREFIXES 是六个插件前缀，顺序 = 免费渠道卡片顺序（ofm- 在 ca- 之前）',
+ok('㊴ PROVIDER_PREFIXES 是六个插件前缀，顺序 = 推荐表数组顺序（ofm- 在 ca- 之前；与卡片先后无关）',
   Object.isFrozen(PROVIDER_PREFIXES)
   && JSON.stringify(PROVIDER_PREFIXES) === '["ofm-","ca-","cw-","ct-","cq-","caa-"]',
   JSON.stringify(PROVIDER_PREFIXES))
@@ -2715,7 +2716,8 @@ ok('㊴ claimFreeChannels 混合视图：裸 qoder 与 ofm-qodercn / caa-qoder �
   claims(['qoder', 'ofm-qodercn', 'caa-qoder', 'codearts']))
 
 // ⑯ 前缀解析顺序：裸 qoder 在 ofm-qoder 与 caa-qoder 同时在线时解析到 ofm-qoder
-// （PROVIDER_PREFIXES 的顺序＝免费渠道卡片顺序，Our Free Model 排第一张）。
+// （PROVIDER_PREFIXES 的顺序＝推荐表数组顺序：Our Free Model 在聚合渠道里先认领，
+//  卡片排第几由 FREE_CHANNEL_LEAD_ID 单独决定，不影响这里）。
 // liveProviderIdOf 在 apply 闭包里，所以从 /session-model 这条路验证它写进 selection 的值。
 llmStub = { listProviders: () => [{ id: 'caa-qoder' }, { id: 'ofm-qoder' }] }
 const pfxOrderAgent = makeAgent('pfx-order-1', {}, 'm1')
@@ -2845,6 +2847,33 @@ ok('㉞ 弹窗有「免费渠道」页签，只在停在该页签时读一次，
   && clientText.includes("apiGet(API + '/free-channels')")
   && clientText.includes("apiSend(API + '/free-channels/install', 'POST'")
   && clientText.includes("'免费渠道'"))
+
+// 优先展示的那张卡：宿主用 FREE_CHANNEL_LEAD_ID 决定卡片顺序，浏览器半在「宿主还没回话」
+// 的兜底分支里要用同一个 id，两边各改一半会让冷启动时的顺序与宿主不一致。
+const hostLeadId = /const FREE_CHANNEL_LEAD_ID = '([^']+)'/.exec(readFileSync(new URL('./host.mjs', import.meta.url), 'utf8'))?.[1]
+const clientLeadId = /var LEAD_CHANNEL_ID = '([^']+)'/.exec(clientText)?.[1]
+ok('㉞ 卡片优先项在宿主与浏览器半各写一份且一致（都指向 Providers Hub）',
+  hostLeadId === 'codearts-auth' && clientLeadId === hostLeadId,
+  `host=${hostLeadId} client=${clientLeadId}`)
+ok('㉞ 优先项只改展示顺序：认领仍按推荐表原数组（Our Free Model 先认领，Providers Hub 只拿剩下的）',
+  (() => {
+    const claims = (ids) => claimFreeChannels({
+      channels: PREFIX_CHANNELS, providerIds: ids, isInstalled: () => null,
+    })
+    // 只有 caa- 那条时它归 Providers Hub（没人跟它抢）
+    const alone = claims(['caa-buddy'])
+    // 两条 qoder 同时在线时 ofm-qoder 与 caa-qoder 都归 Our Free Model —— 聚合渠道按原数组
+    // 先后认领，把卡片提前不影响这件事；Providers Hub 只拿它独占的那些 id。
+    const both = claims(['caa-qoder', 'ofm-qoder', 'caa-buddy'])
+    return JSON.stringify(alone.get('codearts-auth')) === '["caa-buddy"]'
+      && JSON.stringify(both.get('our-free-model')) === '["caa-qoder","ofm-qoder"]'
+      && JSON.stringify(both.get('codearts-auth')) === '["caa-buddy"]'
+  })(),
+  JSON.stringify(Object.fromEntries(claimFreeChannels({
+    channels: PREFIX_CHANNELS,
+    providerIds: ['caa-qoder', 'ofm-qoder', 'caa-buddy'],
+    isInstalled: () => null,
+  }))))
 
 // ── ㉟ 路由分组页签：调优先级与移出分组 ────────────────────────────────────
 // 这两件事在页签里就地做（不用开「编辑」弹窗），落到宿主已有的两个入口：
@@ -4024,7 +4053,9 @@ ok('㊸ 自检用的临时分组已清掉',
   }
   const degStatus = async () => (await api('GET', '/status')).body
 
-  // ---- (一) 病态重复：机器码 ----
+  // ---- (一) 病态重复：机器码 + 内层愿意重试 ----
+  // 病态重复先让内层（llm-error-retry）表态：它注入「换一种思路」后重试一次是有意义的，
+  // 模型拿到新提示常能自己跳出循环。内层表态 retry 时本轮不换模型。
   const loopG = await degGroup([
     { provider: 'p', model: 'lo-a', priority: 1 },
     { provider: 'p', model: 'lo-b', priority: 2 },
@@ -4033,18 +4064,40 @@ ok('㊸ 自检用的临时分组已清掉',
   const loopAgent = addDegAgent('deg-loop', 'lo-a')
   await bindDeg('deg-loop', loopG)
   let loopInnerRetried = false
-  await errHandler(
+  const loopSelBefore = switchOf('deg-loop')
+  const loopAction = await errHandler(
     { agent: loopAgent, turn: 121, step: 1, provider: 'p', failure: { code: 'REASONING_LOOP', message: '模型思考陷入病态重复，已中止本轮（**不是**输出 token 上限）。判据：尾部 304 行里只有 22 行不重复' } },
     () => { loopInnerRetried = true; return Promise.resolve({ kind: 'retry' }) },
   )
-  ok('㊶ 病态重复跳过内层重试（不再把同一段思考再烧 5 遍）', loopInnerRetried === false)
-  ok('㊶ 病态重复当场换到组内下一个模型', switchOf('deg-loop') === 'lo-b', `→ ${switchOf('deg-loop')}`)
-  ok('㊶ 病态重复不写当日失败（模型没坏，只是这条路走不通）',
-    !(await degStatus()).failed.some(f => f.model === 'lo-a'))
-  ok('㊶ 病态重复记一段短冷却，到期自动回到候选',
-    (await degStatus()).temporaryFailures.some(t => t.model === 'lo-a' && t.until > Date.now()))
-  ok('㊶ 病态重复的处置结果记为 degenerate-switched',
-    (await degStatus()).failureLog.some(f => f.model === 'lo-a' && f.outcome === 'degenerate-switched'))
+  ok('㊶ 病态重复先让内层表态：内层要重试就尊重它（不抢着换模型）',
+    loopInnerRetried === true && loopAction?.kind === 'retry' && switchOf('deg-loop') === loopSelBefore,
+    `innerRetried=${loopInnerRetried} action=${JSON.stringify(loopAction)} switch=${switchOf('deg-loop')} before=${loopSelBefore}`)
+  ok('㊶ 内层重试时本轮不写当日失败、也不打冷却',
+    !(await degStatus()).failed.some(f => f.model === 'lo-a')
+    && !(await degStatus()).temporaryFailures.some(t => t.model === 'lo-a'))
+  ok('㊶ 内层重试的处置记进 failureLog（inner-retry）',
+    (await degStatus()).failureLog.some(f => f.outcome === 'inner-retry'))
+
+  // ---- (一b) 病态重复：内层不再重试（注入预算用完 / 无规则）----
+  // 内层不表态（next() 返回 undefined）时才轮到本插件换模型，并打临时冷却。
+  const loop2G = await degGroup([
+    { provider: 'p', model: 'ld-a', priority: 1 },
+    { provider: 'p', model: 'ld-b', priority: 2 },
+    { provider: 'p', model: 'ld-c', priority: 3 },
+  ])
+  const loop2Agent = addDegAgent('deg-loop2', 'ld-a')
+  await bindDeg('deg-loop2', loop2G)
+  await errHandler(
+    { agent: loop2Agent, turn: 126, step: 1, provider: 'p', failure: { code: 'REASONING_LOOP', message: '模型思考陷入病态重复，已中止本轮（**不是**输出 token 上限）。' } },
+    () => Promise.resolve(undefined),
+  )
+  ok('㊶ 内层放弃重试后当场换到组内下一个模型', switchOf('deg-loop2') === 'ld-b', `→ ${switchOf('deg-loop2')}`)
+  ok('㊶ 换模型这条路径不写当日失败（模型没坏，只是这条路走不通）',
+    !(await degStatus()).failed.some(f => f.model === 'ld-a'))
+  ok('㊶ 换模型这条路径记一段短冷却，到期自动回到候选',
+    (await degStatus()).temporaryFailures.some(t => t.model === 'ld-a' && t.until > Date.now()))
+  ok('㊶ 换模型这条路径的处置结果记为 degenerate-switched',
+    (await degStatus()).failureLog.some(f => f.model === 'ld-a' && f.outcome === 'degenerate-switched'))
 
   // ---- (二) 病态重复：只认文案（机器码被改写）----
   const txtG = await degGroup([
@@ -4055,7 +4108,7 @@ ok('㊸ 自检用的临时分组已清掉',
   await bindDeg('deg-text', txtG)
   await errHandler(
     { agent: txtAgent, turn: 122, step: 1, provider: 'p', failure: { code: 'TRANSPORT', message: '模型思考陷入重复，已中止本轮' } },
-    () => Promise.resolve({ kind: 'retry' }),
+    () => Promise.resolve(undefined),
   )
   ok('㊶ 机器码丢失时凭文案也能认出病态重复并换模型',
     switchOf('deg-text') === 'tx-b', `→ ${switchOf('deg-text')}`)

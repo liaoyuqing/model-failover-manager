@@ -96,22 +96,22 @@ None of the platforms is implemented by this plugin: it installs them, lists the
 **Only Our Free Model needs no login.** Its built-in anonymous channel works without an account or an API key; the other five expect you to already have an account on that platform (or its desktop client signed in on this machine) and merely route that quota into DSH. On desktop there is also an EAC co-payment channel.
 ## Free channels tab
 
-![Free channels tab: Our Free Model first](preview-free-channels.png)
+![Free channels tab: every card carries its GitHub address, a copy button and an install button](preview-free-channels.png)
 
-Each recommendation adds a few models you can run without paying. The card order is fixed, with Our Free Model on top — the only one that needs neither a login nor an API key — and Providers Hub last:
+Each recommendation adds a few models you can run without paying. The card order is fixed: Providers Hub first, then Our Free Model (the only one that needs neither a login nor an API key), CodeArts, WorkBuddy, Trae and Qoder:
 
+- **Providers Hub** (`dsh-providers-hub`, formerly `dsh-codearts-auth`): the accounts of more than twenty free channels through one plugin (the list is in the previous section); one login puts that channel's models in the model list, with a multi-account pool, silent renewal and a local OpenAI-compatible gateway.
 - **Our Free Model** (`dsh-our-free-model`): a no-login, no-API-key channel including DeepSeek V4.1 Flash and Kimi K3, which also routes LobsterAI, Qoder, TRAE, Cline, Loomy, Raccoon, MiniMax, ZCode and Gemini accounts since 2.0.
 - **CodeArts** (`dsh-codearts`): models bundled with a Huawei Cloud CodeArts account, with built-in OAuth2 login (PKCE + DPoP).
 - **WorkBuddy** (`dsh-connect-workbuddy`): the WorkBuddy account already signed in on this machine (domestic / international), with per-model rate multipliers, account switching and daily check-in.
 - **Trae** (`dsh-connect-trae`): the Trae desktop account already signed in on this machine; domestic, enterprise and international each register a provider, with daily check-in and credit readouts.
 - **Qoder** (`@dmh2002/dsh-connect-qoder`): a Qoder account's model quota through a single PAT, with a multi-account pool and automatic switching; domestic and international can run side by side.
-- **Providers Hub** (`dsh-providers-hub`, formerly `dsh-codearts-auth`): the accounts of more than twenty free channels through one plugin (the list is in the previous section); one login puts that channel's models in the model list, with a multi-account pool, silent renewal and a local OpenAI-compatible gateway.
 
 Three separate facts per card: **installed** (read from the profile dependencies), **providers online** (read from the live `llm` registry), and the **GitHub address** (one click to copy). A channel that is installed but not logged in therefore never reads as "not installed".
 
 Trae and Qoder are dedicated connectors whose provider ids overlap with the ones the aggregators register for the same accounts: an installed connector owns them, an absent one leaves them to the aggregators, so no id is counted twice and none disappears.
 
-Providers Hub is the second aggregator: a claim goes to a dedicated connector (`codearts`, `workbuddy`, `trae`, `qoder`) first, then to the aggregators in card order — Our Free Model before Providers Hub — so Our Free Model keeps the bulk and Providers Hub gets only what nobody claimed. Its own provider pattern leaves out `codearts` and `workbuddy`, so those ids stay on their dedicated cards.
+Card order and claim order are separate concerns: `FREE_CHANNEL_LEAD_ID` decides which card renders first, while claiming still follows the `FREE_CHANNELS` array. Providers Hub is the second aggregator: a claim goes to a dedicated connector (`codearts`, `workbuddy`, `trae`, `qoder`) first, then to the aggregators in array order — Our Free Model before Providers Hub — so Our Free Model keeps the bulk and Providers Hub gets only what nobody claimed; a bare `qoder` still resolves to `ofm-qoder`. Its own provider pattern leaves out `codearts` and `workbuddy`, so those ids stay on their dedicated cards.
 
 The install button calls the host's `pluginManager.installBundle` — the same path as the plugin market and `dsh plugin add`. When a package needs its install scripts approved the tab reports the pending builds and never approves on your behalf. Installed channels show up in the Models tab and can join a routing group like any other model.
 

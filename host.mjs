@@ -131,7 +131,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v132' // 中断类也换模型：按取消原因区分「用户按停止」与「别处掐断」
+const HOST_VERSION = 'v134' // 免费渠道卡片顺序与认领顺序分开：FREE_CHANNEL_LEAD_ID 决定谁排第一张
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -163,15 +163,27 @@ const DEFAULT_CODEARTS_RESIGN_FALLBACK_REFS = ['CODEARTS_ACCOUNT_FFEFCE9A', 'COD
  */
 const BILI_COMPACTION_VERDICT_KEY = '__BILI_DSH_COMPACTION_VERDICT__'
 /**
+ * 「免费渠道」页签里排第一的那张卡。
+ *
+ * 只改**展示顺序**：FREE_CHANNELS 的数组顺序同时决定认领顺序与裸 id 的解析优先级
+ * （provider-prefix.mjs 的 PROVIDER_PREFIXES），把它整体挪走会让裸 qoder 从 ofm-qoder
+ * 改解析到 caa-qoder、已有分组里的模型也可能换到另一条线。所以优先展示的那张卡单独指定，
+ * 其余卡片按 FREE_CHANNELS 原顺序跟在后面。
+ *
+ * 指向不存在的 id 时不报错也不丢卡：describeFreeChannels 只把它当「没有优先项」处理。
+ */
+const FREE_CHANNEL_LEAD_ID = 'codearts-auth'
+/**
  * 免费渠道推荐：装上就能多几条免费模型的插件。
  *
  * 这里只放不随文案漂移的事实（包名、安装 spec、代表它的 provider 正则）。介绍文案与
  * GitHub 地址在 client.js 的 FREE_CHANNEL_COPY（加渠道要两边一起改）；provider 是否在线
  * 由 llm 注册表现场查询，「装没装」由 pluginManager.listBundles() 现场查询——这两件都不写死。
  *
- * 数组顺序就是页签里的卡片顺序（聚合渠道 Our Free Model 排第一，第二个聚合渠道 Providers Hub 排最后）。
- * 认领顺序不由它决定：describeFreeChannels 里聚合渠道永远最后认领，且彼此按本数组顺序先后认领，
- * 所以 Our Free Model 先拿，Providers Hub 只拿剩下的。
+ * 数组顺序决定**认领顺序**与裸 id 的解析优先级（见 provider-prefix.mjs 的 PROVIDER_PREFIXES），
+ * 不决定卡片顺序：聚合渠道永远最后认领，且彼此按本数组顺序先后认领，所以 Our Free Model 先拿，
+ * Providers Hub 只拿剩下的；裸 qoder 也优先解析成 ofm-qoder。
+ * 卡片顺序另由 FREE_CHANNEL_LEAD_ID 决定（见该常量）。
  */
 const FREE_CHANNELS = [
   {
@@ -214,6 +226,23 @@ const FREE_CHANNELS = [
     providers: /^(buddy|opencode|officeace|accio|astudio|autoclaw|autoclawintl|modelscope|qiniu|codely|magicrew)$/i,
   },
 ]
+
+/**
+ * 「免费渠道」页签的卡片顺序：优先项在前，其余保持 FREE_CHANNELS 原顺序。
+ *
+ * 单独成函数是因为展示顺序与认领顺序要分开：认领走 FREE_CHANNELS 原数组（见
+ * claimFreeChannels 的 claimOrder），只有这里允许把某张卡提前。优先项缺失时原样返回
+ * 原数组，不会少一张卡、也不会多一张。
+ *
+ * @param {typeof FREE_CHANNELS} channels - 推荐表。
+ * @param {string} leadId - 排第一的渠道 id；空串或不存在时按原顺序。
+ * @returns {typeof FREE_CHANNELS} 展示顺序的推荐表。
+ */
+function freeChannelCards(channels, leadId = FREE_CHANNEL_LEAD_ID) {
+  const lead = channels.find(c => c.id === leadId)
+  if (!lead) return channels
+  return [lead, ...channels.filter(c => c !== lead)]
+}
 
 /**
  * 计数/去重键：`provider/model`，provider 一律**取裸 id**。
@@ -3347,7 +3376,7 @@ export function apply(ctx, config = {}) {
         return channel ? installedNameOf(channel) !== null : installed.has(pkg)
       },
     })
-    const channels = FREE_CHANNELS.map((c) => {
+    const channels = freeChannelCards(FREE_CHANNELS).map((c) => {
       const installedAs = installedNameOf(c)
       return {
         id: c.id,
@@ -3769,10 +3798,11 @@ export function apply(ctx, config = {}) {
       ctx.logger.warn(`[model-failover] ${provider}/${model} 限流/节流临时失败 ${waitSeconds}s 后自动恢复（不写当日失败），换到组内其它模型续跑`)
     }
     // 退化类失败（思考陷入病态重复 / 这一轮被输出上限截断）：模型本身没坏，只是
-    // 这条路走不通，原地重试（llm-error-retry 对病态重复配的是 5s×5）只会再烧一遍
-    // 同样的思考。处置是**换模型**，且与「真失败」分开记账：记一个带到期时刻的
+    // 这条路走不通。处置是**换模型**，且与「真失败」分开记账：记一个带到期时刻的
     // 临时失败，到期自动回到候选；**不写当日失败**——换个提示词或换一轮它还能用，
     // 停用到下一个日界太重。ofmDegenerateCooldownMs 为 0 时只换走、不冷却。
+    // 到这里说明内层已经没有重试意向了（llm-error-retry 的 reasoningLoop 注入用完、
+    // 或规则预算耗尽），所以冷却与换模型的时机是对的。
     const degenerateFailure = isDegenerateFailure(failure)
     if (degenerateFailure) {
       if (ofmDegenerateCooldownMs > 0) {
@@ -3930,10 +3960,17 @@ export function apply(ctx, config = {}) {
     // 又不肯放行的监听器（典型是重试插件「预算耗尽就抛出去」）都会把本插件整条跳过。
     // 所以这里不靠「自己最外层」这个前提：本插件同时守着 agent/error 那条入口，
     // 那边对「同一个 turn 尚未处置过」的失败一定会补一次路由（见 disposeAgentError）。
-    // 退化类失败（思考病态重复 / 被输出上限截断）**不调用 next()**：内层重试对病态重复
-    // 配的是 5s×5，会把同一段思考再烧五遍、每遍都要等满延时，用户看到的就是「会话停住
-    // 要自己敲继续」。这里短路整条链，由本插件当场换模型。
-    const action = isDegenerateFailure(failure) ? undefined : await next()
+    // 退化类失败（思考病态重复）也**先让内层表态**：llm-error-retry 会先往会话注入一条
+    // 可配置的「换一种思路」提示再按规则重试，那一次重试是有意义的——模型拿到新提示后
+    // 常常能自己跳出循环。它注入到自己的上限（reasoningLoop.maxNotices）后不再重试、
+    // 主动 next()，那时才轮到这里换模型。所以这里不短路：短路等于让内层永远收不到这类
+    // 失败，注入与重试配置全都静默失效（实测会话里 851 次 REASONING_LOOP、0 次
+    // 「病态重复」策略重试，就是这个短路造成的）。
+    // 内层没有重试意向（未配置注入且无对应规则）时，next() 立刻返回 undefined，本插件
+    // 照旧当场换模型——只是多一层无副作用的调用。
+    // 「输出打到 token 上限」（MAX_TOKENS_END）仍然短路：那是这一轮的窗口装不下这段回答，
+    // 重试同一步必然再撞同一次上限，只有换模型才有意义。它由 turn/end 那条入口处置。
+    const action = isDegenerateFailure(failure) && !isReasoningLoopFailure(failure) ? undefined : await next()
     if (action?.kind === 'retry') { noteFailure(agent, eventProvider, failure, 'inner-retry'); return action }
     if (disposed || !agent || !agent.session) return action
 

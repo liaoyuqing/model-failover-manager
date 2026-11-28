@@ -15,7 +15,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 | **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速、按当前排序重设优先级 |
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 `dsh-llm-error-retry` 自己的配置页，保存即生效 |
-| **免费渠道** | Our Free Model / CodeArts / WorkBuddy / Trae / Qoder / Providers Hub 六个能直接补免费模型的插件，带 GitHub 地址与一键安装（Our Free Model 排第一张，Providers Hub 排最后一张） |
+| **免费渠道** | Providers Hub / Our Free Model / CodeArts / WorkBuddy / Trae / Qoder 六个能直接补免费模型的插件，带 GitHub 地址与一键安装（Providers Hub 排第一张，其余按 Our Free Model、CodeArts、WorkBuddy、Trae、Qoder 的顺序） |
 | **局域网** | 把分组以 OpenAI 兼容接口（`/v1/models`、`/v1/chat/completions`、`/v1/responses`）开放给同一局域网内的其它程序；总开关 + 每组单独开关，`model` 字段填路由名 |
 
 ## 界面
@@ -28,7 +28,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 
 ![错误重试页签：内嵌 dsh-llm-error-retry 自己的配置页，顶部一条只读状态栏](docs/preview-error-retry.png)
 
-![免费渠道页签：Our Free Model 排在最上面，每张卡片带 GitHub 地址、复制链接与一键安装](docs/preview-free-channels.png)
+![免费渠道页签：每张卡片带 GitHub 地址、复制链接与一键安装](docs/preview-free-channels.png)
 
 ---
 
@@ -53,7 +53,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 - **子代理可单独选模型/分组**：子代理会话的资源位里同样能换模型、绑分组，选中即只作用于该子代理（走 `agent.model.select()`，不经宿主对子代理一律拒绝的 `sessionController.selectModel`）；它的分组选择不参与「新会话默认分组」。
 - **默认分组**：新会话（startup/clear）自动沿用上次的选择（分组 + 模式）；`resume` / `compact` 不动，尊重旧会话既有选择。
 - **在分组里直接停用模型**：路由分组页签里每个模型块都带两个开关——「失败」把它标记为当日失败（与自动失败共用同一份记录：日界线到期、会话成功一轮、或点「恢复」都会解除，`code=MANUAL`），「禁用」则把它**持久**挡在所有分组之外（写进分组条目的 `disabled` 字段，不随日期恢复，只由你手动「启用」解除）。两者互不覆盖：`routable()` 先判禁用再判失败。
-- **会话没跑完就收尾也换模型**（`ofmSwitchOnTurnEnd`，默认开）：病态重复（模型陷进复读，机器码 `REASONING_LOOP`，也会认「病态重复 / 思考陷入重复」这类文案）、输出打到 token 上限（`turn/end` 的 `max-tokens` 收尾）、以及**非用户主动**的中断（`ABORTED`），都算「这一轮没跑完」，按与失败相同的路径切到组内下一个模型并续跑。中断按取消原因区分：`user`（你按的停止）、`parent`（父会话收子代理）、`disposed`（插件卸载）留在原模型收尾，其余原因——别家插件在自己的 hook 里掐断、账号被登出后宿主自己 cancel——才换模型；原因读不出来时按「是用户停止」处理。三类都只给该模型打 `ofmDegenerateCooldownMs`（默认 10 分钟）的临时冷却——不记当日失败、不算积分耗尽，避免一次复读就把模型挡掉一整天。
+- **会话没跑完就收尾也换模型**（`ofmSwitchOnTurnEnd`，默认开）：病态重复（模型陷进复读，机器码 `REASONING_LOOP`，也会认「病态重复 / 思考陷入重复」这类文案）、输出打到 token 上限（`turn/end` 的 `max-tokens` 收尾）、以及**非用户主动**的中断（`ABORTED`），都算「这一轮没跑完」，按与失败相同的路径切到组内下一个模型并续跑。病态重复会**先让内层表态**：装了 llm-error-retry 且开着 `reasoningLoop` 时，它先注入一条「换一种思路」的提示并按规则重试一次，用完注入上限才轮到这里换模型；输出上限仍然直接换模型（重试同一步必然再撞同一上限）。中断按取消原因区分：`user`（你按的停止）、`parent`（父会话收子代理）、`disposed`（插件卸载）留在原模型收尾，其余原因——别家插件在自己的 hook 里掐断、账号被登出后宿主自己 cancel——才换模型；原因读不出来时按「是用户停止」处理。三类都只给该模型打 `ofmDegenerateCooldownMs`（默认 10 分钟）的临时冷却——不记当日失败、不算积分耗尽，避免一次复读就把模型挡掉一整天。
 - **失败模型记录**：按「使用日」记录失败模型（北京时间，日界线默认早上 8:00，见 `failResetHour`），同时保存失败原因（错误码 + 最近一次错误信息）。在弹窗的「失败模型」页签里可展开查看原因，也可逐个或一键全部恢复。到日界线自动过期；会话成功完成一轮也会立即恢复对应模型。所有时间口径固定按北京时间计算，与宿主机时区无关。
 - **压缩旁路守卫（`compactionGuard`）**：`billion-context` 生效时，`qoder` / `qodercn` 这类走 WASM 加密端点的 provider 拿不到任何上下文压缩；插件把这类 provider 降为分组里的兜底候选，并在 `/status` 里标出被降级的模型与此刻正跑在无压缩链路上的会话。见「与 billion-context 的配合」一节。
 - **交还控制权**：你手选模型、解绑分组或删除分组后，插件即不再接管该会话的模型。
@@ -185,7 +185,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 - **渠道插件本身必须真的在跑，这行 isolate 才有意义。** Loader 只创建 profile 的 `dsh.profile.bundles` 列表里那些包带来的条目；没列进去的包，它自带的 `cordis.patch.yml` 连 compose 都不参与，`- id: <条目>` 就成了一条打空的 warning（宿主只 warn 不报错）。所以启用 `dsh-providers-hub`（Providers Hub，旧名 dsh-codearts-auth）要改**两处**：profile 的 `package.json` 里 `dsh.profile.bundles` 加上它，再把 profile `cordis.patch.yml` 里的 `- id: codearts-auth` + `disabled: true` 去掉。两处必须同批改。
 - ⚠️ **门面条目必须放在没有 `dsh.client` 声明的独立包目录里。** `client-modules` 按**包名**归并 bundle：门面文件所在的包一旦在 `package.json` 里声明了 `dsh.client.platform`，就会被算成「同名包的另一个 client bundle」，与真正带 client 的那个包互相覆盖，**宿主直接启动失败**——这是上次把 DSH 搞崩的直接原因。所以那个包的 `package.json` 只有 `private` + `type: module` + `main`/`exports`，不含任何 `dsh` 字段。
 - ⚠️ **`dsh-providers-hub`（旧名 `dsh-codearts-auth`）还要额外隔离 11 个 cordis 服务名，否则会连带打死 Our Free Model 的渠道。** 这两家不只撞 provider 名，还撞 **cordis 服务名**：两边都用 `super(ctx, \`${product.id}Auth\`)` 各自注册 `lobsteraiAuth`、`qoderAuth`、`qodercnAuth`、`traeAuth`、`clineAuth`、`loomyAuth`、`raccoonAuth`、`minimaxAuth`、`zcodeAuth`、`geminiAuth` 和 `accountPool` 这 11 个。cordis 的 `provide` 对同名服务直接抛 `service "<name>" has been registered at <...>`（`vendor/cordis/src/reflect.ts:302-305`），谁先装载谁占名；后装的一方在自己 `apply` 的第一句就抛，整个聚合包（channels pack）的 apply 中断 ⇒ 它的十条渠道 adapter 一条都不会注册 ⇒ 那个插件在模型页签里彻底消失。实测就是「装了 Providers Hub，Our Free Model 的 qoder/trae/cline … 全不见」。把上面那 11 个服务名连同 `llm` 一起塞进 `codearts-auth` 条目自己的 realm，两边就能并存（已实测同屏共存：`ofm-*` 11 条 + `caa-*` 27 条）。**这 11 个名字来自两家当前版本的实现，任一方升级后需要重新核对**（对法：`grep -n "super(ctx" dsh-providers-hub/lib/*-auth.js`（装旧包名时看同名目录）与 OFM `vendor/channel-pack/pack.js` 里各家 `id` 的 `Auth` 后缀）。
-- 本插件对两种视图都做了归一，全部换算集中在 `provider-prefix.mjs`：`bareProvider()` 剥前缀（失败计数、并发、容量冷却、速度采样、`ofmHandoffExcludeProviders`、免费渠道认领都按裸 id 记账），`providerEquals()` 做渠道等价（裸 id 与自己的前缀等价、不同插件的前缀互不等价），`liveProviderIdOf()` 在真正下发给 `llm` 时换回注册表此刻认识的 id（按 `ofm- → ca- → cw- → ct- → cq- → caa-` 的顺序试，即免费渠道卡片顺序）。**装卸门面不需要改用户数据。**
+- 本插件对两种视图都做了归一，全部换算集中在 `provider-prefix.mjs`：`bareProvider()` 剥前缀（失败计数、并发、容量冷却、速度采样、`ofmHandoffExcludeProviders`、免费渠道认领都按裸 id 记账），`providerEquals()` 做渠道等价（裸 id 与自己的前缀等价、不同插件的前缀互不等价），`liveProviderIdOf()` 在真正下发给 `llm` 时换回注册表此刻认识的 id（按 `ofm- → ca- → cw- → ct- → cq- → caa-` 的顺序试，即 `PROVIDER_PREFIXES` 的顺序——它跟的是推荐表数组，与「免费渠道」页签里谁排第一张无关）。**装卸门面不需要改用户数据。**
 - 怎么确认生效：`/api/model-failover/free-channels` 里每张卡片认领到的都是带自己前缀的 id，`/status.allModels` 里仍是裸 id；模型页签与设置页的提供商行显示的是 `ca-CodeArts` 这种带前缀的名字（读 `llm.listProviders()` 的 `name` 与 `llm.listConfigurableProviders()` 的 `displayName`）。改了门面代码要**重启 DSH** 才生效——模块只在启动时 import 一次。
 
 ## 与 dsh-codearts 的配合
@@ -230,16 +230,16 @@ bili 的候选 ref **完全由 `jet-hub/state.json` 决定**：它只读这个�
 
 ## 免费渠道推荐
 
-弹窗的「免费渠道」页签列六个「装上一登录就多几条免费模型」的插件，顺序固定、Our Free Model 排第一张（不登录、不填 Key 就能用，其余五条都要登录本机账号），每个卡片带一句定位、两条事实、GitHub 地址（一键复制）与安装状态：
+弹窗的「免费渠道」页签列六个「装上一登录就多几条免费模型」的插件，顺序固定、Providers Hub 排第一张，其后依次是 Our Free Model（六条里唯一不登录、不填 Key 就能用的）、CodeArts、WorkBuddy、Trae、Qoder；每个卡片带一句定位、两条事实、GitHub 地址（一键复制）与安装状态。卡片顺序由 `FREE_CHANNEL_LEAD_ID` 单独指定，与认领顺序（`FREE_CHANNELS` 数组顺序）分开——后者还决定裸 provider id 解析到哪条路由。
 
 | 渠道 | 包 | 提供什么 |
 | --- | --- | --- |
+| Providers Hub | `dsh-providers-hub` | 一个插件接入二十多家免费渠道的账号（华为云 CodeArts、腾讯 CodeBuddy、有道 LobsterAI、Qoder、TRAE、Cline、MiniMax、智谱 ZCode、Gemini、Accio、讯飞 AStudio 等），登录一次就在模型列表里多出该渠道的模型；带多账号池、静默续期与本地 OpenAI 兼容网关 |
+| Our Free Model | `dsh-our-free-model` | 不登录、不填 API Key 的免费通道，含 DeepSeek V4.1 Flash、Kimi K3 等；2.0 起接入 LobsterAI、Qoder、TRAE、Cline、Loomy、Raccoon、MiniMax、ZCode、Gemini 等账号渠道 |
 | CodeArts | `dsh-codearts` | 华为云 CodeArts 账号自带的模型额度，内置 OAuth2 登录（PKCE + DPoP） |
 | WorkBuddy | `dsh-connect-workbuddy` | 本机已登录的 WorkBuddy 账号（国内版 / 国际版），按上游目录读每个模型的积分倍率，支持多账号换号与每日签到 |
 | Trae | `dsh-connect-trae` | 本机已登录的 Trae 账号，国内版 / 企业版 / 国际版各注册一个 provider；附每日签到与积分读数，企业版默认关闭 |
 | Qoder | `@dmh2002/dsh-connect-qoder` | Qoder（通义灵码）账号额度，只需一个 PAT（`pt-` 开头），支持多账号池、每日签到与自动换号；国内版 `qoder` 与国际版 `qoder-global` 可同时启用 |
-| Our Free Model | `dsh-our-free-model` | 不登录、不填 API Key 的免费通道，含 DeepSeek V4.1 Flash、Kimi K3 等；2.0 起接入 LobsterAI、Qoder、TRAE、Cline、Loomy、Raccoon、MiniMax、ZCode、Gemini 等账号渠道 |
-| Providers Hub | `dsh-providers-hub` | 一个插件接入二十多家免费渠道的账号（华为云 CodeArts、腾讯 CodeBuddy、有道 LobsterAI、Qoder、TRAE、Cline、MiniMax、智谱 ZCode、Gemini、Accio、讯飞 AStudio 等），登录一次就在模型列表里多出该渠道的模型；带多账号池、静默续期与本地 OpenAI 兼容网关 |
 
 六个插件合计覆盖 **23 个第三方平台** —— 去重后的并集，一个平台只算一次。下面 23 行就是全部；第三列说明它由哪几张卡片提供（Qoder 三张卡片都能接，这里也只占一行）：
 

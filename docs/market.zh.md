@@ -17,7 +17,7 @@
 | **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速、按当前排序重设优先级 |
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 dsh-llm-error-retry 自己的配置页：规则、首字超时、Retry-After 上限、最大续写，保存即生效 |
-| **免费渠道** | Our Free Model / CodeArts / WorkBuddy / Trae / Qoder / Providers Hub 六个能直接补免费模型的插件，带 GitHub 地址（一键复制）与一键安装；Our Free Model 排第一张，Providers Hub 排最后一张 |
+| **免费渠道** | Providers Hub / Our Free Model / CodeArts / WorkBuddy / Trae / Qoder 六个能直接补免费模型的插件，带 GitHub 地址（一键复制）与一键安装；Providers Hub 排第一张 |
 | **局域网** | 把分组以 OpenAI 兼容接口开放给局域网：`model` 字段填路由名，总开关加每组开关，失败仍在服务端静默切换；`/v1/chat/completions` 与 `/v1/responses` 两种方言都认 |
 
 ![路由分组页签](preview-routing-groups.png)
@@ -93,22 +93,22 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 **免登录的只有 Our Free Model 一条。** 它内置的匿名免费通道不登录、不填 API Key 就能用；其余五个都要求你已经有对应平台的账号（或者本机已经登录了它的桌面客户端），插件只是把那份额度接进 DSH。桌面端另有 EAC 协付渠道。
 ## 免费渠道页签
 
-![免费渠道页签：Our Free Model 排在最上面](preview-free-channels.png)
+![免费渠道页签：每张卡片带 GitHub 地址、复制链接与一键安装](preview-free-channels.png)
 
-六个推荐渠道都能让模型列表多出几条可以白跑的模型，卡片顺序固定，Our Free Model 在最上面（只有它不登录、不填 Key 就能用），Providers Hub 在最后一张：
+六个推荐渠道都能让模型列表多出几条可以白跑的模型，卡片顺序固定，Providers Hub 在最上面，其后依次是 Our Free Model（六条里唯一不登录、不填 Key 就能用的）、CodeArts、WorkBuddy、Trae、Qoder：
 
+- **Providers Hub**（`dsh-providers-hub`，旧名 `dsh-codearts-auth`）：一个插件接入二十多家免费渠道的账号（清单见上一节），登录一次就在模型列表里多出该渠道的模型；带多账号池、静默续期与本地 OpenAI 兼容网关。
 - **Our Free Model**（`dsh-our-free-model`）：不登录、不填 API Key 的免费通道，含 DeepSeek V4.1 Flash、Kimi K3 等；2.0 起也接 LobsterAI、Qoder、TRAE、Cline、Loomy、Raccoon、MiniMax、ZCode、Gemini 十个账号渠道。
 - **CodeArts**（`dsh-codearts`）：华为云 CodeArts 账号自带的模型额度，内置 OAuth2 登录（PKCE + DPoP）。
 - **WorkBuddy**（`dsh-connect-workbuddy`）：本机已登录的 WorkBuddy 账号（国内版 / 国际版），按上游目录读积分倍率，支持换号与每日签到。
 - **Trae**（`dsh-connect-trae`）：本机已登录的 Trae 桌面端账号，国内版 / 企业版 / 国际版各注册一个 provider，附每日签到与积分读数。
 - **Qoder**（`@dmh2002/dsh-connect-qoder`）：Qoder（通义灵码）账号额度，只需一个 PAT（`pt-` 开头），支持多账号池与自动换号，国内版与国际版可同时启用。
-- **Providers Hub**（`dsh-providers-hub`，旧名 `dsh-codearts-auth`）：一个插件接入二十多家免费渠道的账号（清单见上一节），登录一次就在模型列表里多出该渠道的模型；带多账号池、静默续期与本地 OpenAI 兼容网关。
 
 卡片上三件事分开写清楚：**装没装**（读 profile 依赖）、**在线渠道**（读当前 llm 注册表）、**GitHub 地址**（一键复制）。所以「装了但没登录」不会显示成「没装」。
 
 Trae 与 Qoder 是专用连接器，与 Our Free Model 内置的同名渠道撞号：专用连接器装了，`trae` / `qoder` 这类 provider 就归它；没装则留给聚合渠道。同一时刻只算一次，两张卡片不会重复计数，也不会凭空丢渠道。
 
-Providers Hub 是第二个聚合渠道，认领顺序是专用连接器（`codearts` / `workbuddy` / `trae` / `qoder`）在前，然后聚合渠道按推荐表顺序认领：Our Free Model 先、Providers Hub 后，所以 Our Free Model 仍拿大头，Providers Hub 只拿没人认领的那些。它的 provider 正则不含 `codearts` 与 `workbuddy`，这两个 id 因此仍只算在专用卡片上。
+卡片顺序与认领顺序是两件事：卡片顺序由 `FREE_CHANNEL_LEAD_ID` 指定谁排第一，认领顺序仍按推荐表原数组走。Providers Hub 是第二个聚合渠道，认领顺序是专用连接器（`codearts` / `workbuddy` / `trae` / `qoder`）在前，然后聚合渠道按推荐表顺序认领：Our Free Model 先、Providers Hub 后，所以 Our Free Model 仍拿大头，Providers Hub 只拿没人认领的那些；裸 `qoder` 也照旧解析成 `ofm-qoder`。它的 provider 正则不含 `codearts` 与 `workbuddy`，这两个 id 因此仍只算在专用卡片上。
 
 安装按钮调的是宿主的 `pluginManager.installBundle` —— 与插件市场、`dsh plugin add` 同一条路径。需要批准构建脚本时只回报待批准项，**不代批**。装好之后它们的模型会出现在「模型」页签里，排进路由分组即可参与失败切换。
 
