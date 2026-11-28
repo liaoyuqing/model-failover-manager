@@ -1,0 +1,69 @@
+name: Release tarball
+
+# The marketplace entry downloads the version-independent asset name
+# model-failover-manager.tgz from releases/latest/download, so a release without
+# that asset is a broken install.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach the tarball to'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  tarball:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Pack and verify the tarball
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          tgz="$(npm pack --silent | tail -n 1)"
+          test -f "$tgz" || { echo "npm pack produced no tarball" >&2; exit 1; }
+          test "$tgz" = "model-failover-manager-$version.tgz" || {
+            echo "unexpected tarball name: $tgz" >&2
+            exit 1
+          }
+          tar -xzOf "$tgz" package/package.json > "$RUNNER_TEMP/packed-package.json"
+          VERSION="$version" PACKED="$RUNNER_TEMP/packed-package.json" node -e '
+            const fs = require("node:fs");
+            const packed = JSON.parse(fs.readFileSync(process.env.PACKED, "utf8"));
+            const problems = [];
+            if (packed.name !== "model-failover-manager") problems.push(`unexpected name ${packed.name}`);
+            if (packed.version !== process.env.VERSION) problems.push(`packed version ${packed.version} is not ${process.env.VERSION}`);
+            if (!packed.dsh?.bundle?.patch) problems.push("dsh.bundle.patch is missing");
+            if (!packed.engines?.dsh) problems.push("engines.dsh is missing");
+            if (problems.length > 0) {
+              console.error(problems.join("\n"));
+              process.exit(1);
+            }
+            console.log(`packed ${packed.name}@${packed.version}`);
+          '
+          cp "$tgz" model-failover-manager.tgz
+
+      - name: Attach the tarballs to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            model-failover-manager.tgz
+            model-failover-manager-*.tgz
