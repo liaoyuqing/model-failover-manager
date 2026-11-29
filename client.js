@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
     var API = '/api/model-failover'
     // dsh-llm-error-retry 的界面与配置 API 都挂在这个前缀上（同源，相对路径即可）。
     var RETRY_UI = '/llm-error-retry'
-    var VERSION = 'v31'
+    var VERSION = 'v32'
 
     /* ------------------------------------------------------------ styles -- */
     // 只用 ui-theme 已定义的 --dsw-alias-* token，不写硬编码兜底色：
@@ -622,13 +622,25 @@ window.__ModuleLoader__.load({
       return px === py || px === '' || py === ''
     }
     /**
-     * 日界线文案：Host 的 failResetHour 决定「当日失败」几点重置（北京时间）。
+     * 日界线文案：Host 的 failResetAt 决定「当日失败」几点重置（北京时间）。
      * Host 未返回该字段时（旧版）不提具体时间，只说按日重置——写死 8 点会
      * 与实际行为不符。
      */
     function dayBoundaryText(status) {
       var h = status && typeof status.failResetHour === 'number' ? status.failResetHour : null
-      return h === null ? '每天自动重置' : '每天北京时间 ' + h + ':00 自动重置'
+      if (h === null) return '每天自动重置'
+      var m = status && typeof status.failResetMinute === 'number' ? status.failResetMinute : 0
+      return '每天北京时间 ' + h + ':' + (m < 10 ? '0' + m : String(m)) + ' 自动重置'
+    }
+    /**
+     * 当前生效的日界线（时/分），供输入控件回显；Host 未返回时按 8:00 兜底。
+     * @param {object|null} status - /status 的响应。
+     * @returns {{hour: number, minute: number}} 时（0..23）与分（0..59）。
+     */
+    function resetAtOf(status) {
+      var h = status && typeof status.failResetHour === 'number' ? status.failResetHour : 8
+      var m = status && typeof status.failResetMinute === 'number' ? status.failResetMinute : 0
+      return { hour: h, minute: m }
     }
 
     /* ------------------------------------------------------ 看板格式化 -- */
@@ -2992,7 +3004,11 @@ window.__ModuleLoader__.load({
           tempRows.length > 0 && e('div', { style: { marginBottom: '10px' } },
             e('div', { style: S.hint }, '上游限流退避（bili 限流闸门等）：这类失败自带到期时刻，到时间自动恢复并重新参与路由，不计入当日失败，也不需要手动恢复。'),
             tempRows),
-          e('div', { style: S.hint }, '当日（按北京时间）彻底失败（所有重试耗尽）的模型不会参与路由；每天 ' + dayBoundaryText(status) + ' 自动重置，或点「恢复」立即重新启用。下面记录最近一次失败的原因（重启后保留，仅当日可见）。'),
+          e('div', { style: S.hint }, '当日（按北京时间）彻底失败（所有重试耗尽）的模型不会参与路由；' + dayBoundaryText(status) + '，或点「恢复」立即重新启用。下面记录最近一次失败的原因（重启后保留，仅当日可见）。'),
+          // 重置时刻就在这里改：用户看到失败列表想到的第一件事就是「什么时候能恢复」，
+          // 让他跑到设置页去改会多一次往返。与设置页共用同一条设置（settings.failResetAt）。
+          e('div', { style: { margin: '2px 0 10px' } },
+            e(FailureResetTimeControl, { status: status, onSaved: refreshStatus })),
           failedList.length === 0 && e('div', { style: S.hint }, '当日暂无失败模型。'),
           failedList.length > 0 && e('button', {
             style: Object.assign({}, S.btn, { marginBottom: '8px' }),
@@ -3545,6 +3561,81 @@ window.__ModuleLoader__.load({
     }
 
     /* ====================================================== 设置页组件 == */
+    /**
+     * 「失败整体重置时刻」控件：时/分两个输入 + 保存 + 跟随 config。
+     *
+     * 放在设置页与弹窗的「失败模型」页签两处，所以抽成一个组件而不是复制两份：
+     * 两处改的必须是同一条设置（settings.failResetAt），任何一处保存后另一处
+     * 靠 /status 轮询刷新回显。
+     *
+     * 输入是文本而不是 number：时/分要允许「9」「09」两种写法，且空串表示
+     * 「跟随时不要改」，用 number 输入框会把它变成 NaN 并立刻清空内容。
+     */
+    function FailureResetTimeControl(props) {
+      var cur = resetAtOf(props.status)
+      var hPair = React.useState(String(cur.hour)); var hText = hPair[0]; var setHText = hPair[1]
+      var mPair = React.useState(cur.minute < 10 ? '0' + cur.minute : String(cur.minute)); var mText = mPair[0]; var setMText = mPair[1]
+      var sPair = React.useState(''); var saveMsg = sPair[0]; var setSaveMsg = sPair[1]
+      // 生效值变了（另一处保存过、或刷新后 Host 换了个值）就同步回显；
+      // 只在「外部值」变化时覆盖，避免用户正在输入时被轮询打断。
+      var synced = React.useRef(cur.hour + ':' + cur.minute)
+      React.useEffect(function () {
+        var key = cur.hour + ':' + cur.minute
+        if (key === synced.current) return
+        synced.current = key
+        setHText(String(cur.hour))
+        setMText(cur.minute < 10 ? '0' + cur.minute : String(cur.minute))
+      }, [cur.hour, cur.minute])
+
+      function save() {
+        var h = Number(String(hText).trim())
+        var m = Number(String(mText).trim())
+        if (!Number.isInteger(h) || h < 0 || h > 23) { setSaveMsg('小时需为 0–23 的整数'); return }
+        if (!Number.isInteger(m) || m < 0 || m > 59) { setSaveMsg('分钟需为 0–59 的整数'); return }
+        setSaveMsg('')
+        apiSend(API + '/settings', 'POST', { failResetAt: { hour: h, minute: m } }).then(function (res) {
+          if (res && res.ok === false) { setSaveMsg((res && res.error) || '保存失败'); return }
+          setSaveMsg('已保存')
+          if (props.onSaved) props.onSaved()
+        }).catch(function (err) { setSaveMsg('保存失败：' + String((err && err.message) || err)) })
+      }
+      function followConfig() {
+        setSaveMsg('')
+        apiSend(API + '/settings', 'POST', { failResetAt: null }).then(function (res) {
+          if (res && res.ok === false) { setSaveMsg((res && res.error) || '保存失败'); return }
+          setSaveMsg('已改为跟随 cordis.yml')
+          if (props.onSaved) props.onSaved()
+        }).catch(function (err) { setSaveMsg('保存失败：' + String((err && err.message) || err)) })
+      }
+
+      var overridden = !!(props.status && props.status.settings && props.status.settings.failResetAt)
+      return e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '2px 0' } },
+        e('span', { style: { fontSize: '11px', opacity: .6 } }, '每天'),
+        e('input', {
+          style: Object.assign({}, S.prio, { width: '38px' }),
+          value: hText, inputMode: 'numeric', maxLength: 2,
+          'aria-label': '失败重置时刻（小时，北京时间）',
+          title: '小时（0–23，北京时间）',
+          onChange: function (ev) { setHText(ev.currentTarget.value) },
+        }),
+        e('span', { style: { fontSize: '11px', opacity: .6 } }, ':'),
+        e('input', {
+          style: Object.assign({}, S.prio, { width: '38px' }),
+          value: mText, inputMode: 'numeric', maxLength: 2,
+          'aria-label': '失败重置时刻（分钟）',
+          title: '分钟（0–59）',
+          onChange: function (ev) { setMText(ev.currentTarget.value) },
+        }),
+        e('span', { style: { fontSize: '11px', opacity: .6 } }, '（北京时间）重置全部失败'),
+        e('button', { style: S.btn, onClick: save }, '保存'),
+        overridden && e('button', {
+          style: S.btn,
+          title: '清除这里的覆盖，改回 cordis.yml 里 failResetHour / failResetMinute 的出厂值',
+          onClick: followConfig,
+        }, '跟随配置'),
+        saveMsg !== '' && e('span', { style: { fontSize: '11px', opacity: .65 } }, saveMsg))
+    }
+
     function SettingsSection() {
       var stPair = React.useState(statusCache); var status = stPair[0]; var setStatus = stPair[1]
       var editPair = React.useState(null); var editing = editPair[0]; var setEditing = editPair[1]
@@ -3729,7 +3820,14 @@ window.__ModuleLoader__.load({
               e('span', { style: { flex: 1, fontSize: '12px' } }, f.provider + '/' + f.model + '（失败 ' + (f.count || 1) + ' 次）'),
               e('button', { style: S.btn, onClick: function () { apiSend(API + '/failed/reset', 'POST', { provider: f.provider, model: f.model }).then(refresh) } }, '恢复'))
           }),
-        e('div', { style: { fontSize: '11px', opacity: .5, marginTop: '16px' } }, '失败状态每天 ' + dayBoundaryText(status) + ' 自动重置（日界线可在 cordis.yml 的 failResetHour 调）；会话成功完成一轮也会立即恢复对应模型。'),
+        e('div', { style: S.toggleRow },
+          e('div', { style: { flex: 1, minWidth: 0 } },
+            e('div', { style: { fontSize: '13px', fontWeight: 600 } }, '失败整体重置时刻'),
+            e('div', { style: { fontSize: '11px', opacity: .6 } },
+              '每天到点后，所有模型的「当日失败」一起过期，重新参与路由。只影响彻底失败；'
+              + '上游限流那类带到期时刻的临时失败照旧到点自动恢复，不受这里影响。'),
+            e(FailureResetTimeControl, { status: status, onSaved: refresh }))),
+        e('div', { style: { fontSize: '11px', opacity: .5, marginTop: '16px' } }, '失败状态' + dayBoundaryText(status) + '（日界线可在上面改，或在 cordis.yml 的 failResetHour / failResetMinute 里调）；会话成功完成一轮也会立即恢复对应模型。'),
         editing && e(GroupEditor, {
           key: 'editor',
           editing: editing,

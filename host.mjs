@@ -67,6 +67,10 @@
  *   分组里有压缩代理看得见的模型时优先用那些，全组都不可压缩时才退回它们
  *   （不至于让只配了 qoder 的分组变成无模型可用）；
  * - 失败时把结论写进 /status.compressionGuard，并给一行可执行的「修法」。
+ *
+ * 豆包 /chat/completion（单数）与 trae 的 SOLO wire 属于同一类「端点不在白名单」：
+ * 正文是明文，只是路径名对不上，所以真正的解法是把请求改道成 bili 认得的协议跑一趟
+ * （见 doubao-compress-shim.mjs / trae-compress-shim.mjs），而不是认命降级。
  */
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -103,6 +107,16 @@ const TRAE_SHIM_MODULE = './trae-compress-shim.mjs'
 const TRAE_SHIM_BUILD = '3'
 /** 接管的渠道（裸 id）；前缀由 llm 门面加在注册表侧，shim 自己剥前缀。 */
 const TRAE_SHIM_PROVIDERS = new Set(['trae', 'trae-enterprise', 'trae-global'])
+// 豆包压缩 shim（见 doubao-compress-shim.mjs 顶部）：豆包对话端点 /chat/completion 是单数，
+// 不在 bili 的端点白名单里，于是整段历史被 DIRECT 直发、一次也不压缩（bili 生效又会关掉
+// 宿主的 compaction-basic），超长提示直撞上游参数校验 → 710020202。shim 把拍平正文还原成
+// OpenAI messages 经 bili 压缩，再用压缩结果回填原始豆包 body 直发上游；回程把上游原文
+// 交回 adapter（bili 的返回腿会丢掉豆包的 event: 行，所以不走它的回程）。
+const DOUBAO_SHIM_MODULE = './doubao-compress-shim.mjs'
+/** 构建号：改动 doubao-compress-shim.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
+const DOUBAO_SHIM_BUILD = '5'
+/** 接管的渠道（裸 id）。 */
+const DOUBAO_SHIM_PROVIDERS = new Set(['doubao'])
 // 局域网网关（见 lan-gateway.mjs）：把路由分组以 OpenAI 兼容接口开放给局域网。
 // 和两个 shim 一样用带构建号的动态 import：改网关后重载插件就能换上新代码。
 const LAN_GATEWAY_MODULE = './lan-gateway.mjs'
@@ -131,7 +145,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v135' // 局域网网关改必选 Bearer 令牌 + 默认不发 CORS 头
+const HOST_VERSION = 'v140' // 「当日失败」日界线支持分钟精度，且可在设置页/弹窗里改（settings.failResetAt）
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -332,6 +346,14 @@ function beijingWeekday(atMs) {
  * 改这个值只需改 cordis.yml，Loader 会带新 config 重新 apply，无需重启。
  */
 const DEFAULT_FAIL_RESET_HOUR = 8
+/**
+ * 日界线的分钟部分，默认 0 分。
+ *
+ * 日界线只用「整点」时，想把重置挪到 09:30 就做不到；而失败往往集中在某个
+ * 时段（例如上游额度在 09:00 前后结算完），分钟精度的差别就是「挡到 9 点」
+ * 与「挡到 9:30」的差别。缺省 0 分与旧行为完全一致。
+ */
+const DEFAULT_FAIL_RESET_MINUTE = 0
 
 /**
  * 不走 Our Free Model 同模型换号的 provider，默认只有 codearts。
@@ -362,17 +384,26 @@ const DEFAULT_OFM_HANDOFF_EXCLUDE_PROVIDERS = ['codearts']
 const OFM_PROVIDER_PREFIX = 'ofm-'
 
 /**
- * 「当日」= 北京时间以 failResetHour 为日界线的日期。
+ * 「当日」= 北京时间以日界线（当天第几分钟）为起点的日期。
  *
- * 实现：先减去 failResetHour 小时，再按北京时间取日期。Asia/Shanghai 无
- * 夏令时，减固定小时数不会跨 DST 跳变，因此结果恰是「日界线平移后的日期」；
+ * 实现：先把时刻往回拨 `boundaryMinutes` 分钟，再按北京时间取日期。Asia/Shanghai
+ * 无夏令时，拨固定分钟数不会跨 DST 跳变，因此结果恰是「日界线平移后的日期」；
  * 用 `Date.UTC` 拼时间戳会引入本机时区误差，故不这么做。
  * 失败标记、当日计数、`/status` 的当日过滤都用它。
+ *
+ * @param {number} boundaryMinutes - 日界线在当天的第几分钟（0..1439）。
+ * @returns {string} 平移后的北京时间日期 `YYYY-MM-DD`。
  */
-function failDayKey(failResetHour) {
-  const p = beijingParts(Date.now() - failResetHour * 3600_000)
+function failDayKey(boundaryMinutes) {
+  const p = beijingParts(Date.now() - boundaryMinutes * 60_000)
   return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
 }
+/**
+ * 日界线的小时视图：分钟数 → 北京时间整点（0..23）。
+ * @param {number} boundaryMinutes - 日界线在当天的第几分钟。
+ * @returns {number} 0..23 的小时。
+ */
+function resetHourOf(boundaryMinutes) { return Math.floor(boundaryMinutes / 60) }
 
 export function apply(ctx, config = {}) {
   // cordis core 4.0.0-rc.12（dsh 0.2.2-rc.3）把 ctx.root 实例属性改成了
@@ -398,15 +429,32 @@ export function apply(ctx, config = {}) {
     : join(process.env['DSH_HOME'] || join(homedir(), '.dsh'), DATA_DIR_DEFAULT)
   try { mkdirSync(dataDir, { recursive: true }) } catch {}
 
-  // 「当日失败」日界线小时（北京时间）：缺省 8 点。非法值回退默认值——
+  // 「当日失败」日界线（北京时间）：缺省 8 点整。非法值回退默认值——
   // 这个值只影响重置时刻，配错不该让插件起不来。
+  //
+  // 出厂值分两半：`failResetHour`（0..23 整点）与 `failResetMinute`（0..59 分，
+  // 缺省 0）。拆成两个键而不是一个 "HH:MM" 字符串，是为了让旧配置里的
+  // `failResetHour: 9` 原样继续有效，不需要迁移。
   const failResetHourRaw = config.failResetHour
-  const failResetHour = (typeof failResetHourRaw === 'number' && Number.isInteger(failResetHourRaw) && failResetHourRaw >= 0 && failResetHourRaw <= 23)
+  const configFailResetHour = (typeof failResetHourRaw === 'number' && Number.isInteger(failResetHourRaw) && failResetHourRaw >= 0 && failResetHourRaw <= 23)
     ? failResetHourRaw
     : DEFAULT_FAIL_RESET_HOUR
-  if (failResetHourRaw !== undefined && failResetHour === DEFAULT_FAIL_RESET_HOUR && failResetHourRaw !== DEFAULT_FAIL_RESET_HOUR) {
+  if (failResetHourRaw !== undefined && configFailResetHour === DEFAULT_FAIL_RESET_HOUR && failResetHourRaw !== DEFAULT_FAIL_RESET_HOUR) {
     ctx.logger.warn(`[model-failover] config.failResetHour=${JSON.stringify(failResetHourRaw)} 非法（需 0..23 整数），回退 ${DEFAULT_FAIL_RESET_HOUR}`)
   }
+  const failResetMinuteRaw = config.failResetMinute
+  const configFailResetMinute = (typeof failResetMinuteRaw === 'number' && Number.isInteger(failResetMinuteRaw) && failResetMinuteRaw >= 0 && failResetMinuteRaw <= 59)
+    ? failResetMinuteRaw
+    : DEFAULT_FAIL_RESET_MINUTE
+  if (failResetMinuteRaw !== undefined && configFailResetMinute === DEFAULT_FAIL_RESET_MINUTE && failResetMinuteRaw !== DEFAULT_FAIL_RESET_MINUTE) {
+    ctx.logger.warn(`[model-failover] config.failResetMinute=${JSON.stringify(failResetMinuteRaw)} 非法（需 0..59 整数），回退 ${DEFAULT_FAIL_RESET_MINUTE}`)
+  }
+  /**
+   * 生效的日界线：设置页改过就用存下的（settings.failResetAt），否则跟随 config。
+   * 存 `{hour, minute}` 而不是分钟数：界面输入的就是时/分，落盘后一眼可读。
+   * @type {{hour: number, minute: number}}
+   */
+  let failResetAt = { hour: configFailResetHour, minute: configFailResetMinute }
   // 不走 Our Free Model 换号的 provider（见 DEFAULT_OFM_HANDOFF_EXCLUDE_PROVIDERS）。
   // 非法值回退默认名单：名单只决定「先换号还是先换模型」，配错不该让插件起不来，
   // 但也不能因为一个手写的错值把 codearts 重新卷回换号流程。
@@ -603,6 +651,19 @@ export function apply(ctx, config = {}) {
     ctx.logger.warn(`[model-failover] config.traeShimPort=${JSON.stringify(traeShimPortRaw)} 非法（需 1..65535 整数），回退 47011`)
   }
 
+  // 豆包压缩 shim：默认**开启**（与 trae 同理，装不上只告警，豆包照常直发）。
+  // 只依赖 llm 注册表里一个活 adapter，不碰任何第三方内部模块。
+  const doubaoShimRaw = config.doubaoShim
+  const doubaoShimEnabled = typeof doubaoShimRaw === 'boolean' ? doubaoShimRaw : true
+  if (doubaoShimRaw !== undefined && typeof doubaoShimRaw !== 'boolean') {
+    ctx.logger.warn(`[model-failover] config.doubaoShim=${JSON.stringify(doubaoShimRaw)} 非法（需布尔值），回退 true`)
+  }
+  const doubaoShimPortRaw = config.doubaoShimPort
+  const doubaoShimPort = Number.isInteger(doubaoShimPortRaw) && doubaoShimPortRaw > 0 && doubaoShimPortRaw < 65536 ? doubaoShimPortRaw : 47031
+  if (doubaoShimPortRaw !== undefined && doubaoShimPort !== doubaoShimPortRaw) {
+    ctx.logger.warn(`[model-failover] config.doubaoShimPort=${JSON.stringify(doubaoShimPortRaw)} 非法（需 1..65535 整数），回退 47031`)
+  }
+
   // CodeArts 凭据镜像（见 codearts-resign-bridge.mjs）：dsh-codearts 的 AK/SK 随刷新轮换，
   // 而 billion-context 改写请求体后必须用「入站 AK 对应的那份」凭据重签，否则 403
   // signed_request_requires_resign → 账号被连带 disable。默认开启：它只在装了 CodeArts
@@ -668,8 +729,10 @@ export function apply(ctx, config = {}) {
     ctx.logger.warn(`[model-failover] config.capacitySwitchRevertMs=${JSON.stringify(capacitySwitchRevertRaw)} 非法（需 >=0 的整数），回退 30000`)
   }
 
-  /** 「当日」键：以 failResetHour 为日界线、按北京时间取日期 */
-  const todayKey = () => failDayKey(failResetHour)
+  /** 生效日界线在当天的第几分钟（0..1439）；设置页改完立刻按新值算。 */
+  const resetBoundaryMinutes = () => failResetAt.hour * 60 + failResetAt.minute
+  /** 「当日」键：以生效日界线为准、按北京时间取日期 */
+  const todayKey = () => failDayKey(resetBoundaryMinutes())
 
   const groupsFile = join(dataDir, 'groups.json')
   const failedFile = join(dataDir, 'failed.json')
@@ -776,7 +839,7 @@ export function apply(ctx, config = {}) {
   const ZERO_CREDIT_MAX_MS = 24 * 3600_000
 
   /**
-   * 积分为 0 的账号该被跳过到什么时候：当日日界线（`failResetHour`）。
+   * 积分为 0 的账号该被跳过到什么时候：当日日界线（生效的 `failResetAt`）。
    *
    * 为什么用日界线而不是固定的 N 小时：渠道额度按自然日结算，用户看到的是
    * 「今天这个号没积分了」。写成一个跨日界线还活着的标记，会在额度已经恢复后
@@ -790,10 +853,11 @@ export function apply(ctx, config = {}) {
    * @returns {number} 跳过标记的到期时刻。
    */
   function zeroCreditSkipUntil(nowMs = Date.now()) {
-    const p = beijingParts(nowMs - failResetHour * 3600_000)
-    // 北京时间午夜（= UTC+8 当日 00:00）加一天，再挪到日界线小时。
+    const minutes = resetBoundaryMinutes()
+    const p = beijingParts(nowMs - minutes * 60_000)
+    // 北京时间午夜（= UTC+8 当日 00:00）加一天，再挪到日界线时刻（含分钟）。
     const nextDayMidnightUtc = Date.UTC(p.year, p.month - 1, p.day) + 24 * 3600_000
-    const boundary = nextDayMidnightUtc - 8 * 3600_000 + failResetHour * 3600_000
+    const boundary = nextDayMidnightUtc - 8 * 3600_000 + minutes * 60_000
     return Math.min(Math.max(boundary, nowMs + 60_000), nowMs + ZERO_CREDIT_MAX_MS)
   }
 
@@ -924,6 +988,10 @@ export function apply(ctx, config = {}) {
     // 账号换号开关：null = 跟随 config 的出厂值（默认关闭），改过就以存下的值为准。
     ofmAccountHandoff: null,
     ofmSwitchOnTurnEnd: null,
+    // 「当日失败」日界线的界面覆盖：{ hour, minute } 或 null（= 跟随 config 的
+    // failResetHour / failResetMinute）。存对象而不是分钟数，是因为界面输入的就是
+    // 时/分，落盘后一眼可读，也不用在两边各写一份换算。
+    failResetAt: null,
   }, readJson(settingsFile, {}))
 
   // 账号换号的生效值：设置页改过就用存下的，否则跟随 config。
@@ -941,6 +1009,36 @@ export function apply(ctx, config = {}) {
   } else if (settings.ofmSwitchOnTurnEnd !== null) {
     ctx.logger.warn(`[model-failover] settings.ofmSwitchOnTurnEnd=${JSON.stringify(settings.ofmSwitchOnTurnEnd)} 非法（需布尔值或 null），按未覆盖处理，跟随 config 的 ${configSwitchOnTurnEnd}`)
     settings.ofmSwitchOnTurnEnd = null
+  }
+
+  /**
+   * 校验并规整一个日界线值。
+   *
+   * 落盘的是用户在界面里填的时刻，坏值不该让插件起不来：认不出就当成「没覆盖」，
+   * 回落到 config 的出厂值，界面重新显示出厂时刻，用户再填一次就好。
+   *
+   * @param {unknown} raw - settings.json 或请求体里的原始值。
+   * @returns {{hour: number, minute: number}|null} 规整后的时刻，或 null 表示无效。
+   */
+  function normalizeFailResetAt(raw) {
+    if (raw === null || raw === undefined) return null
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null
+    const hour = raw.hour
+    const minute = raw.minute
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) return null
+    if (!Number.isInteger(minute) || minute < 0 || minute > 59) return null
+    return { hour, minute }
+  }
+  {
+    const saved = normalizeFailResetAt(settings.failResetAt)
+    if (saved !== null) {
+      settings.failResetAt = saved
+      failResetAt = saved
+      ctx.logger.info(`[model-failover] 「当日失败」日界线：北京时间 ${saved.hour}:${String(saved.minute).padStart(2, '0')}（界面覆盖）`)
+    } else if (settings.failResetAt !== null) {
+      ctx.logger.warn(`[model-failover] settings.failResetAt=${JSON.stringify(settings.failResetAt)} 非法（需 {hour:0..23, minute:0..59} 或 null），按未覆盖处理，跟随 config 的 ${configFailResetHour}:${String(configFailResetMinute).padStart(2, '0')}`)
+      settings.failResetAt = null
+    }
   }
 
   /**
@@ -988,6 +1086,10 @@ export function apply(ctx, config = {}) {
   let traeShimHandle = null
   /** 启动失败原因，随 /status.traeShim 回传 */
   let traeShimStartError = null
+  /** 豆包压缩 shim 的句柄（见 doubao-compress-shim.mjs） */
+  let doubaoShimHandle = null
+  /** 启动失败原因，随 /status.doubaoShim 回传 */
+  let doubaoShimStartError = null
   /** 一次性诊断：shim 装载时 llm 注册表长什么样 */
   let shimRegistryProbe = null
   /** shim 启动异常（详情进 /status，方便不翻日志） */
@@ -3685,9 +3787,32 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * 豆包压缩 shim 此刻是否接管了该 provider（见 doubao-compress-shim.mjs 顶部）。
+   *
+   * 与 trae 同形：effective 只是「至少接管了一条」，还得本 provider 的路由在 targets
+   * 里才算覆盖 —— 豆包在注册表里有 caa-doubao 这类带前缀的 id，按裸名比。
+   *
+   * @param {string} provider - provider id。
+   * @returns {boolean} 已接管则为 true。
+   */
+  function doubaoShimCovers(provider) {
+    if (!DOUBAO_SHIM_PROVIDERS.has(bareProvider(provider))) return false
+    if (doubaoShimHandle === null) return false
+    try {
+      const st = doubaoShimHandle.status()
+      if (st === null || st.effective !== true) return false
+      const targets = Array.isArray(st.targets) ? st.targets : []
+      const bare = bareProvider(provider)
+      return targets.some(id => bareProvider(id) === bare)
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * 任意压缩 shim 是否已把这家的请求改道成「明文先过 bili」。
    *
-   * 两家 shim 的覆盖范围互不相交（qoder/qodercn 与 trae 系），合起来才对：
+   * 三家 shim 的覆盖范围互不相交（qoder/qodercn、trae 系、豆包），合起来才对：
    * 只查 qoder shim 会让 trae 在 uncompressedProviders 里时永远被判成旁路，
    * 于是被降级到兜底候选 —— 而它其实一直有压缩。
    *
@@ -3695,7 +3820,7 @@ export function apply(ctx, config = {}) {
    * @returns {boolean} 任一 shim 已接管则为 true。
    */
   function shimCovers(provider) {
-    return qoderShimCovers(provider) || traeShimCovers(provider)
+    return qoderShimCovers(provider) || traeShimCovers(provider) || doubaoShimCovers(provider)
   }
 
   /** 最近一次压缩旁路的失败结论，随 /status 回传 */
@@ -3754,8 +3879,8 @@ export function apply(ctx, config = {}) {
       if (!compressionGapOf(bareProvider(m.provider))) continue
       degradedSessions.push({ sessionId, provider: m.provider, model: m.model })
     }
-    // 两家 shim 的覆盖名单合起来看：qoder/qodercn 与 trae 系互不相交，各自一条产线。
-    const shimProviders = [...new Set([...QODER_SHIM_PROVIDERS, ...TRAE_SHIM_PROVIDERS])]
+    // 三家 shim 的覆盖名单合起来看：互不相交，各自一条产线。
+    const shimProviders = [...new Set([...QODER_SHIM_PROVIDERS, ...TRAE_SHIM_PROVIDERS, ...DOUBAO_SHIM_PROVIDERS])]
     return {
       enabled: compactionGuard,
       biliActive: biliCompactionActive(),
@@ -4826,7 +4951,13 @@ export function apply(ctx, config = {}) {
         defaultBinding: defaultBinding ? { groupId: defaultBinding.groupId, mode: defaultBinding.groupId ? defaultBinding.mode : null } : null,
         activeModels: [...overrides.entries()].map(([sessionId, m]) => ({ sessionId, provider: m.provider, model: m.model, effort: m.effort ?? null })),
         settings,
-        failResetHour,
+        // 生效的「当日失败」日界线（北京时间）：界面按这两个字段显示与编辑。
+        // 小时单独给一份是为了兼容只读 failResetHour 的旧客户端。
+        failResetHour: failResetAt.hour,
+        failResetMinute: failResetAt.minute,
+        // config 里的出厂值：界面据此说明「当前是跟随 config 还是被改过」
+        configFailResetHour,
+        configFailResetMinute,
         // 账号换号总开关：false 时失败一律走分组路由换模型，池与积分完全不碰
         ofmAccountHandoff,
         // 会话没跑完就收尾时换模型（输出上限/病态重复等退化类）：开关 + 退化模型的冷却时长
@@ -4850,6 +4981,8 @@ export function apply(ctx, config = {}) {
         qoderShim: { ...describeQoderShim(), registryProbe: shimRegistryProbe, startError: shimStartError },
         // trae 压缩 shim：接管了哪些 adapter、压缩前后正文变化、回程重建情况
         traeShim: describeTraeShim(),
+        // 豆包压缩 shim：接管、压缩比、回程原文是否取到
+        doubaoShim: describeDoubaoShim(),
         // CodeArts 凭据镜像：谁被镜像到哪几个 ref、上次成功/失败在什么时候
         resignBridge: describeResignBridge(),
         // 局域网转发：监听地址、可复制给客户端的 baseUrl、各路由累计与最近请求
@@ -5028,6 +5161,27 @@ export function apply(ctx, config = {}) {
       try {
         const body = JSON.parse((await readBody(req)) || '{}')
         if (typeof body.dialogMode === 'boolean') settings.dialogMode = body.dialogMode
+        // failResetAt：设置页与弹窗里的「失败整体重置时刻」。null = 清掉覆盖、回落
+        // config 的出厂值。改完立刻生效：todayKey() 每次都按 failResetAt 现算，
+        // 所以不必重启宿主，也不需要迁移已有的失败记录——旧记录按新的日界线重算
+        // 「是不是今天」，落在旧日界里的自然过期。
+        if ('failResetAt' in body) {
+          const raw = body.failResetAt
+          if (raw === null || raw === '') {
+            settings.failResetAt = null
+            failResetAt = { hour: configFailResetHour, minute: configFailResetMinute }
+            ctx.logger.info(`[model-failover] 「当日失败」日界线改为跟随 config（${failResetAt.hour}:${String(failResetAt.minute).padStart(2, '0')}）`)
+          } else {
+            const normalized = normalizeFailResetAt(raw)
+            if (normalized === null) {
+              sendJson(res, 400, { ok: false, error: 'failResetAt 需为 {hour:0..23, minute:0..59}，或 null 表示跟随 config' })
+              return
+            }
+            settings.failResetAt = normalized
+            failResetAt = normalized
+            ctx.logger.info(`[model-failover] 「当日失败」日界线设为北京时间 ${normalized.hour}:${String(normalized.minute).padStart(2, '0')}`)
+          }
+        }
         // metricsSort：看板表头排序的持久化。显式传 null 表示「回到默认序」，
         // 也是合法的保存动作，所以用 `in` 判断而不是 truthy 判断。
         if ('metricsSort' in body) settings.metricsSort = normalizeMetricsSort(body.metricsSort)
@@ -5625,6 +5779,40 @@ export function apply(ctx, config = {}) {
     })()
   }
 
+  /* ==================== 豆包压缩 shim ==================== */
+  //
+  // 豆包的对话端点 /chat/completion 是单数，不在 bili 的白名单里（认的是 /chat/completions），
+  // 于是整段历史被 DIRECT 直发、拿不到任何压缩；而 bili 生效又会关掉宿主的 compaction-basic，
+  // 会话一长就直撞上游参数校验（710020202）。shim 把「协议差异」挪到压缩两端：上行把拍平
+  // 正文还原成 OpenAI messages 让 bili 压缩，回程用压缩结果回填原始豆包 body 直发上游，
+  // 再把上游原文交回 adapter。
+  /** /status 用；shim 还没起来时也要能说明原因 */
+  function describeDoubaoShim() {
+    if (doubaoShimHandle !== null) return { enabled: true, ...doubaoShimHandle.status() }
+    return {
+      enabled: false, installed: false, effective: false, port: doubaoShimPort,
+      startError: doubaoShimStartError,
+      reason: doubaoShimEnabled ? '启动中或启动失败（见日志）' : 'config doubaoShim=false',
+    }
+  }
+  if (doubaoShimEnabled) {
+    void (async () => {
+      try {
+        const shimModule = await import(DOUBAO_SHIM_MODULE + '?v=' + DOUBAO_SHIM_BUILD)
+        doubaoShimHandle = await shimModule.startDoubaoCompressShim({ ctx, logger: ctx.logger, port: doubaoShimPort })
+        const st = doubaoShimHandle.status()
+        if (st.effective === true) {
+          ctx.logger.info(`[model-failover] 豆包压缩 shim 就绪：127.0.0.1:${st.port} 已接管 ${(st.targets ?? []).join('/')}（历史经 bili 压缩后回填豆包 body 直发上游）`)
+        } else {
+          ctx.logger.warn(`[model-failover] 豆包压缩 shim 未接管任何 adapter：${(st.notes ?? []).join('; ') || '未知原因'}（豆包请求仍按未压缩直发）`)
+        }
+      } catch (err) {
+        doubaoShimStartError = String(err && err.message ? err.message : err)
+        ctx.logger.warn(`[model-failover] 豆包压缩 shim 启动失败：${doubaoShimStartError}`)
+      }
+    })()
+  }
+
   /* ==================== 局域网网关 ==================== */
   //
   // 把路由分组以 OpenAI 兼容接口开放给局域网（见 lan-gateway.mjs）。网关只做
@@ -5894,6 +6082,7 @@ export function apply(ctx, config = {}) {
     disposeStop()
     if (qoderShimHandle) qoderShimHandle.stop()
     if (traeShimHandle) traeShimHandle.stop()
+    if (doubaoShimHandle) doubaoShimHandle.stop()
     void stopLanGatewayNow()
     if (resignBridgeHandle) resignBridgeHandle.stop()
     if (routeDisposer) routeDisposer()
