@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
     var API = '/api/model-failover'
     // dsh-llm-error-retry 的界面与配置 API 都挂在这个前缀上（同源，相对路径即可）。
     var RETRY_UI = '/llm-error-retry'
-    var VERSION = 'v32'
+    var VERSION = 'v33'
 
     /* ------------------------------------------------------------ styles -- */
     // 只用 ui-theme 已定义的 --dsw-alias-* token，不写硬编码兜底色：
@@ -822,8 +822,18 @@ window.__ModuleLoader__.load({
       var groupNoticePair = React.useState(null); var groupNotice = groupNoticePair[0]; var setGroupNotice = groupNoticePair[1]
       /** 数据看板的指标说明是否展开：默认收起，把高度留给表格 */
       var metricsHelpPair = React.useState(false); var metricsHelp = metricsHelpPair[0]; var setMetricsHelp = metricsHelpPair[1]
-      /** 看板日期筛选：{ since, until } 均为 YYYY-MM-DD（北京时间整天）；空串 = 不限 */
-      var rangePair = React.useState({ since: '', until: '' })
+      /**
+       * 看板日期筛选：{ since, until } 均为 YYYY-MM-DD（北京时间整天）；空串 = 不限。
+       *
+       * 初值是「今天」而不是「全部」：打开看板要回答的是「这会儿跑得怎么样」，
+       * 历史累计数（尤其 token 与成功率）摊上几个月就看不出当天状况。初值在
+       * useState 的惰性初始化里算，避免每次渲染都做一次时区格式化。想看全部
+       * 点「全部」即可，清掉筛选就回到不限区间。
+       */
+      var rangePair = React.useState(function () {
+        var today = beijingToday()
+        return { since: today, until: today }
+      })
       var range = rangePair[0]; var setRange = rangePair[1]
       // 测速轮询的 effect 只在 running 变化时重建，闭包里拿着启动那一刻的 range；
       // 测速期间改过日期筛选时，任务结束时直接调 refreshMetrics 会拉错区间。
@@ -2248,6 +2258,11 @@ window.__ModuleLoader__.load({
         var noneSampled = rows.length > 0 && rows.every(function (r) { return !(r.samples > 0) })
         var now = Date.now()
         var defaultHint = defConc === null ? '' : (defConc === 0 ? '当前默认不限（0）' : '当前默认 ' + defConc)
+        // 默认视角（今天）不算「筛选」：提示只在用户换了日期或点了「全部」时出现，
+        // 否则一进看板就挂着一句灰字，把默认状态说成被动选择。
+        var today = beijingToday()
+        var rangeFiltered = !!(range.since || range.until)
+          && !(range.since === today && range.until === today)
 
         // ---- 「按当前排序重设优先级」与「一键测速」共用的一份目标清单 ----
         //
@@ -2579,7 +2594,9 @@ window.__ModuleLoader__.load({
               title: '清除日期筛选，统计全部保留的样本',
               onClick: function () { setRange({ since: '', until: '' }) },
             }, '全部'),
-            (range.since || range.until) && e('span', { style: { fontSize: '11px', opacity: .5 } },
+            // 默认区间就是今天，此时不必再提示「已筛选」——它只在用户真的离开
+            // 默认视角（换了日期或点了全部）时才有信息量。
+            rangeFiltered && e('span', { style: { fontSize: '11px', opacity: .5 } },
               '已筛选，结果不含区间外的样本')),
           // 口径说明默认收起：表头已经写着列名，说明只在真要抠口径时展开，
           // 否则它占掉的两三行正好是表格最需要的空间

@@ -612,7 +612,7 @@ token 列：主行是**所选区间内的总用量**（输入 + 输出 + 缓存�
 
 token 列的排序键跟大字是同一个数（区间内总量），不按历史总量排：否则点表头排出来的序和肉眼看到的数不一致。
 
-顶部有日期筛选：两个 `YYYY-MM-DD` 输入框 +「今天」「近 7 天」「全部」快捷项，按北京时间整天、两端包含。筛选在宿主侧做：成功率、分位数、token 合计都要按所选区间算，不能先在界面里取一段缓冲再汇总。
+顶部有日期筛选：两个 `YYYY-MM-DD` 输入框 +「今天」「近 7 天」「全部」快捷项，按北京时间整天、两端包含。**默认区间是今天**：打开看板要回答的是「这会儿跑得怎么样」，累计几个月的数据会把当天的状况摊平（尤其是 token 与成功率）。想看全部点「全部」，清掉筛选即回到不限区间。「已筛选」的灰字只在离开默认视角时出现，默认状态下不提示。筛选在宿主侧做：成功率、分位数、token 合计都要按所选区间算，不能先在界面里取一段缓冲再汇总。
 
 采样**不设条数上限**：每个模型保留启动以来的全部调用样本。条数上限会把「所选区间」偷换成「最近 N 条」——筛选早一点的日期、或模型一天里跑上万次，成功率和 token 合计就只是最后一段的和。单条样本只有几十字节，按条数砍掉的是用户要看的历史。
 
@@ -914,8 +914,13 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   counts underneath. Ratings stay neutral below five samples — one failure out of two should not
   paint a whole row — and turn to the warning colour only under 90%.
 - A date filter sits above the table: two `YYYY-MM-DD` inputs plus today / last-7-days / clear
-  shortcuts, resolved to Beijing whole days with both ends inclusive. Filtering runs in the host so
-  that success rate, percentiles, and token totals are all computed over the range you picked.
+  shortcuts, resolved to Beijing whole days with both ends inclusive. **The default range is
+  today**: the dashboard answers "how is it running right now", and months of accumulated samples
+  flatten exactly that — token totals and success rate most of all. "Clear" widens it to every
+  retained sample. The "filtered" hint appears only once you leave the default view, so opening the
+  dashboard does not describe its own starting state as something you chose. Filtering runs in the
+  host so that success rate, percentiles, and token totals are all computed over the range you
+  picked.
 - Samples have **no count cap**: every model keeps every call it has seen since the plugin started.
   A cap would quietly redefine the statistics as "the latest N" — a range that starts earlier, or a
   model busy enough to pass the cap in a day, would report only the tail of what was asked for.
