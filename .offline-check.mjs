@@ -2924,10 +2924,9 @@ ordered[1] = down
 const moved = await api('PUT', '/groups', { id: gId, models: ordered })
 const m1 = moved.body.group.models.find(m => m.model === 'm1')
 const m2 = moved.body.group.models.find(m => m.model === 'm2')
-ok('㉟ 上移一位：两条交换 priority，而 m1 的时段与星期原样带过去',
+ok('㉟ 上移一位：两条交换 priority，而 m1 的闸门原样带过去',
   m2.priority === 5 && m1.priority === 9
-  && JSON.stringify(m1.windows) === '[{"from":1,"to":2}]'
-  && JSON.stringify(m1.weekdays) === '[1,3]',
+  && JSON.stringify(m1.gates) === '[{"windows":[{"from":1,"to":2}],"weekdays":[1,3],"mode":"allow","enabled":true}]',
   JSON.stringify(moved.body.group.models))
 
 const removed = await api('PUT', '/groups', { id: gId, models: moved.body.group.models.filter(m => m.model !== 'm1') })
@@ -3992,28 +3991,32 @@ ok('㊸ 自检用的临时分组已清掉',
   ok('㊿ 恢复后开关回到 config 的出厂值',
     (await api('GET', '/status')).body.ofmAccountHandoff === true)
 
-  // ---- (三) 路由时间闸门：星期是时段的「作用域」 ----
+  // ---- (三) 路由时间闸门：一组 = 多个时段 + 生效星期 + 模式 ----
   //
-  // 语义要点：勾上的日期按时段限时，没勾的日期**不受时段限制、全天可用**；
-  // 一个都不勾 = 时段每天都生效。所以「没勾」永远不等于「不可用」。
+  // 语义要点：一组里的多段时段「命中任意一段算命中」；星期是该组的作用域
+  // （没勾的日期该组不参与、全天可用）；mode 决定命中之后是放行还是拦下。
   const gateGroup = (await api('POST', '/groups', {
     name: 'zz-gate-check',
     models: [
-      // 今天限时且此刻必然出窗 → 不可路由
-      { provider: 'p', model: 'g-today-window', priority: 1, weekdays: [today], windows: [{ from: badHour, to: badHour }] },
-      // 只在别的日子限时 → 今天不受时段限制，全天可用（优先级 1 抢不到时才轮到它）
-      { provider: 'p', model: 'g-other-day', priority: 2, weekdays: [otherDay], windows: [{ from: badHour, to: badHour }] },
+      // 白名单组：今天生效且此刻必然出窗 → 不可路由
+      { provider: 'p', model: 'g-today-window', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [today], mode: 'allow' }] },
+      // 白名单组只对别的日子生效 → 今天该组不参与，全天可用
+      { provider: 'p', model: 'g-other-day', priority: 2, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [otherDay], mode: 'allow' }] },
       // 没有任何配置 → 全天可用
       { provider: 'p', model: 'g-always', priority: 3 },
     ],
   })).body
   const gateId = gateGroup.group.id
-  // POST /groups 回的是存下来的条目本身（没有 weekdays 这个键），不是 /status 的投影，
-  // 所以这里按「有就比、没有就当 null」比对。
-  const gateOf = (m) => m.weekdays ?? null
-  ok('㊿ 星期原样落库（不做隐式换算）',
+  // POST /groups 回的是存下来的条目本身（没配闸门时没有 gates 这个键），不是 /status 的投影，
+  // 所以这里按「有就比、没有就当空」比对。
+  const gateOf = (m) => (m.gates ?? []).map(g => ({ windows: g.windows ?? null, weekdays: g.weekdays ?? null, mode: g.mode }))
+  ok('㊿ 一组的多段时段、星期与模式原样落库（不隐式改写成单段）',
     JSON.stringify(gateGroup.group.models.map(gateOf))
-      === JSON.stringify([[today], [otherDay], null]),
+      === JSON.stringify([
+        [{ windows: [{ from: badHour, to: badHour }], weekdays: [today], mode: 'allow' }],
+        [{ windows: [{ from: badHour, to: badHour }], weekdays: [otherDay], mode: 'allow' }],
+        [],
+      ]),
     JSON.stringify(gateGroup.group.models))
 
   const gateAgent = makeAgent('gate-1', {}, 'g-today-window')
@@ -4027,29 +4030,101 @@ ok('㊸ 自检用的临时分组已清掉',
   await api('PUT', '/groups', {
     id: gateId,
     models: [
-      { provider: 'p', model: 'g-other-day', priority: 1, weekdays: [otherDay], windows: [{ from: badHour, to: badHour }] },
-      { provider: 'p', model: 'g-today-window', priority: 2, weekdays: [today], windows: [{ from: badHour, to: badHour }] },
+      { provider: 'p', model: 'g-other-day', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [otherDay], mode: 'allow' }] },
+      { provider: 'p', model: 'g-today-window', priority: 2, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [today], mode: 'allow' }] },
     ],
   })
   const scopeAgent = makeAgent('gate-scope', {}, 'g-today-window')
   agents.push(scopeAgent)
   await api('POST', '/session-group', { sessionId: 'gate-scope', groupId: gateId, mode: 'route' })
-  ok('㊿ 没勾的日期 = 不受时段限制（全天可用），不是「不可用」',
+  ok('㊿ 没勾的日期 = 不受该组限制（全天可用），不是「不可用」',
     (await runPreStep('gate-scope')) === 'g-other-day', switchOf('gate-scope'))
+
+  // 一组里的多段：命中任意一段就算命中。第一段必然出窗，第二段把当前小时包进去。
+  await api('PUT', '/groups', {
+    id: gateId,
+    models: [
+      { provider: 'p', model: 'g-multi', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }, { from: bjHour, to: bjHour }], weekdays: [today], mode: 'allow' }] },
+      { provider: 'p', model: 'g-always', priority: 2 },
+    ],
+  })
+  const multiAgent = makeAgent('gate-multi', {}, 'g-multi')
+  agents.push(multiAgent)
+  await api('POST', '/session-group', { sessionId: 'gate-multi', groupId: gateId, mode: 'route' })
+  ok('㊿ 组内多段时段：任意一段此刻命中就放行（不是要求全部命中）',
+    (await runPreStep('gate-multi')) === 'g-multi', switchOf('gate-multi'))
+
+  // 同一组的两段都出窗 → 白名单组拦下。
+  await api('PUT', '/groups', {
+    id: gateId,
+    models: [
+      { provider: 'p', model: 'g-multi', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }, { from: (badHour + 1) % 24, to: (badHour + 1) % 24 }], weekdays: [today], mode: 'allow' }] },
+      { provider: 'p', model: 'g-always', priority: 2 },
+    ],
+  })
+  const multiMissAgent = makeAgent('gate-multi-miss', {}, 'g-multi')
+  agents.push(multiMissAgent)
+  await api('POST', '/session-group', { sessionId: 'gate-multi-miss', groupId: gateId, mode: 'route' })
+  ok('㊿ 组内所有时段都出窗 → 白名单组拦下',
+    (await runPreStep('gate-multi-miss')) === 'g-always', switchOf('gate-multi-miss'))
+
+  // 黑名单组：落在「时段内禁用」的窗口里就不参与路由。
+  await api('PUT', '/groups', {
+    id: gateId,
+    models: [
+      { provider: 'p', model: 'g-denied', priority: 1, gates: [{ windows: [{ from: bjHour, to: bjHour }], weekdays: [today], mode: 'deny' }] },
+      { provider: 'p', model: 'g-always', priority: 2 },
+    ],
+  })
+  const denyAgent = makeAgent('gate-deny', {}, 'g-denied')
+  agents.push(denyAgent)
+  await api('POST', '/session-group', { sessionId: 'gate-deny', groupId: gateId, mode: 'route' })
+  ok('㊿ 黑名单组：此刻落在禁用时段内 → 该模型不参与路由',
+    (await runPreStep('gate-deny')) === 'g-always', switchOf('gate-deny'))
+
+  // 黑名单组的窗口此刻不命中 → 照常参与路由（与白名单相反的方向）。
+  await api('PUT', '/groups', {
+    id: gateId,
+    models: [
+      { provider: 'p', model: 'g-denied-ok', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [today], mode: 'deny' }] },
+      { provider: 'p', model: 'g-always', priority: 2 },
+    ],
+  })
+  const denyOkAgent = makeAgent('gate-deny-ok', {}, 'g-denied-ok')
+  agents.push(denyOkAgent)
+  await api('POST', '/session-group', { sessionId: 'gate-deny-ok', groupId: gateId, mode: 'route' })
+  ok('㊿ 黑名单组的时段不覆盖此刻 → 照常参与路由',
+    (await runPreStep('gate-deny-ok')) === 'g-denied-ok', switchOf('gate-deny-ok'))
+
+  // 开关：停用的组不参与判定。把「今天在窗内」的白名单组停掉，应等同没有闸门、全天可用。
+  await api('PUT', '/groups', {
+    id: gateId,
+    models: [
+      { provider: 'p', model: 'g-today-window', priority: 1, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [today], mode: 'allow', enabled: false }] },
+      { provider: 'p', model: 'g-other-day', priority: 2, gates: [{ windows: [{ from: badHour, to: badHour }], weekdays: [otherDay], mode: 'allow' }] },
+    ],
+  })
+  const toggleAgent = makeAgent('gate-toggle', {}, 'g-today-window')
+  agents.push(toggleAgent)
+  await api('POST', '/session-group', { sessionId: 'gate-toggle', groupId: gateId, mode: 'route' })
+  ok('㊿ 停用的组不参与判定：停掉「今天在窗内」的闸门后，该模型全天可用',
+    (await runPreStep('gate-toggle')) === 'g-today-window', switchOf('gate-toggle'))
 
   // 校验：非法值丢掉这一项、重复值去重升序
   const putRes = await api('PUT', '/groups', {
     id: gateId,
     models: [
-      { provider: 'p', model: 'g-wrong-weekday', priority: 1, weekdays: [3, 1, 3] },
-      { provider: 'p', model: 'g-today-ok', priority: 2, weekdays: [9] },
+      { provider: 'p', model: 'g-wrong-weekday', priority: 1, gates: [{ windows: [{ from: 1, to: 2 }], weekdays: [3, 1, 3] }] },
+      { provider: 'p', model: 'g-no-window', priority: 2, gates: [{ windows: [], weekdays: [1], mode: 'deny' }] },
+      { provider: 'p', model: 'g-today-ok', priority: 3, gates: [{ windows: [{ from: 1, to: 2 }], weekdays: [9] }] },
     ],
   })
   const putModels = putRes.body.group.models
   const byModel = (name) => putModels.find(m => m.model === name) || {}
-  ok('㊿ 星期去重并升序，越界值整项丢弃而不是存半份',
-    JSON.stringify(byModel('g-wrong-weekday').weekdays ?? null) === '[1,3]'
-    && (byModel('g-today-ok').weekdays ?? null) === null,
+  ok('㊿ 星期去重升序；越界星期整组丢弃；没有时段的组直接丢掉（黑名单组会整天禁用）',
+    JSON.stringify(byModel('g-wrong-weekday').gates[0].weekdays ?? null) === '[1,3]'
+    && byModel('g-no-window').gates === undefined
+    && (byModel('g-today-ok').gates[0].weekdays ?? null) === null,
     JSON.stringify(putModels))
   await api('DELETE', '/groups/' + encodeURIComponent(gateId))
 
@@ -4058,34 +4133,47 @@ ok('㊸ 自检用的临时分组已清掉',
   const migDir = mkdtempSync(join(tmpdir(), 'mfm-gate-mig-'))
   writeFileSync(join(migDir, 'groups.json'), JSON.stringify([
     { id: 'gm', name: 'GM', enabled: true, models: [
-      { provider: 'p', model: 'm1', priority: 1, activeFrom: '2026-01-01 08:00', activeUntil: '2027-05-06 23:59', weekdays: [1] },
+      { provider: 'p', model: 'm1', priority: 1, activeFrom: '2026-01-01 08:00', activeUntil: '2027-05-06 23:59', windows: [{ from: 9, to: 18 }], weekdays: [1] },
       { provider: 'p', model: 'm2', priority: 2, until: '2027-05-06' },
+      // v141 的形状：时段写在组上（from/to），装载时收成该组的一段 windows。
+      { provider: 'p', model: 'm3', priority: 3, gates: [{ from: 1, to: 2, weekdays: [1, 3], enabled: true }] },
     ] },
   ]))
   const migApi = mountFresh(migDir)
   const migModels = (await migApi('GET', '/status')).body.groups.find(g => g.id === 'gm').models
-  ok('㊿ 老配置里残留的 activeFrom / activeUntil / until 装载时被丢弃，weekdays 保留',
+  ok('㊿ 老配置里残留的 activeFrom / activeUntil / until 装载时被丢弃，旧闸门折算成 gates',
     migModels.every(m => !('activeFrom' in m) && !('activeUntil' in m) && !('until' in m))
-    && JSON.stringify(migModels.find(m => m.model === 'm1').weekdays) === '[1]',
+    && JSON.stringify(migModels.find(m => m.model === 'm1').gates)
+      === '[{"windows":[{"from":9,"to":18}],"weekdays":[1],"mode":"allow","enabled":true}]',
+    JSON.stringify(migModels))
+  ok('㊿ v141 的单时段 gate 收成该组的一段 windows，模式默认为白名单',
+    JSON.stringify(migModels.find(m => m.model === 'm3').gates)
+      === '[{"windows":[{"from":1,"to":2}],"weekdays":[1,3],"mode":"allow","enabled":true}]',
     JSON.stringify(migModels))
   ok('㊿ 迁移写回 groups.json，残留的生效区间不再留在磁盘上',
     !JSON.parse(readFileSync(join(migDir, 'groups.json'), 'utf8'))[0].models[0].activeFrom,
     readFileSync(join(migDir, 'groups.json'), 'utf8'))
 
   // ---- (四) 界面接线 ----
-  ok('㊿ 时间闸门弹框只留两件事（时段 / 星期），不再有生效区间',
-    clientText.includes("'时段在哪些星期生效'")
-    && clientText.includes('function dayToggle(d)')
+  ok('㊿ 时间闸门弹框按组配置：多段时段 / 星期 / 模式，不再有生效区间',
+    clientText.includes('时间闸门（可多组）')
+    && clientText.includes('function withGate(i, patch)')
+    && clientText.includes('function withWindow(i, wi, patch)')
+    && clientText.includes('function addWindow(i)')
+    && clientText.includes('function removeWindow(i, wi)')
+    && clientText.includes('function dayToggle(g, i, d)')
+    && clientText.includes("'仅此时段可路由'")
+    && clientText.includes("'时段内禁用'")
     && !clientText.includes("'生效区间'")
     && !clientText.includes("type: 'datetime-local'"))
-  ok('㊿ 弹框把星期讲成「时段的作用域」：没勾的日期全天可用，不是不可用',
-    clientText.includes('勾上的日期按上面的时段限时')
-    && clientText.includes('没勾的日期不受时段限制、全天可用')
-    && clientText.includes('一个都不勾 = 时段每天都生效'))
-  ok('㊿ 摘要把限时的星期写出来（7 天全勾等价于不勾，不占一行废话）',
+  ok('㊿ 弹框把星期讲成「每组的作用域」：没勾的日期该组不参与，不是不可用',
+    clientText.includes('这组在哪些星期生效')
+    && clientText.includes('勾上的日期这组才判定')
+    && clientText.includes('都没勾 = 这组每天生效'))
+  ok('㊿ 摘要把模式写出来（禁用 / 仅），并列出一组里的多段时段',
     clientText.includes('function timeGateSummary(entry)')
+    && clientText.includes("(g.mode === 'deny' ? '禁用 ' : '仅 ')")
     && clientText.includes('days.length > 0 && days.length < 7')
-    && clientText.includes("+ '限时'")
     && clientText.includes('var summary = timeGateSummary(entry)'))
   ok('㊿ 弹框写回时清掉旧字段 from/to/until（否则新旧两套字段会同时存在）',
     clientText.includes('until: undefined,'))

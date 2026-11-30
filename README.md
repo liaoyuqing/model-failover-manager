@@ -11,7 +11,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 | 页签 | 做什么 |
 | --- | --- |
 | **模型** | 左栏供应商、右栏模型，点 ＋ 加进分组（已在组内的那条再点一次即剔除）；顶部选路由分组、绑定模式与「新会话默认」 |
-| **路由分组** | 每组一份有序模型清单（数字越小越先试），可配每日时段及其生效的星期，就地用 ↑ ↓ 调优先级、✕ 移出分组，逐个开关失败/禁用 |
+| **路由分组** | 每组一份有序模型清单（数字越小越先试），可配多组时间闸门（每组多段时段、生效星期、仅此时段可路由或时段内禁用、启用开关），就地用 ↑ ↓ 调优先级、✕ 移出分组，逐个开关失败/禁用 |
 | **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速、按当前排序重设优先级 |
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 `dsh-llm-error-retry` 自己的配置页，保存即生效 |
@@ -38,18 +38,21 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
   - 「弹窗模式」为左右分区弹窗（左：供应商，右：模型），右侧含「模型」「路由分组」「数据看板」「失败模型」「错误重试」「免费渠道」「局域网」七个页签；「错误重试」整块留给重试插件自己渲染的配置页，「免费渠道」整块放推荐卡片（两者都让出左栏）。**新装默认开启**。
   - 关掉后是紧凑下拉，一屏只列十几个模型，没有分栏与页签。
   - 触发按钮显示 **供应商 · 模型名 · 思考强度**；已绑定分组时另有一个分组徽标。
-- **路由分组**：可建多个分组，每组是一份有序模型列表（`priority` 决定尝试顺序）。组内每个模型块上都可就地调顺序：**↑ ↓** 把它在清单里上移/下移一位（只交换这两个条目的 `priority`，其它模型的数字保持原样），**✕** 把它移出本分组（删掉这一条，别的分组、时段与星期都不受影响；要加回来去「模型」页签）。
-  - 每个模型可配**每日时段**：多段，两端包含（`from` 与 `to` 都算在时段内），`from > to` 表示跨午夜（如 22 → 6）。未配置、为 `null` 或空字符串，一律视为「全天」。
-  - 每个模型可配**时段在哪些星期生效**：勾上的日期按上面的每日时段限时，没勾的日期不受时段限制、全天可用；一个都不勾 = 时段每天都生效。所以「没勾」表示没有配置，绝不表示不可用。
-  - 星期是时段的作用域，不是独立的第二道闸门：只有当天被勾上时才判时段，其余日期直接放行。两项都不配 = 全天候参与。⏱ 按钮打开的就是这两项的设置弹框，行摘要会把已配置的内容写成一句话（例如「9–18 · 周一、周三限时」）。
+- **路由分组**：可建多个分组，每组是一份有序模型列表（`priority` 决定尝试顺序）。组内每个模型块上都可就地调顺序：**↑ ↓** 把它在清单里上移/下移一位（只交换这两个条目的 `priority`，其它模型的数字保持原样），**✕** 把它移出本分组（删掉这一条，别的分组与时间闸门都不受影响；要加回来去「模型」页签）。
+  - 每个模型可配**多组时间闸门**，一组 = 一组时段 + 一个生效星期 + 一个模式。各组独立判定，**命中任意一组即可**。
+  - 时段：一组可放**多段**（`windows`），命中任意一段就算命中；两端包含（`from` 与 `to` 都算在时段内），`from > to` 表示跨午夜（如 22 → 6）。
+  - 模式决定「命中之后怎么办」：`仅此时段可路由`（白名单，落在这组时段里才参与路由）或 `时段内禁用`（黑名单，落在这组时段里就不参与路由）。两种方向不能混在一组里，要同时表达就配两组。
+  - 生效星期：该组只在勾上的星期判定（0=周日 … 6=周六），没勾的日期该组不参与；一个都不勾 = 该组每天生效。所以「没勾」表示没有配置，绝不表示不可用。
+  - 启用开关：停用后该组不参与判定，等同没配这一组；所有组都停用或一组都没配 = 全天候参与。
+  - 星期是**每组的作用域**，不是全局第二道筛选：只有当天被该组勾上、或该组没配星期时，该组才参与判定。⏱ 按钮打开的就是这些闸门的设置弹框，行摘要会把已配置的内容写成一句话（例如「仅 9–12、14–18 · 周一、周三」「禁用 22–6(跨)」「停用：仅 1–2」「9–18」）。
 - **两种绑定模式**
   - `route`：用绑定分组里的模型（会实际改变会话当前模型）。
   - `failover`：保持会话当前模型，只有它彻底失败后才兜底切到组内下一个。
 - **失败后自动续跑**：监听 `agent/request-error`，以 prepend 注册并先 `await next()`，因此**一定是在所有重试策略都表态放弃之后**才接手。接手后标记失败、切换到组内下一个可用模型，并自动续跑，不用你重发。
   - 两条入口都接：`agent/request-error`（流开起来后以 error/aborted 结束）与 `agent/error`（请求还没发出就抛，例如 `UNKNOWN_MODEL`、适配器同步报错）。任一条处置过的轮次，另一条按 `turn` 认出并跳过，不会一次失败连跳两个模型——所以本插件不依赖「自己恰好是最外层」这个前提，内层重试插件即使短路了整条瀑布链，失败仍会从 `agent/error` 那条入口被路由出去。
   - 续跑不是「同一轮内重试」：新版 dsh 在**步骤准备（pre-step）**时就把本步用于请求的 `provider/model/effort` 固定下来，`agent/request` 已废弃，在那里改模型会让宿主直接报错并让整轮崩掉。所以失败后切换走 `agent.model.select()`（写一条 durable `model/selection`，从下一个步骤生效），并在该会话回到 `idle` 后补一条续跑消息开下一轮。
-- **每轮健康检查**：每次发消息（驱动器刚启动、尚未进入 `pre-step` 的窗口）都判定一次「这个会话此刻要用的模型现在还能不能用」——仍可用就保留（不覆盖你手选的模型），只有它此刻在分组内不可用（被标记当日失败、此刻不在其生效的星期与时段内）才切到组内下一个可用模型；当前模型压根不在分组里时不插手。判据都是「此刻」的，时间闸门随时间变化、失败标记会被重置或过期。
-- **子代理继承路由（默认行为）**：「子代理跑什么模型」由宿主在创建时决定——它把父会话请求头里的 `provider/model/effort` 复制成子代理的 AgentOptions。本插件**不写任何选择去覆盖它**，所以子代理天然继承父会话当前实际在用的模型（父会话切到组内第 2 个，子代理也跑第 2 个，不会被拽回第 1 个）。分组绑定同样沿 `session.header.parentSession` 向上继承；只有继承来的模型此刻不可路由（已失败、被禁用、此刻超出它生效的时段）时才按组内优先级换一个。
+- **每轮健康检查**：每次发消息（驱动器刚启动、尚未进入 `pre-step` 的窗口）都判定一次「这个会话此刻要用的模型现在还能不能用」——仍可用就保留（不覆盖你手选的模型），只有它此刻在分组内不可用（被标记当日失败、此刻不在任何启用的闸门内）才切到组内下一个可用模型；当前模型压根不在分组里时不插手。判据都是「此刻」的，时间闸门随时间变化、失败标记会被重置或过期。
+- **子代理继承路由（默认行为）**：「子代理跑什么模型」由宿主在创建时决定——它把父会话请求头里的 `provider/model/effort` 复制成子代理的 AgentOptions。本插件**不写任何选择去覆盖它**，所以子代理天然继承父会话当前实际在用的模型（父会话切到组内第 2 个，子代理也跑第 2 个，不会被拽回第 1 个）。分组绑定同样沿 `session.header.parentSession` 向上继承；只有继承来的模型此刻不可路由（已失败、被禁用、此刻不在任何启用的闸门内）时才按组内优先级换一个。
 - **子代理可单独选模型/分组**：子代理会话的资源位里同样能换模型、绑分组，选中即只作用于该子代理（走 `agent.model.select()`，不经宿主对子代理一律拒绝的 `sessionController.selectModel`）；它的分组选择不参与「新会话默认分组」。
 - **默认分组**：新会话（startup/clear）自动沿用上次的选择（分组 + 模式）；`resume` / `compact` 不动，尊重旧会话既有选择。
 - **在分组里直接停用模型**：路由分组页签里每个模型块都带两个开关——「失败」把它标记为当日失败（与自动失败共用同一份记录：日界线到期、会话成功一轮、或点「恢复」都会解除，`code=MANUAL`），「禁用」则把它**持久**挡在所有分组之外（写进分组条目的 `disabled` 字段，不随日期恢复，只由你手动「启用」解除）。两者互不覆盖：`routable()` 先判禁用再判失败。
@@ -427,7 +430,7 @@ lastExchange.diff[1] = {kind:"shrunk", role:"user", beforeLen:6003, afterLen:410
 - `enabled` / `biliActive`：守卫开没开、bili 此刻是不是唯一压缩器。任一为 `false`，下面两份名单都说明不了「此刻真的拿不到压缩」。
 - `uncompressedProviders`：生效中的名单。
 - `shimCovered`：名单里已被压缩 shim 改道的 provider。它们不再计入 `downgradedModels` / `degradedSessions`——请求已经以明文进 bili，压缩照常。
-- `downgradedModels`：所有启用分组里会被降为兜底的条目，最多 50 条。不剔除当日失败、此刻超出时段或不在时段的生效星期内的条目——它们本来也不参与路由。
+- `downgradedModels`：所有启用分组里会被降为兜底的条目，最多 50 条。不剔除当日失败、或此刻不在任何启用闸门内的条目——它们本来也不参与路由。
 - `degradedSessions`：本插件已接管、且生效模型落在名单里的会话，也就是此刻正跑在无压缩链路上的那些。
 - `lastDiagnosis`：最近一次压缩旁路失败的结论（`at` 是毫秒时间戳）；一次都没发生过时为 `null`。
 
@@ -572,7 +575,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 ## 使用
 
-1. 打开 **设置 → 模型故障转移**：切换弹窗模式（新装默认开启），增删改路由分组（模型优先级、每日时段、时段生效的星期），恢复失败的模型，或改「失败整体重置时刻」（每天北京时间几点几分把所有模型的当日失败一起清除；只影响彻底失败，上游限流那类带到期时刻的临时失败照旧到点自动恢复）。
+1. 打开 **设置 → 模型故障转移**：切换弹窗模式（新装默认开启），增删改路由分组（模型优先级、多组时间闸门），恢复失败的模型，或改「失败整体重置时刻」（每天北京时间几点几分把所有模型的当日失败一起清除；只影响彻底失败，上游限流那类带到期时刻的临时失败照旧到点自动恢复）。
    重试规则不在这里改——模型弹窗的「错误重试」页签内嵌了 `dsh-llm-error-retry` 自己的配置页。CodeArts 凭据镜像的开关、同步间隔与「立即同步」也在这页（见「CodeArts 凭据镜像」）。
    重置时刻在模型弹窗的「失败模型」页签里也能直接改：看到失败列表时想到的第一件事就是「什么时候恢复」，不必多跑一次设置页。
 2. 在会话里点模型位：选模型，并（可选）把某个分组**绑定到当前会话**，选择 `route` 或 `failover` 模式。
@@ -710,7 +713,7 @@ curl http://192.168.0.100:47021/v1/responses \
 | --- | --- | --- |
 | GET | `/lan-gateway/token` | 局域网访问令牌：`{ok, token, authRequired, corsOrigin, tokenFile}`。单独一条路由而不是塞进 `/status`：`/status` 每 3 秒轮询一次，令牌不该在网络上反复出现 |
 | POST | `/lan-gateway/token` | 重置令牌：立即生成新值并落盘，正在监听的网关按新值热替换同一套接字（旧令牌当场 401）。响应 `{ok, token, authRequired, corsOrigin, lanGateway}` |
-| GET | `/status` | 分组、当日失败模型、会话绑定、默认分组、最近失败的判定日志、设置、日界线（生效的 `failResetHour` / `failResetMinute`，以及出厂值 `configFailResetHour` / `configFailResetMinute`）、账号换号现场（`ofmAccountHandoff` / `ofmHandoffExcludeProviders` / `ofmCreditSkip` / `ofmCreditProbeTimeoutMs` / `ofmCreditCacheMs` / `creditBalances`：每个渠道上次读到的账号积分，`accounts` 为 `null` 表示没读到）、压缩旁路现场（`compressionGuard`）、凭据镜像现场（`resignBridge`：开关、间隔、`lastSyncAt`、`mirroredRefs`、`skipReason`、`gate` 闸门现场），以及 codearts 自救现场（`codeartsSelfHeal`：loader 条目、账号槽位、`blockedBySignature`、`gate`、`gateHealCooldownMs`），以及局域网转发现场（`lanGateway`：`enabled`/`running`/`port`/`bindHost`/`baseUrl`/`addresses`/`startError`/`authRequired`/`tokenConfigured`/`corsOrigin`（令牌本身不在这里）、生效的 `systemAsUserProviders` 名单、各路由累计与最近 20 条请求 `stats.recent`）。每个分组的 `lanAlias` 与 `lanEnabled` 也在 `groups` 里；分组条目的时段带 `weekdays`（时段在哪些星期生效，缺省为 `null`；非空时只有列出的那几天受时段限制，其余日期全天可用） |
+| GET | `/status` | 分组、当日失败模型、会话绑定、默认分组、最近失败的判定日志、设置、日界线（生效的 `failResetHour` / `failResetMinute`，以及出厂值 `configFailResetHour` / `configFailResetMinute`）、账号换号现场（`ofmAccountHandoff` / `ofmHandoffExcludeProviders` / `ofmCreditSkip` / `ofmCreditProbeTimeoutMs` / `ofmCreditCacheMs` / `creditBalances`：每个渠道上次读到的账号积分，`accounts` 为 `null` 表示没读到）、压缩旁路现场（`compressionGuard`）、凭据镜像现场（`resignBridge`：开关、间隔、`lastSyncAt`、`mirroredRefs`、`skipReason`、`gate` 闸门现场），以及 codearts 自救现场（`codeartsSelfHeal`：loader 条目、账号槽位、`blockedBySignature`、`gate`、`gateHealCooldownMs`），以及局域网转发现场（`lanGateway`：`enabled`/`running`/`port`/`bindHost`/`baseUrl`/`addresses`/`startError`/`authRequired`/`tokenConfigured`/`corsOrigin`（令牌本身不在这里）、生效的 `systemAsUserProviders` 名单、各路由累计与最近 20 条请求 `stats.recent`）。每个分组的 `lanAlias` 与 `lanEnabled` 也在 `groups` 里；分组条目的时间闸门带 `gates`（多组，每组 `windows: [{from, to}]` / `weekdays` / `mode` / `enabled`：该组的多段时段、该组在哪些星期生效、命中后是放行（`allow`）还是拦下（`deny`）、启用开关） |
 | POST | `/settings` | 保存界面设置（`dialogMode`、看板排序 `metricsSort`、默认并发 `defaultConcurrency`、日界线 `failResetAt`、账号换号 `ofmAccountHandoff`、凭据镜像 `resignBridgeEnabled` 与 `resignBridgeIntervalSeconds`）。`failResetAt` 取 `{hour: 0..23, minute: 0..59}`（改完立刻生效，`todayKey()` 按新值重算），`null` 表示清除覆盖、回落到 config 的 `failResetHour` / `failResetMinute`；时或分越界、非整数返回 400。`ofmAccountHandoff` 取布尔值（改完立刻生效），`null` 表示清除覆盖、回落到 config；其它类型返回 400。`dialogMode` 出厂为 `true`（新装即弹窗），只有显式传 `false` 才落成下拉；`defaultConcurrency` 取 0..999 的整数（`0` = 不限），`null` 或空串表示清除覆盖、回落到 config 里的出厂值；越界或非整数返回 400 |
 | GET / POST / PUT | `/groups` | 读取 / 新建 / 更新分组。`PUT` 的 `models` 是**整体替换**：看板的「移除」用它把某个模型从所属分组的清单里摘掉，其余模型与优先级保持不变 |
 | DELETE | `/groups/:id` | 删除分组并解绑其会话 |
@@ -768,7 +771,7 @@ curl http://192.168.0.100:47021/v1/responses \
 
 | 文件 | 内容 |
 | --- | --- |
-| `groups.json` | 路由分组（模型、优先级、每日时段、时段生效的星期） |
+| `groups.json` | 路由分组（模型、优先级、多组时间闸门：每组的多段时段、生效星期、模式、启用开关） |
 | `session-bindings.json` | 会话 → 分组 + 模式的绑定 |
 | `default-binding.json` | 新会话沿用的默认绑定 |
 | `failed.json` | 按使用日（默认北京时间 8:00 为界）记录的失败模型（含错误码与原因） |
@@ -809,7 +812,7 @@ curl http://192.168.0.100:47021/v1/responses \
 | `codeartsResignBridgeIntervalSeconds` | `10` | 镜像同步间隔（秒，下限 10、上限 3600）。界面里改过的值存 `settings.json`，优先于这里 |
 | `codeartsResignBridgeFallbackRefs` | `["CODEARTS_ACCOUNT_FFEFCE9A", "CODEARTS_ACCOUNT_8B3F0C8E"]` | `jet-hub/state.json` 里的候选 ref 不够分给每个账号时，按顺序用这些 ref 补齐 |
 
-所有时间口径固定按**北京时间**计算，与宿主机时区、`TZ`、`LANG` 无关。路由时段（`windows` 的 `from`/`to`）的小时与判定用到的星期（`weekdays`，0=周日…6=周六）都按北京时间解释。
+所有时间口径固定按**北京时间**计算，与宿主机时区、`TZ`、`LANG` 无关。路由闸门的时段（`gates[].windows[].from`/`to`）的小时与判定用到的星期（`gates[].weekdays`，0=周日…6=周六）都按北京时间解释。
 
 不配置即可正常工作。
 
@@ -870,7 +873,7 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
 - The six free-channel plugins all register providers whose ids collide — `qoder`, `qodercn`, `trae`, `cline`, `loomy`, `raccoon`, `minimax`, `zcode`, `gemini`, `codearts`, `workbuddy` — and the host keeps one adapter per provider, so whichever side registers last is either rejected with `DUPLICATE_ADAPTER` or swallowed silently. Each plugin therefore gets its own id prefix, applied on the **real registry** side by an llm facade inside a cordis `isolate` realm: `ofm-` (Our Free Model), `ca-` (`dsh-codearts`), `cw-` (WorkBuddy), `ct-` (Trae), `cq-` (Qoder), `caa-` (Providers Hub). The plugins themselves are untouched: the facade shows bare ids to its consumer and prefixed ids to the real registry, so the dialog lists `ofm-qoder` while group files, the config and the failed-model table keep saying `qoder`. Both the id and the display name are prefixed (`ca-CodeArts`): the model picker titles groups by `group.provider.name` and the settings page titles rows by `entry.displayName`, so prefixing ids alone leaves two identical "CodeArts" headings side by side. Prefixing is idempotent, and the handle returned by `registerConfigurableProviders` also translates `replace()`, because channel plugins re-send the whole directory on settings changes (`dsh-connect-workbuddy`'s `syncRegionRegistration`) and would otherwise overwrite the prefixed entries with bare ids. A plugin without the facade still registers bare ids, and both views may coexist. Deployment is a facade row plus an `isolate` row per channel in `$DSH_HOME/cordis.patch.yml` (22 rows: Providers Hub also needs the 11 cordis service names below in its isolate); each pair must use the same label, and the facade entry must live in a package directory with **no `dsh.client` declaration** — `client-modules` merges bundles by package name, so a second client bundle under the same name makes the host fail to boot (that is what broke DSH last time). Providers Hub also collides on **cordis service names**, not just provider ids: it and Our Free Model both register `lobsteraiAuth`, `qoderAuth`, `qodercnAuth`, `traeAuth`, `clineAuth`, `loomyAuth`, `raccoonAuth`, `minimaxAuth`, `zcodeAuth`, `geminiAuth` and `accountPool` through `super(ctx, `${product.id}Auth`)`, and cordis throws on a duplicate service name — aborting the later plugin's whole `apply`, so none of its channel adapters register and it vanishes from the model tabs. Its `isolate` therefore lists those 11 names next to `llm` under the same label; recheck them after either side upgrades. All conversion is centralised in `provider-prefix.mjs`: `bareProvider()` for accounting keys, `providerEquals()` for channel identity (a bare id equals its own prefixed form, two different plugins never equal), and `liveProviderIdOf()` to hand the registry the id it actually knows, trying `ofm- → ca- → cw- → ct- → cq- → caa-` in card order.
 
 - **Compression is transparent to prefixes.** Every compression-path predicate normalises to the bare name first: `compressionGapOf` (the `compactionGuard` bypass list), `qoderShimCovers` / `traeShimCovers` / `doubaoShimCovers` (plus a `status.targets` check per route, so a partially adopted trae or doubao family is not reported as fully covered), and both shims' adapter claims, which bucket by bare name and keep **every** live route with that name (`ofm-qoder` and `caa-qoder` each carry their own encryptor copy). `isCodeartsFailure` uses `providerIdentity()` and accepts only a bare `codearts` with prefix `''` or `ca-`, deliberately excluding `caa-` (Providers Hub's route). `uncompressedProviders` is therefore written in bare ids. The one place that must **not** be prefixed is the account `provider` field in `$DSH_HOME/jet-hub/state.json`: billion-context enumerates resign credentials with a literal `provider === "codearts"`, so a prefixed value blinds the resign arm and compression degrades to a refusal (400/403). That file is Jet Hub's account store, not the DSH llm registry.
-- Routing groups hold an ordered model list. Each model may declare daily time windows (multiple segments, inclusive ends, midnight-crossing, unset = all day) and the weekdays those windows apply to (`weekdays`, 0=Sunday…6=Saturday). The weekdays scope the windows rather than forming a second gate: a listed day is limited by the windows, an unlisted day is not restricted at all and remains routable all day, and an empty list makes the windows apply every day. With no windows configured the model is always routable. Both are interpreted in Beijing time.
+- Routing groups hold an ordered model list. Each model may declare multiple time gates (`gates`), and each gate bundles a set of daily windows (`windows: [{from, to}]`, inclusive ends, midnight-crossing, any window matching counts), the weekdays it applies to (`weekdays`, 0=Sunday…6=Saturday), a mode, and an enable switch (`enabled`). The mode decides what a match means: `allow` makes the model routable only inside those windows, `deny` takes it out of routing while a window covers the current hour. One gate expresses one direction; overriding another window means declaring another gate. Each enabled gate is judged on its own. The weekdays scope each gate rather than forming a second, global filter: a listed day is limited by that gate's windows, an unlisted day is not restricted by that gate at all, and an empty list makes the gate apply every day. A disabled gate takes no part, and with no gate configured the model is always routable. Everything is interpreted in Beijing time.
 - Two binding modes per session: `route` (use the group's models) and `failover` (keep the current model, switch only after it fails completely). Bindings persist across restarts.
 - On `agent/request-error` — prepended, and only after every inner retry policy has declined — it marks the model failed for the current day and continues the same turn on the next routable model. It also watches `agent/error` for failures that never reach a stream, and either entry recognises the turn the other one already handled, so one failure never skips two models. It therefore does not rely on being the outermost listener: an inner retry plugin that short-circuits the waterfall cannot keep the failure from being routed.
 - The switch takes effect from the next step, and the interrupted work continues on its own: the

@@ -145,7 +145,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v140' // 「当日失败」日界线支持分钟精度，且可在设置页/弹窗里改（settings.failResetAt）
+const HOST_VERSION = 'v142' // 一组闸门可含多个时段，并可按组选「仅此时段可路由」或「时段内禁用」
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -910,31 +910,55 @@ export function apply(ctx, config = {}) {
   /** @type {{ id: string; name: string; enabled: boolean; models: { provider: string; model: string; priority: number; effort?: string }[] }[]} */
   let groups = readJson(groupsFile, [])
 
-  // 迁移：磁盘上旧的 { from, to } 单时段 → windows 数组，避免老配置在升级后失效
+  // 迁移：把旧版时间闸门折算成「一组 = 多个时段 + 生效星期 + 模式 + 启用开关」的 gates，
+  // 并抹掉所有旧字段（含已取消的「生效区间」）。之后磁盘与接口只认 gates。
+  //   · v141 的 { from, to, weekdays, enabled } → 该组的 windows 收成一段；
+  //   · 更早的多段 windows + 共享 weekdays → 收进**同一组**的多段 windows；
+  //   · 单时段 { from, to } → 一组一段；
+  //   · 没配任何时间字段的条目不写 gates，保持原样。
   ;(() => {
     const hourOk = (v) => Number.isInteger(v) && v >= 0 && v <= 23
-    let changed = false
-    for (const g of groups) {
-      for (const m of g.models || []) {
-        if (Array.isArray(m.windows)) continue
-        const from = Number(m.from); const to = Number(m.to)
-        if (!hourOk(from) || !hourOk(to)) { delete m.from; delete m.to; changed = true; continue }
-        m.windows = [{ from, to }]
-        delete m.from; delete m.to
-        changed = true
+    const windowOf = (raw) => {
+      if (!raw || typeof raw !== 'object') return null
+      const from = Number(raw.from); const to = Number(raw.to)
+      return hourOk(from) && hourOk(to) ? { from, to } : null
+    }
+    /** 任一代闸门 → { windows, weekdays, mode, enabled }；没有合法时段时返回 null */
+    const gateOf = (raw) => {
+      if (!raw || typeof raw !== 'object') return null
+      const list = Array.isArray(raw.windows)
+        ? raw.windows
+        : ((raw.from !== undefined || raw.to !== undefined) ? [{ from: raw.from, to: raw.to }] : [])
+      const wins = list.map(windowOf).filter(w => w !== null)
+      if (wins.length === 0) return null
+      const wd = weekdaysOf(raw.weekdays)
+      return {
+        windows: wins,
+        weekdays: (wd !== null && wd.length > 0) ? wd : null,
+        mode: raw.mode === 'deny' ? 'deny' : 'allow',
+        enabled: raw.enabled !== false,
       }
     }
-    if (changed) writeJson(groupsFile, groups)
-  })()
-
-  // 清理：已取消的「生效区间」字段（activeFrom / activeUntil）与更早的截止日 until。
-  // 三者在装载时本来就不会被 normalizeModels 读入，但留在 groups.json 里会让
-  // 「到底哪个字段说了算」说不清——一次性从磁盘抹掉，之后只认 weekdays / windows。
-  ;(() => {
     let changed = false
     for (const g of groups) {
       for (const m of g.models || []) {
-        for (const dead of ['activeFrom', 'activeUntil', 'until']) {
+        const hasLegacyTime = ('windows' in m) || ('from' in m) || ('to' in m) || ('weekdays' in m)
+        if (Array.isArray(m.gates) || hasLegacyTime) {
+          // 旧形态先折成一组：多段 windows 收进同一组的 windows，共享 weekdays。
+          const source = Array.isArray(m.gates) ? m.gates : (() => {
+            const wins = (Array.isArray(m.windows) ? m.windows : ((m.from !== undefined || m.to !== undefined) ? [m] : []))
+              .map(windowOf).filter(w => w !== null)
+            return wins.length > 0 ? [{ windows: wins, weekdays: m.weekdays, mode: 'allow', enabled: true }] : []
+          })()
+          const next = source.map(gateOf).filter(x => x !== null)
+          if (next.length === 0) {
+            if ('gates' in m) { delete m.gates; changed = true }
+          } else if (JSON.stringify(m.gates) !== JSON.stringify(next)) {
+            m.gates = next
+            changed = true
+          }
+        }
+        for (const dead of ['windows', 'from', 'to', 'weekdays', 'activeFrom', 'activeUntil', 'until']) {
           if (!(dead in m)) continue
           delete m[dead]
           changed = true
@@ -2269,15 +2293,20 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 该条目此刻是否参与路由：未失败 + 未禁用 + （所属星期上）在时段内。
+   * 该条目此刻是否参与路由：未失败 + 未禁用 + （时间闸门判定通过）。
    *
-   * 两道时间闸门是**作用域关系**，不是两个独立的筛选：
-   *  1. `windows`：每日时段，from/to 为 0..23 的整点、两端包含；from > to 表示跨午夜
-   *     （如 22–6 = 22:00 到次日 6:59）；空 = 全天。
-   *  2. `weekdays`：**时段只在这些星期生效**（0=周日 … 6=周六）。
-   *     · 空 = 时段每天都生效（没配星期的老配置原样工作）；
-   *     · 非空 = 列出的那几天按 `windows` 判定，**其余日期不受时段限制、全天可用**。
-   *     所以勾上几天不是「只在那几天能用」，而是「只在那几天限时」。
+   * 时间闸门是**多组**的，每组 = 多个每日时段 + 生效星期 + 模式 + 启用开关：
+   *  1. `gates[i].windows[]`：该组的每日时段，0..23 的整点、两端包含；
+   *     from > to 表示跨午夜（如 22–6 = 22:00 到次日 6:59）。
+   *  2. `gates[i].weekdays`：**该组在哪些星期生效**（0=周日 … 6=周六）。
+   *     空 = 该组每天生效；非空 = 只有列出的星期该组才参与判定。
+   *  3. `gates[i].mode`：`allow` = 只有落在这组时段内才可路由（白名单）；
+   *     `deny` = 落在该组任一时段内就不参与路由（黑名单）。
+   *  4. `gates[i].enabled`：false 时该组整体不参与判定（等于没配这一组）。
+   *
+   * 判定顺序：先看黑名单，任何一组命中即不可用；再看白名单，今天有白名单组
+   * 生效时，必须落在其中某一组的时段里。所有组都没配 = 全天可用；白名单组的
+   * 星期都不含今天时，等价于今天没有白名单限制——所以「没勾」不等于「不可用」。
    *
    * 所有时间口径按**北京时间**解释（见 beijingWeekday / beijingHour）。
    *
@@ -2289,18 +2318,27 @@ export function apply(ctx, config = {}) {
     if (isFailed(m.provider, m.model)) return false
     // 临时失败（bili 限流闸门等）：到期就自动恢复，不用等到日界，也不用人工点恢复。
     if (temporaryFailureOf(m.provider, m.model) !== null) return false
-    const wins = Array.isArray(m.windows) ? m.windows : []
-    if (wins.length === 0) return true
-    // 星期只在「有配时段」时才有意义：没配时段 = 全天可用，星期不参与判定。
-    const days = Array.isArray(m.weekdays) ? m.weekdays : []
-    if (days.length > 0 && !days.includes(beijingWeekday())) return true
+    const gates = (Array.isArray(m.gates) ? m.gates : []).filter(g => g.enabled !== false)
+    if (gates.length === 0) return true
+    const today = beijingWeekday()
     const h = beijingHour()
-    return wins.some(w => {
+    // 该组今天生效吗：没配星期 = 每天生效；配了就只看列出的日期。
+    const appliesToday = (g) => {
+      const days = Array.isArray(g.weekdays) ? g.weekdays : []
+      return days.length === 0 || days.includes(today)
+    }
+    // 此刻是否落在该组的任一时段里：两端包含，from>to 为跨午夜（如 22–6）。
+    const inWindow = (g) => (Array.isArray(g.windows) ? g.windows : []).some(w => {
       const from = Number(w.from); const to = Number(w.to)
       if (!Number.isInteger(from) || !Number.isInteger(to)) return false
-      // 两端包含：from<=to 为同日区间；from>to 为跨午夜（如 22–6）
       return from <= to ? (h >= from && h <= to) : (h >= from || h <= to)
     })
+    const todayGates = gates.filter(appliesToday)
+    // 黑名单优先：命中即不可用，后面不再看白名单。
+    if (todayGates.some(g => g.mode === 'deny' && inWindow(g))) return false
+    const allow = todayGates.filter(g => g.mode !== 'deny')
+    if (allow.length > 0 && !allow.some(inWindow)) return false
+    return true
   }
 
   /** 组内第一个可路由模型（未失败、在窗内、未过期；优先压缩代理看得见的） */
@@ -4870,8 +4908,12 @@ export function apply(ctx, config = {}) {
       }
       // 思考强度（reasoning effort）：空/未定义 = 跟随模型默认；否则存字符串 id
       if (m.effort !== undefined && m.effort !== null && m.effort !== '') entry.effort = String(m.effort)
-      // 路由时段：可多段。每段 0..23 整点、两端包含；from>to 表示跨午夜。
-      // 空数组 = 全天参与。旧的 { from, to } 单时段数据自动迁移成一段。
+      // 路由时间闸门：可配多组，每组 = 多个每日时段 + 生效星期 + 模式 + 启用开关。
+      //   · 空 = 全天候参与；
+      //   · mode 'allow' 只有落在时段内才可路由，'deny' 落在时段内不可路由；
+      //   · 一组至少要有一个合法时段，否则整组丢弃（黑名单组没有时段会整天禁用）；
+      //   · 星期是每组的作用域，判定全在 routable()，这里只做存值校验。
+      // 旧形态（单时段 from/to、多段 windows + 共享 weekdays）折算成一组。
       // ⚠️ Number(null) === 0 且 Number.isInteger(0) 为真，直接把 /status 回传的
       // null 当小时用会把模型写成「只有 0 点可用」。必须先挡掉 null/undefined/''。
       const hourOf = (v) => {
@@ -4879,22 +4921,38 @@ export function apply(ctx, config = {}) {
         const n = Number(v)
         return Number.isInteger(n) && n >= 0 && n <= 23 ? n : null
       }
-      let windows = []
-      if (Array.isArray(m.windows)) {
-        windows = m.windows
-          .map(w => ({ from: hourOf(w.from), to: hourOf(w.to) }))
-          .filter(w => w.from !== null && w.to !== null)
+      const windowOf = (raw) => {
+        if (!raw || typeof raw !== 'object') return null
+        const from = hourOf(raw.from); const to = hourOf(raw.to)
+        return from === null || to === null ? null : { from, to }
       }
-      // 旧的 { from, to } 单时段字段
-      if (windows.length === 0) {
-        const from = hourOf(m.from); const to = hourOf(m.to)
-        if (from !== null && to !== null) windows = [{ from, to }]
-      }
-      if (windows.length > 0) entry.windows = windows.slice(0, 12)
-      // 可用的星期几（0=周日 … 6=周六）。缺省与空数组都表示「不按星期筛」，
-      // 所以空数组不存——存了也只是多一个恒真的判断，还会让界面摘要以为配过。
-      const weekdays = weekdaysOf(m.weekdays)
-      if (weekdays !== null && weekdays.length > 0) entry.weekdays = weekdays
+      const rawGates = (() => {
+        if (Array.isArray(m.gates)) return m.gates
+        const wins = (Array.isArray(m.windows) ? m.windows : ((m.from !== undefined || m.to !== undefined) ? [m] : []))
+          .map(windowOf).filter(w => w !== null)
+        return wins.length > 0 ? [{ windows: wins, weekdays: m.weekdays, mode: 'allow' }] : []
+      })()
+      const gates = rawGates
+        .map(g => {
+          if (!g || typeof g !== 'object') return null
+          // 每组可含多段：windows 是数组；旧的单时段 { from, to } 折成一段。
+          const list = Array.isArray(g.windows)
+            ? g.windows
+            : ((g.from !== undefined || g.to !== undefined) ? [{ from: g.from, to: g.to }] : [])
+          const wins = list.map(windowOf).filter(w => w !== null)
+          if (wins.length === 0) return null
+          const wd = weekdaysOf(g.weekdays)
+          return {
+            windows: wins.slice(0, 12),
+            // 生效星期（0=周日 … 6=周六）。缺省与空数组都表示「每天生效」，
+            // 所以空数组不存——存了也只是多一个恒真的判断，还会让界面摘要以为配过。
+            weekdays: (wd !== null && wd.length > 0) ? wd : null,
+            mode: g.mode === 'deny' ? 'deny' : 'allow',
+            enabled: g.enabled !== false,
+          }
+        })
+        .filter(g => g !== null)
+      if (gates.length > 0) entry.gates = gates.slice(0, 12)
       // 注意：并发上限不在这里。它是模型的属性（见 modelConcurrency 表），
       // 由 POST /model-concurrency 单独维护；旧数据里残留的 entry.concurrency 会被丢弃。
       // 禁用：用户显式把这个模型挡在路由之外，与「当日失败」互不覆盖——
@@ -4917,9 +4975,13 @@ export function apply(ctx, config = {}) {
           lanEnabled: g.lanEnabled === true,
           models: g.models.map(m => ({
             provider: m.provider, model: m.model, priority: m.priority ?? 99, effort: m.effort ?? null,
-            windows: m.windows ?? null, from: m.from ?? null, to: m.to ?? null,
-            // 时间闸门：可用的星期几（0=周日 … 6=周六）
-            weekdays: Array.isArray(m.weekdays) && m.weekdays.length > 0 ? m.weekdays : null,
+            // 时间闸门：多组，每组 = 多个时段 / 生效星期 / 模式（白名单或黑名单）/ 启用开关
+            gates: (Array.isArray(m.gates) ? m.gates : []).map(g => ({
+              windows: (Array.isArray(g.windows) ? g.windows : []).map(w => ({ from: w.from, to: w.to })),
+              weekdays: Array.isArray(g.weekdays) && g.weekdays.length > 0 ? g.weekdays : null,
+              mode: g.mode === 'deny' ? 'deny' : 'allow',
+              enabled: g.enabled !== false,
+            })),
             disabled: m.disabled === true, failed: isFailed(m.provider, m.model),
             // 临时失败（bili 限流闸门等）：非 null 表示它此刻被上游要求退避，到期自动恢复
             temporaryFailure: (() => {
@@ -6067,7 +6129,7 @@ export function apply(ctx, config = {}) {
     })()
   }
 
-  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (daily windows / weekdays) + account handoff disabled by default)`)
+  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default)`)
 
   /* ==================== 清理 ==================== */
   ctx.effect(() => () => {
