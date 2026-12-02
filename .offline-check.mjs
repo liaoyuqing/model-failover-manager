@@ -2999,11 +2999,14 @@ ok('㊱ 说明里解释 P50 / P90 是分位数（P90 = 90% 的请求都比它快
   && clientText.includes('P90 表示 90% 的请求都比它快')
   && clientText.includes('首字给 P90'))
 
-// ── ㊱′ token 列的副行：缓存命中率，明细进悬停 / 点开 ─────────────────────
-// 副行只留一个命中率（四个拆分数挤进一格会被列宽截掉），明细仍然一步可得：
+// ── ㊱′ token 列的副行：缓存命中率百分比，明细进悬停 / 点开 ────────────────
+// 副行只留一个命中率数字（四个拆分数挤进一格会被列宽截掉），明细仍然一步可得：
 // 桌面靠悬停，触屏靠点开——触屏上没有悬停，入口不能只剩 title。
-ok('㊱′ token 副行是缓存命中率（不再一行摊四个数）',
-  clientText.includes("'缓存命中率 ' + (rangeRatio === null ? '—' : fmtRatio(rangeRatio))")
+// 副行不写「缓存命中率」四个字：格子里只有一个百分比，标签是噪音，含义由悬停
+// 提示与展开的明细给出。
+ok('㊱′ token 副行是缓存命中率百分比（不摊四个数，也不带文字标签）',
+  clientText.includes("(rangeRatio === null ? '—' : fmtRatio(rangeRatio))")
+  && !clientText.includes("'缓存命中率 ' + (rangeRatio")
   && !clientText.includes('var split = []')
   && !clientText.includes('split.map('))
 
@@ -3046,15 +3049,15 @@ ok('㊱′ 表头、行内单元格、列模板三者同一套列序',
   && deskCols === 7 && fullCols === 7,
   JSON.stringify({ headOrder, cellOrder, deskCols, fullCols }))
 
-// token 列的副行是「缓存命中率」，文案长；成功率列只放百分比。列宽按内容定，
+// token 列的副行是百分比（不带文字标签），成功率列只放百分比。列宽按内容定，
 // 桌面与全屏两套模板必须一致，否则全屏那一套会把副行截成省略号。
 const deskColsRaw = /metricsRow: \{[\s\S]*?gridTemplateColumns: '([^']+)'/.exec(clientText)[1]
   .replace(/minmax\([^)]*\)/g, 'X').split(/\s+/).filter(Boolean)
 const fullColsRaw = /gridTemplateColumns: '([^']+)',\s*\n\s*minWidth: '([^']+)'/.exec(clientText)[1]
   .split(/\s+/).filter(Boolean)
-ok('㊱″ token 列够宽放得下「缓存命中率」，成功率列收窄',
-  deskColsRaw[1] === '126px' && deskColsRaw[4] === '48px'
-  && fullColsRaw[1] === '126px' && fullColsRaw[4] === '48px',
+ok('㊱″ token 列收窄到 100px、成功率列收窄到 42px',
+  deskColsRaw[1] === '100px' && deskColsRaw[4] === '42px'
+  && fullColsRaw[1] === '100px' && fullColsRaw[4] === '42px',
   JSON.stringify({ deskColsRaw, fullColsRaw }))
 
 // 输入框里供应商名右边的看板按钮：点一下直接开分区弹框并停在数据看板页签。

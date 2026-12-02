@@ -449,13 +449,13 @@ window.__ModuleLoader__.load({
       // 错误码」会把 auto 列撑宽、把模型列从 308px 压到 248px，整张表看着就乱了。
       // 并发列 96px：上行输入框，下行「N/上限」加等槽时间与等槽位数。再窄末尾就会被
       // 省略号吃掉，而那一段正是要看的数。
-      // token 列 126px：副行是「缓存命中率 90.0%」这种长文案（5 个汉字 + 数字 + 箭头），
-      // 108px 会把它截成省略号。
-      // 成功率列 48px：只放「98.5%」加副行「166/168」，两个都放得下。
+      // token 列 100px：主行大字（如 279.9B）与副行「90.0% ▾」都放得下，副行已不再
+      // 带「缓存命中率」文字标签，不必为旧文案留宽。
+      // 成功率列 42px：只放「98.5%」加副行「166/168」，两个都放得下。
       // 状态列 120px：副行要同时放下错误码与「恢复」按钮（错误码截断，完整报错走悬停）。
       metricsRow: {
         display: 'grid',
-        gridTemplateColumns: 'minmax(120px, 1fr) 126px 66px 82px 48px 96px 120px',
+        gridTemplateColumns: 'minmax(120px, 1fr) 100px 66px 82px 42px 96px 120px',
         alignItems: 'center', gap: '8px', padding: '6px 10px',
         borderTop: '0.5px solid var(--dsw-alias-border-l1)',
         fontSize: '12px', color: 'var(--dsw-alias-label-primary)',
@@ -484,7 +484,7 @@ window.__ModuleLoader__.load({
         fontSize: '10px', opacity: .55, fontVariantNumeric: 'tabular-nums',
         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%',
       },
-      // token 列副行（缓存命中率）：是个按钮——触屏上没有悬停，点了才展开明细。
+      // token 列副行（缓存命中率百分比）：是个按钮——触屏上没有悬停，点了才展开明细。
       metricsNumSubBtn: {
         fontSize: '10px', opacity: .55, fontVariantNumeric: 'tabular-nums',
         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%',
@@ -687,8 +687,8 @@ window.__ModuleLoader__.load({
       if (!fullscreen) return base
       return Object.assign(base, {
         // 与表头同一套列序：模型 → token → 首字 → 速度 → 成功率 → 并发 → 状态
-        gridTemplateColumns: '100px 126px 66px 82px 48px 96px 120px',
-        minWidth: '638px',
+        gridTemplateColumns: '100px 100px 66px 82px 42px 96px 120px',
+        minWidth: '612px',
       })
     }
 
@@ -3238,7 +3238,7 @@ window.__ModuleLoader__.load({
                         return next
                       })
                     },
-                  }, '缓存命中率 ' + (rangeRatio === null ? '—' : fmtRatio(rangeRatio))
+                  }, (rangeRatio === null ? '—' : fmtRatio(rangeRatio))
                     + (detailOpen[k] ? ' ▴' : ' ▾')),
                   // 展开的明细：区间内用量的四个拆分，一行一个数。
                   rangeTotal !== null && detailOpen[k] && e('div', { style: S.metricsNumDetail },
