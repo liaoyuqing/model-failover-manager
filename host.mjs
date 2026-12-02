@@ -82,12 +82,13 @@ import { pathToFileURL } from 'node:url'
 import { startCodeartsResignBridge, normalizeIntervalSeconds } from './codearts-resign-bridge.mjs'
 // provider id 的六前缀换算（ofm- / ca- / cw- / ct- / cq- / caa-，见 provider-prefix.mjs 顶部）。
 // 前缀由 llm 门面加在**真实注册表**侧，本插件只做「裸 id ↔ 注册表 id」的换算。
-// canonicalProvider / channelBare 也在这个模块里（前者是带前缀的诊断标签，后者给认领算法
-// 内部用），宿主半的记账一律走裸名，因此这里不引入那两个——记账键必须与分组条目同形。
+// canonicalProvider 是记账键的身份（见 failKey）：它保留前缀，让「两个插件同裸名」分开记账。
+// channelBare 只在认领算法内部用，宿主半不引。
 import {
   PROVIDER_PREFIXES,
   providerIdentity,
   bareProvider,
+  canonicalProvider,
   providerEquals,
   claimFreeChannels,
 } from './provider-prefix.mjs'
@@ -145,7 +146,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v142' // 一组闸门可含多个时段，并可按组选「仅此时段可路由」或「时段内禁用」
+const HOST_VERSION = 'v143' // 一组闸门可含多个时段，并可按组选「仅此时段可路由」或「时段内禁用」
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -259,15 +260,171 @@ function freeChannelCards(channels, leadId = FREE_CHANNEL_LEAD_ID) {
 }
 
 /**
- * 计数/去重键：`provider/model`，provider 一律**取裸 id**。
+ * 记账键：`渠道身份/model`，渠道身份**保留插件前缀**（canonicalProvider）。
  *
- * groups.json 的一个条目就是一条裸渠道（`{provider:'qoder'}`），并发表、失败表、看板
- * 都按它记账；装上门面后宿主传给路由的 id 却会变成 ofm-qoder / caa-qoder。若键里带前缀，
- * ofm-qoder 失败后 isFailed('qoder', …) 仍是 false，分组条目看着健康 → 路由又选中它 →
- * liveProviderIdOf('qoder') 仍解析回 ofm-qoder → 立刻再失败，形成死循环。
- * 所以「同名渠道各前缀共用一个失败键」是有意的：分组里只有一条 qoder。
+ * 为什么不能剥前缀：同一个裸名会被两个插件各注册一条真实路由——caa-minimax 属
+ * dsh-providers-hub 的 MinimaxAuth 池，ofm-minimax 属 dsh-our-free-model 的 channel-pack
+ * 池，两批不同账号、不同额度。旧版把前缀剥掉后它们共用 `minimax/…` 一个键，于是任一条
+ * 402 会把两条一起判成当日失败，看板也只剩一行——用户看不出「到底哪条坏了」。
+ *
+ * 裸 id 也不会被丢掉：它是「不确定指哪条路由」的写法，读表时按 providerEquals 兜一圈
+ * （见 routeKeyOf），所以 groups.json 里那条裸 qoder 照样被 ofm-qoder 的失败挡住，不会
+ * 退回「失败后立刻又被选中」的死循环。写永远用 failKey（写入方知道是哪条路由失败的），
+ * 读用 routeKeyOf。
  */
-function failKey(provider, model) { return `${bareProvider(provider)}/${model}` }
+function failKey(provider, model) {
+  const id = canonicalProvider(provider)
+  // 记下见过的路由身份：resolveRouteId 用它回答「这个裸名底下有哪些路由」，
+  // 从而决定裸名桶里的历史样本归谁（见 ownsBareBucket）。
+  if (id) knownRouteIds.add(id)
+  return `${id}/${model}`
+}
+
+/**
+ * 本插件在记账时见过的全部路由身份（带前缀的注册表 id，以及没打门面的裸 id）。
+ *
+ * 只增不减：它回答的是「这个名字底下有哪些路由」，路由从注册表消失不代表它的历史
+ * 样本该被别的路由认领。
+ * @type {Set<string>}
+ */
+const knownRouteIds = new Set()
+
+/**
+ * 把一个 provider 写法解析成它**实际指向的那条路由**身份。
+ *
+ * 三级：注册表解析（`qoder` → `ofm-qoder`，最权威，与真正打出去的那条一致）→ 本插件
+ * 已知的唯一同裸名身份（注册表取不到时的兜底）→ 原样（`myopencode-go` 这种本来就是
+ * 裸 id 的插件）。
+ *
+ * 裸名**同时**对应多条路由时不做猜测：返回裸名本身。此时它没有自己的桶，看板据此
+ * 各出一行、各记各的数据——猜错等于把一条链路的数据接到另一条上。
+ *
+ * @param {unknown} id - 任意写法的 provider id。
+ * @returns {string} 路由身份。
+ */
+function resolveRouteId(id) {
+  const raw = String(id ?? '')
+  if (!raw) return raw
+  const canonical = canonicalProvider(raw)
+  if (canonical !== bareProvider(raw)) return canonical
+  const live = canonicalProvider(liveRouteOf(raw))
+  if (live !== canonical) return live
+  let seen = null
+  for (const known of knownRouteIds) {
+    const c = canonicalProvider(known)
+    if (c === canonical || bareProvider(c) !== canonical) continue
+    if (seen === null) seen = c
+    else if (seen !== c) return canonical
+  }
+  return seen ?? canonical
+}
+
+/**
+ * 这条路由是不是「它自己那个裸名此刻解析到的那条」。
+ *
+ * 用途只有一个：决定它能不能读**裸名桶**。旧版记账键一律剥成裸名，同名的两条路由
+ * （caa-minimax 与 ofm-minimax）的样本因此混在 `minimax/…` 一个桶里。这个桶是**历史
+ * 遗留**、来源不纯，只能归一条路由，否则同一批样本会被算两次。
+ *
+ * 归谁：归裸名此刻解析到的那条（resolveRouteId）。旧版记账时裸名指的也正是它——写
+ * `minimax` 的条目就路由到这条——所以这条归属既确定又不撒谎。另一条路由从自己的
+ * 新样本开始，看板上两行从此各记各的。
+ *
+ * @param {unknown} provider - provider id（任意写法）。
+ * @returns {boolean} 裸名桶是否归这条路由。
+ */
+function ownsBareBucket(provider) {
+  const bare = bareProvider(provider)
+  return resolveRouteId(bare) === canonicalProvider(provider)
+}
+
+/**
+ * 裸 provider id → 它此刻实际指向的那条路由身份。
+ *
+ * 模块层默认为恒等（没有 llm 服务时裸名就是路由）；apply() 里换成
+ * `canonicalProvider(liveProviderIdOf(id))`，于是 `qoder` 会解析到 `ofm-qoder`。
+ * 用模块级挂钩而不是把这个函数塞进闭包，是因为 routeKeyOf / ownsBareBucket
+ * 在 apply 之外、也在 applyFirst 的早期就被用到（failKey 在加载期就会调）。
+ *
+ * @param {string} id - provider id。
+ * @returns {string} 它指向的路由身份。
+ */
+let liveRouteOf = (id) => canonicalProvider(id)
+
+/**
+ * 读表键：表以 failKey 为键，而调用方手里的 provider 可能是**另一种写法**。
+ *
+ * 解析顺序（每一级都是「同一条路由的另一种写法」，绝不跨路由）：
+ *  1. 精确键 `身份/model`；
+ *  2. 裸 id 的行：先看它此刻解析到的那条路由（liveRouteOf）有没有桶——`qoder` 会先看
+ *     `ofm-qoder/…`，这就是 groups.json 里写裸名还能读到真实数据的原因；
+ *  3. 裸名遗留桶：旧版记账键一律剥成裸名，那条历史归「裸名此刻解析到的那条路由」
+ *     （见 ownsBareBucket）——同一份历史不能算给两条路由。
+ *
+ * 带前缀的输入不会走到 2/3：caa-minimax 读不到 ofm-minimax 的任何记录，反之亦然。
+ *
+ * @param {Map<string, unknown>|Set<string>|null|undefined} map 以 failKey 为键的表或集合。
+ * @param {unknown} provider - 任意写法的 provider id。
+ * @param {string} model - model id。
+ * @param {boolean} [allowBareAlias] - 为 true 时把「裸名键」当作这条路由的配置兜底
+ *   （只有 modelConcurrency 这类**用户手写**的表需要：旧版按裸名配过的上限仍要生效）。
+ * @returns {string} 该读的键；都没有记录时返回精确键，调用方照常按「没有」处理。
+ */
+function routeKeyOf(map, provider, model, allowBareAlias) {
+  const exact = failKey(provider, model)
+  if (map === null || map === undefined || typeof map.has !== 'function') return exact
+  if (map.has(exact)) return exact
+  const bare = bareProvider(provider)
+  const bareKey = `${bare}/${model}`
+  // 用户手写的表（并发上限）：裸名键是同名所有路由的**共同别名**。
+  // 记账表没有这个口子——那里的裸名桶是历史遗留、来源不纯，只归一条路由（见
+  // ownsBareBucket）。这两件事必须分开判：一条 8 是用户给「minimax 这个模型」写的
+  // 上限，升级后不该因为解析顺序落到其中一条、让另一条静默回到默认值。
+  if (allowBareAlias === true && bareKey !== exact && map.has(bareKey)) return bareKey
+  // 裸名桶只归「裸名解析到的那条路由」——历史遗留桶不能同时算给两条路由。
+  // 这一级对**带前缀**的调用方同样有效：旧版记账一律剥成裸名，于是 ofm-trae 的历史停在
+  // `trae/…` 这个桶里；升级后条目写 ofm-trae、精确键查不到，必须回来认领这份历史，
+  // 否则看板上的老模型集体变成「一次都没跑过」（metrics.json 里明明躺着样本）。
+  const mayClaimBare = bareKey !== exact && map.has(bareKey) && ownsBareBucket(provider)
+  if (mayClaimBare) return bareKey
+  if (canonicalProvider(provider) !== bare) return exact
+  // 裸 id：先问「它此刻解析到哪条路由」——这比按名字猜准得多。
+  const resolvedKey = `${resolveRouteId(provider)}/${model}`
+  if (resolvedKey !== exact && map.has(resolvedKey)) return resolvedKey
+  if (mayClaimBare) return bareKey
+  for (const key of map.keys()) {
+    const cut = key.indexOf('/')
+    if (cut <= 0) continue
+    if (key.slice(cut + 1) !== model) continue
+    if (providerEquals(key.slice(0, cut), provider)) return key
+  }
+  return exact
+}
+
+/**
+ * 清掉一条路由在表里的所有记录：同一路由的各种写法（带前缀 / 裸名别名）一起清。
+ *
+ * 只按 providerEquals 命中，所以 caa-minimax 的记录不会被 ofm-minimax 的「恢复」清掉。
+ * 用于「用户点恢复」「本轮成功」这类**不该关心具体写成哪种 id** 的清理动作。
+ *
+ * @param {Map<string, unknown>|null|undefined} map 以 failKey 为键的表。
+ * @param {unknown} provider - 任意写法的 provider id。
+ * @param {string} model - model id。
+ * @returns {number} 清掉的条数。
+ */
+function clearKeysOf(map, provider, model) {
+  if (map === null || map === undefined || typeof map.keys !== 'function') return 0
+  let cleared = 0
+  for (const key of [...map.keys()]) {
+    const cut = key.indexOf('/')
+    if (cut <= 0) continue
+    if (key.slice(cut + 1) !== model) continue
+    if (!providerEquals(key.slice(0, cut), provider)) continue
+    map.delete(key)
+    cleared += 1
+  }
+  return cleared
+}
 
 /*
  * provider id 的两种视图（换算全部在 provider-prefix.mjs，这里只调用不重算）：
@@ -280,7 +437,8 @@ function failKey(provider, model) { return `${bareProvider(provider)}/${model}` 
  *    分组条目、界面与失败表也一直是裸 id。
  *
  * 选哪个函数的规矩：
- *  · 记账（失败键、并发、容量冷却、速度采样）→ bareProvider：分组只有一条裸渠道；
+ *  · 记账（失败键、并发、容量冷却、速度采样）→ failKey（canonicalProvider 保留前缀，
+ *    两个插件的同名路由分开记）；读以 failKey 为键的表 → routeKeyOf（裸条目兜底）；
  *  · 「这个 id 是不是某个渠道」的比较 → providerEquals（裸 id 与自己的前缀等价，
  *    不同插件的前缀互不等价）；
  *  · 下发给 llm / agent.model.select 的真实 id → liveProviderIdOf；
@@ -584,6 +742,28 @@ export function apply(ctx, config = {}) {
     return raw
   }
 
+  // 让 routeKeyOf 能问「这个裸 id 此刻解析到哪条路由」：它要读到的桶与路由实际打出去的
+  // 那条一致，否则看板一行读到的样本属于另一条链路。
+  liveRouteOf = (id) => canonicalProvider(liveProviderIdOf(id))
+
+  /**
+   * 看板行 / 模型清单的去重键：**同一条路由**的各种写法合成一行，不同路由各一行。
+   *
+   * 与 failKey 的区别只在裸名条目上：`{provider:'qoder'}` 与 `{provider:'ofm-qoder'}`
+   * 指的是同一条路由（裸 id 由 liveProviderIdOf 解析到门面注册的那条），必须并成一行，
+   * 否则同一批样本会被算两次；而 caa-minimax 与 ofm-minimax 是两条路由，必须分开。
+   *
+   * 解析不出前缀时（没装门面、注册表里就是裸名）原样返回，等价于 failKey。
+   *
+   * @param {unknown} provider - 分组条目里的 provider 原文。
+   * @param {string} model - model id。
+   * @returns {string} 这一行的身份键。
+   */
+  function rowKeyOf(provider, model) {
+    const resolved = String(provider ?? '') === '' ? '' : resolveRouteId(provider)
+    return `${resolved}/${model}`
+  }
+
   /** 压缩旁路守卫：关掉后这些 provider 仍按原优先级参与路由 */
   const compactionGuardRaw = config.compactionGuard
   const compactionGuard = typeof compactionGuardRaw === 'boolean' ? compactionGuardRaw : true
@@ -757,30 +937,29 @@ export function apply(ctx, config = {}) {
   let modelConcurrency = new Map()
 
   /**
-   * 并发表的键：**渠道裸 id + 模型**，与失败表、速度采样、并发闸门完全同一口径。
+   * 并发表的键：**路由身份 + 模型**，与失败表、速度采样、并发闸门完全同一口径。
    *
-   * 为什么必须统一：分组条目写的是裸 id（`qoder`），宿主 llm 注册表里却是带前缀的
-   * id（`ofm-qoder`）。闸门按注册表 id 记账、看板按分组条目取键，两边各建一张表，
-   * 于是看板永远显示 inflight=0、并发上限形同虚设，采样也落在一个永不展示的桶里。
+   * 为什么必须统一：分组条目可能写裸名（`qoder`），宿主 llm 注册表里却是带前缀的
+   * id（`ofm-qoder`）。两边各建一张表就会让看板永远显示 inflight=0、并发上限形同虚设。
+   * 统一到 failKey 之后，同一个模型只有一份上限；**不同路由的同名模型各有一份**——
+   * caa-minimax 与 ofm-minimax 连的是两批账号，共用一个上限会互相卡住。
    */
   function modelConcKey(provider, model) { return failKey(provider, model) }
 
   /**
-   * 把旧格式（带前缀）的表键并到裸名键上。
+   * 表键归一化：**原样保留**。
    *
-   * 早期版本用注册表 id 当键（`ofm-qoder/qfmodel`、`ca-codearts/…`）。这些键再也
-   * 匹配不到任何一行，留着只会让「同一个模型」在表里出现两次——按裸名合并，前缀版本
-   * 的值优先（它才是真正对上线的那条路由），没有裸名版本时原样搬过来。
+   * 旧版会把 `ofm-qoder/qfmodel` 并到 `qoder/qfmodel`（当时记账键剥了前缀）。现在
+   * 键就是路由身份，带前缀的键是明确的（`ofm-qoder`），裸名键也仍然可读（routeKeyOf
+   * 在裸名唯一对应一条路由时兜底）——所以不需要合并，也不能合并：caa-minimax 的上限
+   * 与 ofm-minimax 的上限是两件事。
+   *
+   * 保留这个函数是为了有一个统一的落键点（读表时统一走这里，将来要加规范化只改一处）。
    *
    * @param {string} rawKey - 表里的原始键。
-   * @returns {string} 裸名键。
+   * @returns {string} 落键。
    */
-  const concKeyOf = (rawKey) => {
-    const text = String(rawKey ?? '')
-    const cut = text.indexOf('/')
-    if (cut <= 0) return text
-    return modelConcKey(text.slice(0, cut), text.slice(cut + 1))
-  }
+  const concKeyOf = (rawKey) => String(rawKey ?? '')
 
   function saveModelConcurrency() {
     writeJson(modelConcurrencyFile, Object.fromEntries(modelConcurrency))
@@ -789,17 +968,14 @@ export function apply(ctx, config = {}) {
   try {
     const saved = readJson(modelConcurrencyFile, {})
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-      /** 旧键被并掉即需要回写，避免同一模型每次启动都合并一遍 */
-      let migrated = false
       for (const [rawKey, v] of Object.entries(saved)) {
         if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0) continue
         const key = concKeyOf(rawKey)
-        if (key !== rawKey) migrated = true
-        // 裸名键与带前缀键指向同一个模型：前者是用户在看板上改过的值，优先。
-        if (key !== rawKey && modelConcurrency.has(key)) continue
+        if (!key) continue
+        // 键原样保留：裸名键与带前缀键可能是两条不同路由的配置，合并会把其中一条的
+        // 上限套到另一条头上（用户按裸名配过 8，两条 minimax 路由就成了同一个池）。
         modelConcurrency.set(key, v)
       }
-      if (migrated) saveModelConcurrency()
     }
   } catch (e) { ctx.logger.warn(`[model-failover] 读取按模型并发配置失败：${e?.message || e}`) }
 
@@ -1162,7 +1338,11 @@ export function apply(ctx, config = {}) {
    * @returns {number} 上限；0 表示不限。
    */
   function concurrencyLimitOf(provider, model) {
-    return modelConcurrency.get(modelConcKey(provider, model)) ?? defaultConcurrency
+    // routeKeyOf 而不是 failKey：用户可能按裸名配过（旧版记账键一律是裸名），
+    // 那条覆盖仍要落到这条路由上；带前缀的写法则只读自己的键。
+    // allowBareAlias：这张表是**用户手写**的（旧版按裸名配过 minimax 的上限），
+    // 那条值要在升级后继续生效，否则用户的配置会静默失效。
+    return modelConcurrency.get(routeKeyOf(modelConcurrency, provider, model, true)) ?? defaultConcurrency
   }
 
   /**
@@ -1253,7 +1433,7 @@ export function apply(ctx, config = {}) {
     if (capacityCooldownOf(provider, model) !== null) return false
     const limit = concurrencyLimitOf(provider, model)
     if (limit <= 0) return true
-    return (inflightByModel.get(failKey(provider, model)) ?? 0) < limit
+    return (inflightByModel.get(routeKeyOf(inflightByModel, provider, model)) ?? 0) < limit
   }
 
   /**
@@ -1329,9 +1509,10 @@ export function apply(ctx, config = {}) {
    */
   function capacityCooldownOf(provider, model) {
     if (capacityCooldownMs <= 0) return null
-    const entry = capacityCooldowns.get(failKey(provider, model))
+    const key = routeKeyOf(capacityCooldowns, provider, model)
+    const entry = capacityCooldowns.get(key)
     if (!entry) return null
-    if (Date.now() >= entry.until) { capacityCooldowns.delete(failKey(provider, model)); return null }
+    if (Date.now() >= entry.until) { capacityCooldowns.delete(key); return null }
     return entry
   }
 
@@ -1391,6 +1572,13 @@ export function apply(ctx, config = {}) {
   const QUOTA_EXHAUSTED_TEXT = /积分不足|积分已用尽|余额不足|余额已用尽|额度(?:已)?用尽|额度不足|insufficient[_\s-]*(?:points|balance|credits|quota|funds)|quota[_\s-]*(?:exceed|exhaust)|exceeded the quota/i
   /** 明确写着「限流」的报文：与额度耗尽冲突时以它为准（见 isQuotaExhaustedFailure）。 */
   const RATE_LIMIT_TEXT = /rate[_\s-]*limit|too many requests|均在限流中|限流中|throttl/i
+  /**
+   * 渠道插件「整池都没得用」的固定话术：账号池把每个可用账号都判成了限流。
+   *
+   * 它说的是**此刻**（等解禁就恢复），不是「这个模型今天坏了」。有的报文顺带给解禁时刻
+   * （见 unlockTimeOf），有的只给一句「所有账号均受限」——两种都是临时失败。
+   */
+  const ACCOUNTS_ALL_LIMITED_TEXT = /可用账号均在限流中|账号均在限流中|所有账号对该模型均受限|accounts?\s+(?:are\s+)?(?:all\s+)?rate[\s_-]*limited/i
 
   /**
    * 这个失败是不是「账号额度/积分用完了」。
@@ -1419,6 +1607,8 @@ export function apply(ctx, config = {}) {
   /** 临时失败的时限下限/上限：解析出的时刻越界时夹进这个区间。 */
   const TEMPORARY_FAILURE_MIN_MS = 1_000
   const TEMPORARY_FAILURE_MAX_MS = 60 * 60_000
+  /** 账号池明说「将于 X 解禁」时的上限：那个时刻是权威的，只防解析出离谱的年份。 */
+  const TEMPORARY_FAILURE_MAX_UNLOCK_MS = 24 * 60 * 60_000
   /** terminal 分支不写到期时刻，只承诺「最多每 N 秒探一次」，取这个默认值。 */
   const BILI_THROTTLE_PROBE_MS = 30_000
   /** 上游没给恢复时刻的普通限流：给一个保守的退避时长，到期自动回到候选。 */
@@ -1434,12 +1624,15 @@ export function apply(ctx, config = {}) {
    *  · 换到组内其它模型并续跑——本函数返回到期时刻，路由据此把该模型排除出候选，
    *    到期自动恢复（`temporaryFailureOf` 到期即删）。
    *
-   * 判据收四路，任一命中即算：
+   * 判据收六路，任一命中即算：
    *  · 宿主给出的 `providerRetryAfterMs`（上游 `Retry-After` 解析出的毫秒数）——最准；
    *  · HTTP 状态码 429（限流）/ 424（bili 限流闸门的终态）；
    *  · 机器码里的限流/节流字样，与 `isRateLimitLike` 同一套判据（RATE/LIMIT/THROTTLE），
    *    保证「插件认作限流的失败」一定走临时失败这条路；
-   *  · bili 闸门自己的两个码与那两句报文（最明确的证据，保留原判据）。
+   *  · bili 闸门自己的两个码与那两句报文（最明确的证据，保留原判据）；
+   *  · 渠道插件的账号池话术「可用账号均在限流中 / 所有账号对该模型均受限」——它把每个
+   *    账号都判成限流了，却抛 `QUOTA_EXCEEDED`、状态码也没有 429；
+   *  · 同一句话带解禁时刻（`将于 2026/12/1 16:31:27 解禁`），这时那个时刻就是到期时间。
    *
    * 文案不作为唯一判据：适配器会把 bili 的响应压成自己的 `RATE_LIMIT`/`429`，
    * `bili_throttle_*` 往往传不到插件这一层。
@@ -1466,7 +1659,16 @@ export function apply(ctx, config = {}) {
     const byRateLimit = isRateLimitLike(failure) || Number(failure.status) === 424
     const retryAfter = Number(failure.providerRetryAfterMs)
     const byRetryAfter = Number.isFinite(retryAfter) && retryAfter > 0
-    if (!biliByCode && !biliByText && !byRateLimit && !byRetryAfter) return null
+    // 「可用账号均在限流中，最近一个将于 <时刻> 解禁」：渠道插件在**自己这边**就把账号
+    // 全判成限流了，抛出来的码却是 QUOTA_EXCEEDED（额度耗尽），状态码也没有 429。
+    // 只看码会把它当「模型今天不能用了」——可报文里写着精确的解禁时刻，那正是上游在说
+    // 「等一会儿」。所以文案里有解禁时刻也算一路判据，并且直接拿那个时刻当到期时间。
+    const unlockedAt = unlockTimeOf(message)
+    // 渠道插件的账号池自己说「可用账号全被判成限流」：同样是「等一会儿」，只是不一定
+    // 附带解禁时刻（modelscope 那条只写「所有账号对该模型均受限（…rate_limit）」）。
+    // 不带时刻时用普通限流的保守退避，绝不落到当日失败。
+    const byAccountPool = ACCOUNTS_ALL_LIMITED_TEXT.test(message)
+    if (!biliByCode && !biliByText && !byRateLimit && !byRetryAfter && !byAccountPool && unlockedAt === null) return null
 
     const now = Date.now()
     let until = null
@@ -1484,8 +1686,14 @@ export function apply(ctx, config = {}) {
       const seconds = relative === null ? NaN : Number(relative[1])
       if (Number.isFinite(seconds) && seconds >= 0) until = now + seconds * 1000
     }
+    // 渠道插件给的解禁时刻是绝对时间，优先用它：那是这条链路真正会恢复的时刻。
+    if (unlockedAt !== null) until = unlockedAt
     if (until === null) until = now + (biliByCode || biliByText ? BILI_THROTTLE_PROBE_MS : RATE_LIMIT_DEFAULT_MS)
-    const clamped = Math.min(Math.max(until, now + TEMPORARY_FAILURE_MIN_MS), now + TEMPORARY_FAILURE_MAX_MS)
+    // 账号池给出的解禁时刻可能远在几小时之后（「最近一个将于次日 00:00 解禁」）。上限按
+    // 1 小时夹会把这种「确实要等很久」的失败改成每小时重试一次，白烧上游；所以带解禁
+    // 时刻的走 24 小时上限，其余（bili 闸门、普通限流）仍按 1 小时。
+    const maxMs = unlockedAt === null ? TEMPORARY_FAILURE_MAX_MS : TEMPORARY_FAILURE_MAX_UNLOCK_MS
+    const clamped = Math.min(Math.max(until, now + TEMPORARY_FAILURE_MIN_MS), now + maxMs)
     return { until: clamped, reason: message.trim().slice(0, 400) }
   }
 
@@ -1516,7 +1724,9 @@ export function apply(ctx, config = {}) {
    * @returns {{until: number, at: number, code: string|null, reason: string, provider: string, model: string}|null} 未到期则返回记录。
    */
   function temporaryFailureOf(provider, model) {
-    const key = failKey(provider, model)
+    // 不带 allowBareAlias：这张表只在内存里、只按路由身份写（见 markTemporaryFailure），
+    // 没有「用户手写裸名」这回事；裸名别名会让 caa-minimax 读到 ofm-minimax 的那条。
+    const key = routeKeyOf(temporaryFailures, provider, model)
     const entry = temporaryFailures.get(key)
     if (entry === undefined) return null
     if (Date.now() >= entry.until) { temporaryFailures.delete(key); return null }
@@ -1551,7 +1761,9 @@ export function apply(ctx, config = {}) {
    * @returns {boolean} 是否真的清掉了一条。
    */
   function clearTemporaryFailure(provider, model) {
-    return temporaryFailures.delete(failKey(provider, model))
+    // clearKeysOf：成功轮上报的 id 与记下那条可能写法不同（ofm-qoder 与裸 qoder），
+    // 只按 failKey 删会漏掉自己刚写的那一条。caa-minimax 的记录不会被 ofm-minimax 清掉。
+    return clearKeysOf(temporaryFailures, provider, model) > 0
   }
 
   /** 全部临时失败（已过期的先剔掉），供 /status 与失败页展示。 */
@@ -1564,6 +1776,50 @@ export function apply(ctx, config = {}) {
     }
     return live
   }
+
+  /**
+   * 把历史 failed.json 里「其实是限流」的当日失败改成临时失败。
+   *
+   * 旧判据只看码与状态：渠道插件抛的 `QUOTA_EXCEEDED` 配「可用账号均在限流中…将于 X
+   * 解禁」，状态码没有 429，于是被写进当日失败、停用到下一个日界。判据修好之后新失败
+   * 不会再这样记，但**已经落盘的那几条**仍会挡住模型一整天——升级当场就该放行。
+   *
+   * 只动今天这一批，且只动 rateLimitHoldOf 认得的；其余（真额度耗尽、请求被拒）原样
+   * 保留。幂等：迁过的条目从 failedList 里删掉，下次启动没有可迁的。
+   */
+  ;(() => {
+    if (!Array.isArray(failedList) || failedList.length === 0) return
+    const d = todayKey()
+    const keep = []
+    const now = Date.now()
+    let migrated = 0
+    for (const f of failedList) {
+      if (!f || f.day !== d || !f.provider || !f.model) { keep.push(f); continue }
+      const hold = rateLimitHoldOf({ code: f.code ?? '', message: f.reason ?? '' })
+      if (hold === null) { keep.push(f); continue }
+      // 旧记录里的 provider 是裸名（旧版记账一律剥前缀），换成它此刻真正指向的那条路由：
+      // 路由与看板随后都按带前缀的 id 查，留在裸名下就成了查不到的死记录。
+      const provider = liveProviderIdOf(f.provider)
+      const key = failKey(provider, f.model)
+      const prev = temporaryFailures.get(key)
+      // 已有更晚的临时失败就不缩短它。
+      if (prev === undefined || prev.until < hold.until) {
+        temporaryFailures.set(key, {
+          until: hold.until,
+          at: f.at ?? now,
+          code: f.code === null || f.code === undefined ? null : String(f.code).slice(0, 32),
+          reason: hold.reason,
+          provider,
+          model: f.model,
+        })
+      }
+      migrated += 1
+    }
+    if (migrated === 0) return
+    failedList = keep
+    saveFailed()
+    ctx.logger.info(`[model-failover] 把 ${migrated} 条历史当日失败改判为临时失败（限流类，到期自动恢复）`)
+  })()
 
   /**
    * 上游用来表达「这条请求本身有问题」的机器码。
@@ -1814,52 +2070,44 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 采样桶的键一律是**渠道裸 id + 模型**（`failKey`），与分组条目、失败表、并发闸门
-   * 同一口径。旧版本的采样用注册表 id 作键（`ofm-qoder/dfmodel`、`ca-codearts/…`），
-   * 那些桶在分组条目改成裸 id 之后就再也匹配不到任何一行——看板上表现为「这个模型
-   * 一次都没跑过」，而 metrics.json 里明明躺着一堆样本。
+   * 采样桶的键是 `failKey`（带插件前缀的渠道身份 + 模型），与失败表、并发闸门、看板行
+   * 同一口径。**桶不跨路由合并**：caa-minimax 与 ofm-minimax 是两批账号、两条链路，
+   * 合成一个桶会让看板把两条路由的首字延迟与速度混在一起，也看不出哪条在退化。
    *
-   * 所以读回时按裸名合并：同一模型的历史并进同一个桶，按 at 升序重建顺序。
-   * 合并是幂等的（裸名键合并后仍是自己），只在真的发生合并时回写一次。
+   * 历史数据因此只做**去重**、不做合并：同一个键重复出现时并成一条（按 at 升序），
+   * 不同键各自留在自己的桶里。裸名桶（旧版记账键一律是裸名）原样保留，由 routeKeyOf
+   * 的裸名兜底读到——所以升级不会让历史样本从看板上消失。
+   *
+   * 唯一的例外是同一条路由的**写法差异**：旧版把 ofm-qoder 记成 `ofm-qoder/…`，
+   * 新版也是 `ofm-qoder/…`，键不变；而裸名与带前缀是两个不同身份，不能并。
    *
    * @param {string} rawKey - 磁盘上的桶键。
-   * @returns {string} 裸名桶键。
+   * @returns {string} 桶键（原样；保留函数是为了有一个统一的落键点）。
    */
-  const sampleKeyOf = (rawKey) => {
-    const text = String(rawKey ?? '')
-    const cut = text.indexOf('/')
-    if (cut <= 0) return text
-    return failKey(text.slice(0, cut), text.slice(cut + 1))
-  }
+  const sampleKeyOf = (rawKey) => String(rawKey ?? '')
 
   // 启动时读回历史样本；样本字段随版本增补（如 inTokens），
   // 老样本缺字段时按 null 处理——不拿 0 冒充，否则看板会把「没记」显示成「用了 0」。
   try {
     const saved = readJson(metricsFile, null)
     if (saved && typeof saved === 'object') {
-      /** 有桶键被并掉（或样本被迁移）就要回写，否则每次启动都重做一遍 */
-      let migrated = false
       for (const [rawKey, list] of Object.entries(saved)) {
         if (!Array.isArray(list)) continue
         const key = sampleKeyOf(rawKey)
-        if (key !== rawKey) migrated = true
+        if (!key) continue
         const clean = list.filter(s => s && typeof s.at === 'number')
         if (clean.length === 0) continue
-        const existing = speedSamples.get(key)
         // 老样本没有 probe 字段：按 false 处理（缺字段 ≠ 测速），不拿它冒充样本来源。
         const normalized = clean.map(s => (s.probe === true ? { ...s, probe: true } : s))
+        const existing = speedSamples.get(key)
         if (existing === undefined) {
           speedSamples.set(key, normalized)
           continue
         }
-        // 两个桶合成一个：按时间先后重排，看板的「最近一次失败」「首字分位数」
-        // 都按 at 取，顺序错了就会读到更早的样本。
+        // 同一个键在磁盘上重复出现（手工改过、或并发写入）：按时间先后重排，看板的
+        // 「最近一次失败」「首字分位数」都按 at 取，顺序错了就会读到更早的样本。
         const merged = [...existing, ...normalized].sort((a, b) => a.at - b.at)
         speedSamples.set(key, merged)
-      }
-      if (migrated) {
-        statsCache.clear()
-        scheduleMetricsFlush()
       }
     }
   } catch { /* 损坏的采样文件当作没有历史，不让插件起不来 */ }
@@ -2013,10 +2261,11 @@ export function apply(ctx, config = {}) {
    * @returns {AsyncIterable<any>} 原样透传的 chunk 流。
    */
   async function* guardedStream(options, next) {
-    // 并发/速度的键一律用裸 id：分组、/status、/metrics 都是从 groups.json 的裸 id
-    // 取键的，这里若用注册表 id（打了门面就是 ofm-qoder 这种），两边各记一份，
-    // 看板会一直显示 inflight=0、采样落在没人读的桶里，并发上限也形同虚设。
-    const provider = bareProvider(options?.provider)
+    // 键用**注册表 id**（打了门面就是 ofm-qoder 这种），与失败表、看板行同一口径：看板按
+    // 分组条目的 failKey 取键，条目写裸名时由 routeKeyOf 兜到这条路由的桶上；若这里先
+    // 剥成裸名，caa-minimax 与 ofm-minimax 的并发数会被并成一个数——正是要把它们分开的
+    // 那个问题。裸名条目（没打门面）本来就等于注册表 id，两种写法都能对上。
+    const provider = String(options?.provider ?? '')
     const model = String(options?.model ?? '')
     const key = failKey(provider, model)
     const limit = concurrencyLimitOf(provider, model)
@@ -2167,9 +2416,24 @@ export function apply(ctx, config = {}) {
     writeJson(bindingsFile, rows)
   }
 
+  /**
+   * 该条目今天是否已被判为失败。
+   *
+   * 带前缀的条目只认自己那条路由（caa-minimax 失败不影响 ofm-minimax）。
+   * **裸名条目认所有同名路由**：它指哪条路由要等 liveProviderIdOf 才定得下来，
+   * 若只认裸名键，ofm-qoder 失败后 isFailed('qoder') 仍是 false，路由立刻又选中它、
+   * 又解析回 ofm-qoder 再次失败——正是旧版注释里那个死循环。宁可保守地一起挡住。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @param {string} model - model id。
+   * @returns {boolean} 今天是否失败过。
+   */
   function isFailed(provider, model) {
-    const k = failKey(provider, model); const d = todayKey()
-    return failedList.some(f => f.key === k && f.day === d)
+    const d = todayKey()
+    const exact = failKey(provider, model)
+    if (failedList.some(f => f.key === exact && f.day === d)) return true
+    if (canonicalProvider(provider) !== bareProvider(provider)) return false
+    return failedList.some(f => f.day === d && f.model === model && providerEquals(f.provider, provider))
   }
 
   function markFailed(provider, model, failure) {
@@ -2193,7 +2457,8 @@ export function apply(ctx, config = {}) {
   }
 
   function resetFailed(provider, model) {
-    // 按 providerEquals 清：成功轮上报的可能是注册表 id（ofm-qoder），失败表里记的是裸 id。
+    // 按 providerEquals 清：成功轮上报的可能是注册表 id（ofm-qoder），界面来的可能是裸名。
+    // 两个不同插件的前缀互不等价，所以清 caa-minimax 不会顺手放行 ofm-minimax。
     failedList = failedList.filter(f => !(providerEquals(f.provider, provider) && f.model === model && f.day === todayKey()))
     saveFailed()
   }
@@ -2388,7 +2653,8 @@ export function apply(ctx, config = {}) {
       // providerEquals：exclude 可能是注册表 id（ofm-qoder），分组里是裸 'qoder'
       if (providerEquals(m.provider, exclude.provider) && m.model === exclude.model) return false
       // alsoSkip：本轮已因「请求被拒」跳过的模型（它们没被标记当日失败，只能靠这里排除）
-      if (alsoSkip !== undefined && alsoSkip.has(failKey(m.provider, m.model))) return false
+      // alsoSkip 里存的是本轮因「请求被拒」跳过的路由键；条目写成裸名时要能对上那条路由。
+      if (alsoSkip !== undefined && alsoSkip.has(routeKeyOf(alsoSkip, m.provider, m.model))) return false
       return true
     }))
   }
@@ -2405,7 +2671,7 @@ export function apply(ctx, config = {}) {
     if (group !== undefined) return nextInGroup(group.id, exclude, alsoSkip)
     const fallback = findFailover(exclude.provider, exclude.model)
     if (fallback === null || alsoSkip === undefined) return fallback
-    return alsoSkip.has(failKey(fallback.provider, fallback.model)) ? null : fallback
+    return alsoSkip.has(routeKeyOf(alsoSkip, fallback.provider, fallback.model)) ? null : fallback
   }
 
   /**
@@ -2443,7 +2709,7 @@ export function apply(ctx, config = {}) {
     for (const g of groups) {
       if (!g.enabled) continue
       for (const m of g.models) {
-        const k = failKey(m.provider, m.model)
+        const k = rowKeyOf(m.provider, m.model)
         if (seen.has(k)) continue
         seen.add(k)
         out.push({
@@ -2600,8 +2866,9 @@ export function apply(ctx, config = {}) {
       ctx.logger.warn(`[model-failover] 切换 ${target.provider}/${target.model} 失败: ${e?.message || e}`)
       return false
     }
-    // overrides 存裸 id：/status、/metrics 与分组条目都按裸渠道记账
-    overrides.set(id, { ...target, provider: bareProvider(target.provider) })
+    // overrides 存**路由身份**（保留前缀）：/status 的 activeModels 要能看出会话此刻用的
+    // 是 caa-minimax 还是 ofm-minimax，否则两条同名路由在界面上永远分不开。
+    overrides.set(id, { ...target, provider: canonicalProvider(target.provider) })
     ctx.logger.info(`[model-failover] ${isSubagentSession(agent.session) ? '子代理' : '会话'} ${id} 切换至 ${target.provider}/${target.model}${target.effort ? ' (effort=' + target.effort + ')' : ''}`)
     return true
   }
@@ -2814,7 +3081,7 @@ export function apply(ctx, config = {}) {
     const target = groupMember(group.id, prev.provider, prev.model)
     if (!target || !routable(target)) return
     const limit = concurrencyLimitOf(prev.provider, prev.model)
-    if (limit > 0 && (inflightByModel.get(failKey(prev.provider, prev.model)) ?? 0) >= limit) return
+    if (limit > 0 && (inflightByModel.get(routeKeyOf(inflightByModel, prev.provider, prev.model)) ?? 0) >= limit) return
     const ok = await applyActiveModel(agent, candidateOf(target))
     if (ok) ctx.logger.info(`[model-failover] 会话 ${id} 并发已恢复，切回 ${prev.provider}/${prev.model}`)
   }
@@ -3913,7 +4180,8 @@ export function apply(ctx, config = {}) {
     }
     const degradedSessions = []
     for (const [sessionId, m] of overrides.entries()) {
-      // overrides 里已是裸 id，再裸化一次保证与 uncompressedProviders 名单同形
+      // 名单按裸名配（用户写的是渠道名）：这里统一裸化一次与它同形。
+      // 展示给界面的 provider 保留前缀，两条同名路由才不会在诊断里混成一条。
       if (!compressionGapOf(bareProvider(m.provider))) continue
       degradedSessions.push({ sessionId, provider: m.provider, model: m.model })
     }
@@ -3931,6 +4199,33 @@ export function apply(ctx, config = {}) {
       degradedSessions,
       lastDiagnosis: lastCompressionDiagnosis,
     }
+  }
+
+  /**
+   * 从「最近一个将于 <时刻> 解禁」这类报文里取出解禁时刻。
+   *
+   * 渠道插件的账号池在全部账号都被限流时会抛一句带绝对时刻的说明（本地化文案，
+   * 时刻形如 `2026/12/1 16:31:27`），可错误码是 QUOTA_EXCEEDED。这个时刻是上游给出的
+   * **唯一**恢复依据，比任何默认退避都准，所以单独解析出来当到期时间。
+   *
+   * 只认这一句：其余含日期的报文（额度账期、公告）与「什么时候能再用」无关，
+   * 误认会把模型退避到一个毫无根据的时刻。
+   *
+   * @param {string} message - 失败报文。
+   * @returns {number|null} 解禁时刻（毫秒时间戳）；报文里没有则为 null。
+   */
+  function unlockTimeOf(message) {
+    const m = /将于\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2}[ T]\d{1,2}:\d{2}:\d{2})\s*解禁/.exec(String(message ?? ''))
+      ?? /将于\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2})\s*解禁/.exec(String(message ?? ''))
+    if (m === null) return null
+    // 「2026/12/1 16:31:27」是**北京时间**（渠道插件的界面文案都按东八区），但没带时区；
+    // Date.parse 会按机器本地时区解释，换一台机器就差 8 小时。这里显式按 +08:00 拼。
+    const parts = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(m[1].replace(/\s+/g, ' ').trim())
+    if (parts === null) return null
+    const [, y, mo, d, h, mi, s] = parts
+    const iso = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}T${String(h).padStart(2, '0')}:${mi}:${s ?? '00'}+08:00`
+    const at = Date.parse(iso)
+    return Number.isFinite(at) ? at : null
   }
 
   /** 限流类失败：状态码 429，或机器码里带 RATE/LIMIT/THROTTLE 字样 */
@@ -4201,14 +4496,13 @@ export function apply(ctx, config = {}) {
     const active = overrides.get(id)
     try {
       const header = agent.session.requestHeader()
-      // 两个视图都要留着：归属判定看前缀，记账看裸名。
-      //   · 前缀：ca- 是 dsh-codearts 的路由、caa- 是 Providers Hub 的、ofm- 是 Our Free Model 的。
-      //     丢了前缀就没法把「账号池自愈」「换号」判给对的插件（caa-codearts 会被当成
-      //     dsh-codearts 的池故障，ofm-qoder 会被当成别人的路由而不换号）。
-      //   · 裸名：失败表与 isFailed 一律按裸 id 记账（见 failKey），不还原就会与
-      //     groups.json 里的裸 id 各记一份，同一模型永远不被判失败。
+      // provider 用一个值、两种用法：**保留前缀**（caa-minimax / ofm-minimax 是两条
+      // 路由，剥掉就分不开记账了，见 failKey）。前缀判定「归哪个插件管」也靠它：
+      // ca- 是 dsh-codearts 的、caa- 是 Providers Hub 的、ofm- 是 Our Free Model 的。
+      // isFailed / markFailed / 并发与采样都按这个带前缀的身份记账；没打门面的插件
+      // 本来就是裸 id，此时它等于裸名。
       rawProvider = eventProvider ?? active?.provider ?? header?.config?.provider
-      provider = bareProvider(rawProvider)
+      provider = canonicalProvider(rawProvider)
       model = active?.model ?? header?.config?.model
     } catch {
       noteFailure(agent, eventProvider, failure, 'no-request-header')
@@ -4554,9 +4848,9 @@ export function apply(ctx, config = {}) {
     const active = overrides.get(id)
     try {
       const header = agent.session.requestHeader()
-      // isFailed/resetFailed 用裸 id 记账，这里先归一化（ofm-qoder → qoder），
-      // 否则成功轮永远清不掉失败标记。
-      provider = bareProvider(active?.provider ?? header?.config?.provider)
+      // 保留前缀：记账键是带前缀的路由身份（见 failKey），归一化会把 ofm-minimax 的
+      // 成功算到 caa-minimax 头上——那正是要修的问题。
+      provider = canonicalProvider(active?.provider ?? header?.config?.provider)
       model = active?.model ?? header?.config?.model
     } catch { return }
     if (!provider || !model) return
@@ -4994,7 +5288,7 @@ export function apply(ctx, config = {}) {
               const limit = concurrencyLimitOf(m.provider, m.model)
               return limit > 0 ? limit : null
             })(),
-            inflight: inflightByModel.get(failKey(m.provider, m.model)) ?? 0,
+            inflight: inflightByModel.get(routeKeyOf(inflightByModel, m.provider, m.model)) ?? 0,
             // 并发冷却现场：非 null 表示它此刻因并发被临时挡在路由之外，到期自动恢复
             capacityCooldown: (() => {
               const cd = capacityCooldownOf(m.provider, m.model)
@@ -5002,7 +5296,9 @@ export function apply(ctx, config = {}) {
             })(),
           })),
         })),
-        failed: failedList.filter(f => f.day === todayKey()).map(f => ({ provider: f.provider, model: f.model, count: f.count, code: f.code ?? null, reason: f.reason ?? null, at: f.at ?? null })),
+        // key 是这条记录的**路由身份**（带插件前缀）。provider 保留记账时的写法，两者在
+        // 裸名条目上可能不同；界面要区分两条同名路由时按 key 比，别按 provider 猜。
+        failed: failedList.filter(f => f.day === todayKey()).map(f => ({ key: f.key, provider: f.provider, model: f.model, count: f.count, code: f.code ?? null, reason: f.reason ?? null, at: f.at ?? null })),
         // 临时失败（bili 限流闸门等）：带到期时刻，到点自动从列表消失。与当日失败分开展示，
         // 因为「等 10 分钟」和「等明天」是两件完全不同的事，混在一张表里会误导处置。
         temporaryFailures: listTemporaryFailures().map(e => ({
@@ -5102,11 +5398,14 @@ export function apply(ctx, config = {}) {
       const window = since === undefined && until === undefined ? undefined : { since, until }
       // 只列出「分组里出现过的」模型，避免把宿主里几百个模型全塞给界面。
       //
-      // 一行 = **一个渠道 + 一个模型**，不是「一个分组成员」。同一个渠道同一个模型
-      // 出现在两个分组里（很常见：通用组 + DeepSeek 专项组）时，闸门、失败表、
-      // 采样桶都只有一份（键是裸 id + 模型），所以看板也只该有一行；分成两行会让
-      // 同一批样本被算两次，看起来像是「两个模型各自跑了一半」。
-      // 去重键因此是 failKey，而不是分组条目原文（条目可能带前缀，也可能是裸名）。
+      // 一行 = **一条路由 + 一个模型**，不是「一个分组成员」。同一条路由同一个模型
+      // 出现在两个分组里（很常见：通用组 + DeepSeek 专项组）时，闸门、失败表、采样桶
+      // 都只有一份，所以看板也只该有一行；分成两行会让同一批样本被算两次，看起来
+      // 像是「两个模型各自跑了一半」。
+      //
+      // 反之，同名但不同插件的两条路由（caa-minimax 与 ofm-minimax）是两批账号、
+      // 两条链路，**必须各占一行**——这正是用户报的那个「看板两个模型没分开」。
+      // 去重键因此是 rowKeyOf：它把裸名条目解析成它实际指向的那条路由，再按路由身份去重。
       const rows = []
       /** failKey -> 该行所属的全部分组 {id, name}（按 groups 的先后顺序） */
       const rowGroups = new Map()
@@ -5115,7 +5414,7 @@ export function apply(ctx, config = {}) {
       const sampledAt = Date.now()
       for (const g of groups) {
         for (const m of g.models || []) {
-          const key = failKey(m.provider, m.model)
+          const key = rowKeyOf(m.provider, m.model)
           const own = rowGroups.get(key)
           if (own !== undefined) {
             // 已经有一行：只补记它还在哪些分组里（同一渠道同一模型的样本不分家）。
@@ -5124,7 +5423,7 @@ export function apply(ctx, config = {}) {
             continue
           }
           rowGroups.set(key, [{ id: g.id, name: g.name }])
-          const stats = speedStatsOf(key, window)
+          const stats = speedStatsOf(routeKeyOf(speedSamples, m.provider, m.model), window)
           const limit = concurrencyLimitOf(m.provider, m.model)
           const cooldown = capacityCooldownOf(m.provider, m.model)
           rows.push({
@@ -5141,12 +5440,12 @@ export function apply(ctx, config = {}) {
             // 总 token/s（见 liveSpeedOf）；没有请求在产出时为 null（空着比写 0 诚实——
             // 0 会被读成「在跑但卡住了」）。与上面的 tpsP50/tpsP90 是不同的量：那两条是
             // 已完成调用的历史分位数，这条跟着「进行中」涨落。
-            aggregateTps: liveSpeedOf(key, sampledAt),
+            aggregateTps: liveSpeedOf(routeKeyOf(liveRequests, m.provider, m.model), sampledAt),
             concurrency: limit > 0 ? limit : null,
-            inflight: inflightByModel.get(failKey(m.provider, m.model)) ?? 0,
+            inflight: inflightByModel.get(routeKeyOf(inflightByModel, m.provider, m.model)) ?? 0,
             // 等槽位中的请求数：闸门自己不再排队，这个数只在「整组都满、正在等这个
             // 模型的槽位释放」时才不为 0（见 routeAfterModelFailure 的那条等待）。
-            queued: (waitingByModel.get(key) ?? []).length,
+            queued: (waitingByModel.get(routeKeyOf(waitingByModel, m.provider, m.model)) ?? []).length,
             failed: isFailed(m.provider, m.model),
             disabled: m.disabled === true,
             // 临时失败到期时刻：界面据此显示「限流退避中，约 Ns 后自动恢复」
@@ -5162,7 +5461,7 @@ export function apply(ctx, config = {}) {
       // 收尾：把每行所属的全部分组摊平成 rowGroups 顺序的 groupNames，
       // 并把 groups 数组留给界面（它要显示「渠道+模型被哪些分组共用」）。
       for (const row of rows) {
-        const list = rowGroups.get(failKey(row.provider, row.model)) ?? []
+        const list = rowGroups.get(rowKeyOf(row.provider, row.model)) ?? []
         row.groups = list
         row.groupNames = list.map(x => x.name)
       }
@@ -5484,8 +5783,8 @@ export function apply(ctx, config = {}) {
           picked = firstAvailableInGroup(body.groupId)
           const agent = findAgent(ctx, body.sessionId)
           if (picked && agent?.session) await applyActiveModel(agent, picked)
-          // overrides 存裸 id（与 /status、分组条目同形）
-          else if (picked) overrides.set(String(body.sessionId), { ...picked, provider: bareProvider(picked.provider) })
+          // overrides 存路由身份（保留前缀，与 /status 的分组条目同形）
+          else if (picked) overrides.set(String(body.sessionId), { ...picked, provider: canonicalProvider(picked.provider) })
           else ctx.logger.warn(`[model-failover] 分组 ${body.groupId} 内无可用模型（全部当日失败）`)
         } else {
           // 故障兜底：不接管当前模型，交由用户手选
@@ -5585,7 +5884,7 @@ export function apply(ctx, config = {}) {
     if (path === `${API_PATH}/capacity/reset` && req.method === 'POST') {
       try {
         const body = JSON.parse((await readBody(req)) || '{}')
-        if (body.provider && body.model) capacityCooldowns.delete(failKey(String(body.provider), String(body.model)))
+        if (body.provider && body.model) clearKeysOf(capacityCooldowns, String(body.provider), String(body.model))
         else capacityCooldowns.clear()
         sendJson(res, 200, { ok: true })
       } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
@@ -5598,7 +5897,9 @@ export function apply(ctx, config = {}) {
       try {
         const body = JSON.parse((await readBody(req)) || '{}')
         if (!body.provider || !body.model) { sendJson(res, 400, { ok: false, error: 'provider / model 必填' }); return }
-        const key = modelConcKey(body.provider, body.model)
+        // 写入键是这条**路由**的身份（routeKeyOf 在裸名歧义时退回精确键）：给 caa-minimax
+        // 配 8 不该顺手改掉 ofm-minimax 的 8，也不该依赖「谁先写谁生效」。
+        const key = rowKeyOf(body.provider, body.model)
         const raw = body.concurrency
         // 空 / 0 / null = 清除覆盖，回落到 config.defaultConcurrency
         const cleared = raw === undefined || raw === null || raw === '' || raw === 0 || raw === '0'

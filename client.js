@@ -29,34 +29,105 @@ window.__ModuleLoader__.load({
     var API = '/api/model-failover'
     // dsh-llm-error-retry 的界面与配置 API 都挂在这个前缀上（同源，相对路径即可）。
     var RETRY_UI = '/llm-error-retry'
-    var VERSION = 'v34'
+    // 全屏弹框把页签拆出来渲染（横滑一条），所以页签文案集中在这里，
+    // 桌面态的 tabsBar 与全屏态共用同一组 id 与顺序。
+    var TAB_LABELS = [
+      { id: 'models', label: '模型' },
+      { id: 'groups', label: '路由分组' },
+      { id: 'dashboard', label: '数据看板' },
+      { id: 'failed', label: '失败模型' },
+      { id: 'retry', label: '错误重试' },
+      { id: 'channels', label: '免费渠道' },
+      { id: 'lan', label: '局域网' },
+    ]
+
+    /** 触发按钮上的系统标记：验收时一眼确认页面跑的是这一版 */
+    var BUILD_MARK = 'fsv1'
+
+    // 肉眼验收用：把 false 改成 true，桌面浏览器里也按手机全屏排布，
+    // 不必开设备模拟器就能对着 390px 宽的面板截图。
+    var FORCE_NARROW = false
 
     /* ------------------------------------------------------------ styles -- */
     // 只用 ui-theme 已定义的 --dsw-alias-* token，不写硬编码兜底色：
     // 兜底色会在另一套主题下与宿主界面脱节（浅色主题上出现深色块）。
     var S = {
-      trigger: {
+      triggerName: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      /**
+       * 输入框里的模型标签现在不是一个按钮，而是「供应商名」「模型名」两段按钮
+       * 加中间的看板按钮：一个 <button> 里不能嵌 <button>，所以外层换成 div。
+       * 宽度上限沿用原来的 45cqw，超宽时由两段各自的省略号收尾。
+       */
+      triggerLabel: {
         display: 'flex', alignItems: 'center', gap: '4px',
         minWidth: 0, maxWidth: 'min(360px, 45cqw)', height: '28px',
-        padding: '0 4px 0 8px', border: 'none', borderRadius: 'var(--dsw-radius-sm)',
-        outline: 'none', background: 'transparent',
-        color: 'var(--dsw-alias-label-secondary)',
-        fontSize: '13px', lineHeight: '20px', cursor: 'pointer',
+        padding: '0 4px 0 8px',
       },
-      triggerName: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      triggerPart: {
+        display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0,
+        height: '100%', padding: 0, border: 'none', background: 'transparent',
+        borderRadius: 'var(--dsw-radius-sm)', outline: 'none',
+        color: 'var(--dsw-alias-label-secondary)', fontSize: '13px', lineHeight: '20px',
+        cursor: 'pointer', fontFamily: 'inherit',
+      },
+      /** 看板入口按钮：点一下直接打开数据看板页签 */
+      chartBtn: {
+        flex: '0 0 auto', width: '24px', height: '24px', display: 'inline-flex',
+        alignItems: 'center', justifyContent: 'center', padding: 0,
+        border: 'none', borderRadius: 'var(--dsw-radius-sm)',
+        background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer', outline: 'none',
+      },
+      /** 看板图标：三根柱子，跟随按钮文字颜色 */
+      chartIcon: { display: 'inline-flex', alignItems: 'flex-end', gap: '1.5px', height: '11px' },
+      chartBar: { width: '2.5px', borderRadius: '1px', background: 'currentColor' },
       // 供应商名：先于模型名被压缩，但设了 maxWidth 保证长名也不会把模型名挤没
       triggerProvider: {
         flexShrink: 1000, minWidth: 0, maxWidth: '132px',
         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
         color: 'var(--dsw-alias-label-caption)',
       },
-      triggerSep: { flexShrink: 1000, color: 'var(--dsw-alias-label-dimmed)', userSelect: 'none' },
-      triggerEffort: { flexShrink: 1000, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-caption)' },
       badge: {
         flex: '0 0 auto', fontSize: '10px', padding: '0 5px', lineHeight: '14px',
         borderRadius: '7px', background: 'var(--dsw-alias-state-business-tertiary)',
         color: 'var(--dsw-alias-state-business-primary)',
       },
+      // ---- 全屏（手机）弹框：同一套面板换成纵向排布 ----
+      // 提供商从左栏变成横向一排胶囊：手机上纵向每多一栏就少一栏给内容。
+      dialogHeadFs: { display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 10px' },
+      iconBtn: {
+        flex: '0 0 auto', width: '32px', height: '32px', display: 'inline-flex',
+        alignItems: 'center', justifyContent: 'center', padding: 0,
+        border: '0.5px solid var(--dsw-alias-border-l4)', borderRadius: 'var(--dsw-radius-sm)',
+        background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+        fontSize: '15px', lineHeight: 1, cursor: 'pointer',
+      },
+      chips: {
+        display: 'flex', gap: '6px', overflowX: 'auto', overflowY: 'hidden',
+        padding: '8px 10px', flexShrink: 0, scrollbarWidth: 'thin',
+        borderBottom: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-base)',
+      },
+      chip: {
+        flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px',
+        padding: '5px 10px', borderRadius: '999px', whiteSpace: 'nowrap',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)', fontSize: '12px', cursor: 'pointer',
+      },
+      chipActive: {
+        background: 'var(--dsw-alias-state-business-tertiary)',
+        borderColor: 'var(--dsw-alias-state-business-primary)',
+        color: 'var(--dsw-alias-state-business-primary)', fontWeight: 600,
+      },
+      // 胶囊上的计数与左栏里的角标共用一套视觉，这里只把从右推开的 margin 去掉
+      chipCount: { fontSize: '10px', color: 'var(--dsw-alias-label-dimmed)' },
+      tabsFs: {
+        display: 'flex', gap: '2px', padding: '4px 6px 0', flexShrink: 0,
+        overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none',
+        borderBottom: '1px solid var(--dsw-alias-border-l2)',
+      },
+      tabFs: { flex: '0 0 auto', padding: '6px 10px' },
       overlay: {
         position: 'fixed', inset: 0, zIndex: 1200, display: 'flex',
         alignItems: 'center', justifyContent: 'center',
@@ -195,8 +266,8 @@ window.__ModuleLoader__.load({
       },
       groupHead: { display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px', flexWrap: 'wrap' },
       chip: {
-        display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 7px',
-        margin: '2px 3px 2px 0', borderRadius: '4px', fontSize: '11px',
+        flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px',
+        padding: '5px 10px', borderRadius: '999px', whiteSpace: 'nowrap',
         background: 'var(--dsw-alias-bg-layer-3)',
         border: '0.5px solid var(--dsw-alias-border-l2)',
         color: 'var(--dsw-alias-label-secondary)',
@@ -374,16 +445,17 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-layer-1)',
       },
       // 模型列拿掉 nowrap：provider/model 太长时折行而不是被省略号吃掉
-      // 七列：模型 / 成功率 / 首字 / 速度 / token / 并发 / 状态。状态列固定宽，否则「当日失败 +
+      // 七列：模型 / token / 首字 / 速度 / 成功率 / 并发 / 状态。状态列固定宽，否则「当日失败 +
       // 错误码」会把 auto 列撑宽、把模型列从 308px 压到 248px，整张表看着就乱了。
       // 并发列 96px：上行输入框，下行「N/上限」加等槽时间与等槽位数。再窄末尾就会被
       // 省略号吃掉，而那一段正是要看的数。
-      // token 列比速度列宽一点：它要放「1.2M」大字加「↑输入 12.3K」这种一行一个的小字。
-      // 成功率列只放「98.5%」加副行「166/168」：主值够宽就够，副行靠 10px 字号塞进同一格。
+      // token 列 126px：副行是「缓存命中率 90.0%」这种长文案（5 个汉字 + 数字 + 箭头），
+      // 108px 会把它截成省略号。
+      // 成功率列 48px：只放「98.5%」加副行「166/168」，两个都放得下。
       // 状态列 120px：副行要同时放下错误码与「恢复」按钮（错误码截断，完整报错走悬停）。
       metricsRow: {
         display: 'grid',
-        gridTemplateColumns: 'minmax(120px, 1fr) 56px 66px 82px 108px 96px 120px',
+        gridTemplateColumns: 'minmax(120px, 1fr) 126px 66px 82px 48px 96px 120px',
         alignItems: 'center', gap: '8px', padding: '6px 10px',
         borderTop: '0.5px solid var(--dsw-alias-border-l1)',
         fontSize: '12px', color: 'var(--dsw-alias-label-primary)',
@@ -412,11 +484,33 @@ window.__ModuleLoader__.load({
         fontSize: '10px', opacity: .55, fontVariantNumeric: 'tabular-nums',
         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%',
       },
+      // token 列副行（缓存命中率）：是个按钮——触屏上没有悬停，点了才展开明细。
+      metricsNumSubBtn: {
+        fontSize: '10px', opacity: .55, fontVariantNumeric: 'tabular-nums',
+        whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%',
+        padding: 0, border: 'none', background: 'transparent', cursor: 'pointer',
+        textAlign: 'right', color: 'inherit', fontFamily: 'inherit',
+      },
+      // 展开后的明细：区间内用量的四个拆分，一行一个数。
+      metricsNumDetail: {
+        display: 'flex', flexDirection: 'column', alignItems: 'flex-end',
+        gap: '1px', marginTop: '2px',
+      },
+      metricsNumDetailLine: {
+        fontSize: '10px', opacity: .6, fontVariantNumeric: 'tabular-nums',
+        lineHeight: '1.35', whiteSpace: 'nowrap',
+      },
       // token 列的大字：比同表其它主值大一档（15px 对 12px），它是看板上最常被
       // 拿来横向比的一个数。字号只加在这里，其它列保持安静。
       metricsNumBig: { fontSize: '15px', fontWeight: 600, letterSpacing: '-.2px' },
       // 模型名：允许折行（break-word 兜住没有空格的长 id）
       metricsCellModel: { minWidth: 0, whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.35' },
+      // 全屏（手机）时模型列宽固定，名字最多占 3 行：3 行 × 13px × 1.35 ≈ 53px。
+      // 用 -webkit-line-clamp 而不是写死高度——两行的名字不占满三行。
+      metricsModelClamp: {
+        display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 3,
+        overflow: 'hidden', wordBreak: 'break-word',
+      },
       metricsTagCell: {
         minWidth: 0, display: 'flex', flexDirection: 'column',
         alignItems: 'flex-start', gap: '1px', lineHeight: '1.3',
@@ -489,8 +583,120 @@ window.__ModuleLoader__.load({
       metricsSortBtnNum: { justifyContent: 'flex-end' },
       metricsSortBtnOn: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600 },
       metricsSortMark: { fontSize: '9px', lineHeight: 1, flexShrink: 0 },
+      mono: { fontFamily: 'var(--dsw-alias-font-family-mono, monospace)' },
       // 并发列：显式配置输入框 + 生效上限
     }
+
+    /* ------------------------------------------------- 手机版全屏弹框 -- */
+    // 主弹窗是 860×600 的左右分区，手机上放不下：dy 不到 600、dx 不到 860，
+    // 左栏吃掉 184px 后右栏只剩一百多像素。这里改成整个视口一块面板——
+    // 提供商变成横向一排可横滑的胶囊，页签一行横滑；相当于一次「换行」而不是
+    // 缩小字号，390px 宽下按钮与行高照旧。
+    //
+    // 窄屏用视口宽度、触屏用指针精度，两者分开判（与 dsh-responsive-ui 一致）：
+    // 桌面把窗口拖窄同样按全屏排，触屏平板横过来照样把输入框升到 16px。
+    var FULLSCREEN_QUERY = '(max-width: 640px)'
+    var TOUCH_QUERY = '(pointer: coarse)'
+
+    function queryMatches(query) {
+      return !!(window.matchMedia && window.matchMedia(query).matches)
+    }
+
+    /**
+     * 主指针是否不精确（触屏）。给模块级组件用：它们拿不到选择位的排布结果，
+     * 只在渲染时问一次，不需要订阅。
+     */
+    function isCoarsePointer() {
+      return queryMatches(TOUCH_QUERY)
+    }
+
+    /** 订阅一个媒体查询；只返回答案，不往 state 里镜像（渲染期派生，见客户端规则 4）。 */
+    function useMediaQuery(query) {
+      var answerPair = React.useState(function () { return queryMatches(query) })
+      var answer = answerPair[0]; var setAnswer = answerPair[1]
+      React.useEffect(function () {
+        var list = window.matchMedia(query)
+        setAnswer(list.matches)
+        function onChange(ev) { setAnswer(ev.matches) }
+        list.addEventListener('change', onChange)
+        return function () { list.removeEventListener('change', onChange) }
+      }, [query])
+      return answer
+    }
+
+    /** 整屏弹框时贴在顶栏、包住编辑区滚动的那块区域 */
+    function sheetArea(style) {
+      return Object.assign({ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }, style)
+    }
+
+    /**
+     * 一个弹框要用的排布。纯函数，按当前视口算：
+     *   fullscreen  面板铺满视口（窄屏；也用于肉眼验收时传 forceNarrow）
+     *   dy / dx     面板高度、宽度——用它决定列表留几行（全屏后 vh 变大，固定 px 太浪费）
+     *   touch       主指针不精确：hover 效果一律不挂，输入框走 16px 下限
+     *   forceNarrow 给验收用：在桌面浏览器里预览手机版
+     * @param {{fullscreen: boolean, touch: boolean, forceNarrow: boolean, dy: number, dx: number}} opts
+     * @returns {{fullscreen: boolean, touch: boolean, dy: number, dx: number}}
+     */
+    function chooseModalLayout(opts) {
+      return { fullscreen: opts.forceNarrow || opts.fullscreen, touch: opts.touch, dy: opts.dy, dx: opts.dx }
+    }
+
+    /**
+     * 主面板：全屏时铺满视口（圆角、外阴影都去掉——贴边之后只会显得没对齐），
+     * 否则保持居中的卡片。
+     */
+    function dialogStyle(fullscreen) {
+      if (!fullscreen) return S.dialog
+      return Object.assign({}, S.dialog, {
+        width: '100%', height: '100%', borderRadius: 0, boxShadow: 'none',
+      })
+    }
+
+    /** 遮罩：全屏时不再居中动画、不加模糊——面板本身已经盖满，模糊只是白耗 GPU */
+    function overlayStyle(fullscreen) {
+      if (!fullscreen) return S.overlay
+      return Object.assign({}, S.overlay, { backdropFilter: 'none', WebkitBackdropFilter: 'none' })
+    }
+
+    /**
+     * 看板表格外框。全屏（手机）时整表横向滚动：七列加起来约 740px，390px 宽塞不进，
+     * 压字号只会让数字看不清，所以让表格比容器宽、由这一层滚，列宽与桌面一致。
+     * @param {boolean} fullscreen 当前弹框是否全屏排布（由 ModelSeat 传入）
+     * @returns {object} 外框样式
+     */
+    function metricsTableStyle(fullscreen) {
+      if (!fullscreen) return S.metricsTable
+      return Object.assign({}, S.metricsTable, {
+        overflowX: 'auto', overflowY: 'hidden', WebkitOverflowScrolling: 'touch',
+      })
+    }
+
+    /**
+     * 看板的一行。全屏时列宽固定、模型列允许折行：滚动容器里 minmax(120px,1fr)
+     * 会按容器宽算，模型名被压回 120px 再折很多行，横向滚动就没意义了。
+     * 数值列保持桌面宽度，模型列只给 100px（约 9 个等宽字符）：模型名最多折 3 行、
+     * 超出省略，剩下的宽度留给右侧要滑过去的数值列。
+     * @param {boolean} fullscreen 当前弹框是否全屏排布
+     * @param {object} [extra1] 行级状态样式（失败 / 禁用）
+     * @param {object} [extra2] 追加覆盖
+     * @returns {object} 行样式
+     */
+    function metricsRowStyle(fullscreen, extra1, extra2) {
+      var base = Object.assign({}, S.metricsRow, extra1, extra2)
+      if (!fullscreen) return base
+      return Object.assign(base, {
+        // 与表头同一套列序：模型 → token → 首字 → 速度 → 成功率 → 并发 → 状态
+        gridTemplateColumns: '100px 126px 66px 82px 48px 96px 120px',
+        minWidth: '638px',
+      })
+    }
+
+    /** 表头行：行基础样式 + 不看板专属的表头观感 */
+    function metricsHeadStyle(fullscreen) {
+      return Object.assign(metricsRowStyle(fullscreen), S.metricsRowHead)
+    }
+
 
     /* ----------------------------------------------------------- helpers -- */
     var statusCache = null
@@ -609,20 +815,53 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 失败表的查找键：`裸渠道/model`。
+     * 失败表的查找键：`渠道身份/model`，**保留插件前缀**（与 Host 的 failKey 一致）。
      *
-     * 失败记录里存的是记账时的裸渠道名（qodercn、modelscope），而分组条目、
-     * 模型目录、看板行用的是注册表 id（ofm-qodercn、caa-modelscope、ca-codearts）。
-     * 只按原文拼 `provider/model`，同一渠道换个前缀就查不到失败记录——分组里的
-     * 失败模型照常高亮、模型列表不出现「当日失败」、悬停也拿不到失败原因。
-     *
-     * 同名渠道的各前缀共用一条失败记录，与 Host 的 failKey（bareProvider）一致：
-     * 分组里只有一条 qodercn，ofm-qodercn 与 caa-qodercn 谁失败都是它失败。
+     * 为什么不能剥前缀：caa-minimax 与 ofm-minimax 是两个插件注册的两条路由，连的是
+     * 两批账号。剥掉前缀后两者共用一个键，任一条 402 都会把另一条也标成「当日失败」，
+     * 看板上的两行也合成一行——这正是用户报的那个问题在界面侧的翻版。
      */
     function failKeyOf(provider, model) {
-      var s = String(provider == null ? '' : provider)
+      return String(provider == null ? '' : provider) + '/' + model
+    }
+
+    /** 同一个 provider 的裸渠道名（不带插件前缀）。 */
+    function bareProviderOf(id) {
+      var s = String(id == null ? '' : id)
       var prefix = providerPrefixOf(s)
-      return (prefix === '' ? s : s.slice(prefix.length)) + '/' + model
+      return prefix === '' ? s : s.slice(prefix.length)
+    }
+
+    /**
+     * 失败记录索引：按「精确写法」与「裸名」两套键查。
+     *
+     * 精确键对应同一条路由（caa-minimax 的失败只归 caa-minimax）；裸名键是给**分组里
+     * 写成裸名**的条目兜底的——`{provider:'qoder'}` 指哪条路由要宿主解析后才知道，
+     * 若只查精确键，ofm-qodercn 的失败在裸条目上就不显示，路由会立刻再选中它。
+     * 与 Host 的 isFailed 同一套语义：裸名条目认所有同名路由的失败记录。
+     *
+     * @param {Array<object>} failedList - /status 的 failed 列表。
+     * @returns {(provider: string, model: string) => object|null} 查找函数（返回失败记录或 null）。
+     */
+    function failedIndexOf(failedList) {
+      var exact = {}
+      var bare = {}
+      ;(failedList || []).forEach(function (f) {
+        var prov = String(f.provider == null ? '' : f.provider)
+        exact[prov + '/' + f.model] = f
+        var bk = bareProviderOf(prov) + '/' + f.model
+        if (bare[bk] === undefined) bare[bk] = []
+        bare[bk].push(f)
+      })
+      /** 精确命中优先；否则按裸名命中（裸条目只认同名路由的失败）。 */
+      function lookup(provider, model) {
+        var prov = String(provider == null ? '' : provider)
+        var hit = exact[prov + '/' + model]
+        if (hit !== undefined) return hit
+        var list = bare[bareProviderOf(prov) + '/' + model]
+        return list !== undefined && list.length > 0 ? list[0] : null
+      }
+      return lookup
     }
 
     function providerSame(a, b) {
@@ -689,6 +928,14 @@ window.__ModuleLoader__.load({
     function fmtRate(ok, samples) {
       if (!isNum(ok) || !isNum(samples) || samples <= 0) return null
       var ratio = Math.max(0, Math.min(1, ok / samples))
+      return fmtRatio(ratio)
+    }
+    /**
+     * 比例（0~1）→ 百分比文案。100% 与 0% 不带小数，其余保留一位。
+     * null = 没有分母可算，画 — 而不是 0%（0% 会被读成「一次都没命中」）。
+     */
+    function fmtRatio(ratio) {
+      if (!isNum(ratio)) return '—'
       if (ratio >= 1) return '100%'
       if (ratio <= 0) return '0%'
       return (Math.round(ratio * 1000) / 10).toFixed(1) + '%'
@@ -815,21 +1062,64 @@ window.__ModuleLoader__.load({
      * 注意：status.allModels 只是「已在分组里的模型并集」，不能单独当可选池。
      */
     function poolOf(catalog, status) {
-      var failedMap = {}
-      ;((status && status.failed) || []).forEach(function (f) { failedMap[failKeyOf(f.provider, f.model)] = true })
+      var lookupFailed = failedIndexOf((status && status.failed) || [])
       var base = (catalog && catalog.length) ? catalog : ((status && status.allModels) || [])
       return base.map(function (m) {
-        // 目录侧 provider 带注册表前缀（ofm-/caa-/ca-），失败表存的是裸渠道名，
-        // 所以两边都过 failKeyOf 才对得上。
-        return Object.assign({}, m, { failed: failedMap[failKeyOf(m.provider, m.model)] === true })
+        // 目录侧 provider 是注册表 id（ofm-/caa-/ca-），失败表里的写法可能相同也可能
+        // 是裸名：failedIndexOf 先按原文精确匹配，再按裸名兜底，两条同名路由不会互相顶替。
+        return Object.assign({}, m, { failed: lookupFailed(m.provider, m.model) !== null })
       })
     }
 
     /* =================================================== 模型选择位组件 == */
     function ModelSeat(props) {
+      // 弹框排布：全屏与否、是否触屏。两者都来自媒体查询而不是 UA，
+      // 桌面把窗口拖窄时同样按全屏排。必须先于任何用到 layout 的派生值声明。
+      var narrowViewport = useMediaQuery(FULLSCREEN_QUERY)
+      var coarsePointer = useMediaQuery(TOUCH_QUERY)
+      var layout = chooseModalLayout({
+        fullscreen: narrowViewport,
+        touch: coarsePointer,
+        forceNarrow: FORCE_NARROW,
+        dy: window.innerHeight || 0,
+        dx: window.innerWidth || 0,
+      })
       var snapPair = React.useState(null); var snap = snapPair[0]; var setSnap = snapPair[1]
       var uiPair = React.useState(false); var open = uiPair[0]; var setOpen = uiPair[1]
+      /**
+       * 强制走分区弹框（即使设置里 dialogMode 关着）：看板入口按钮需要看板，
+       * 而紧凑下拉里没有看板页签。关掉浮层即复位。
+       */
+      var forceDialogPair = React.useState(false); var forceDialog = forceDialogPair[0]; var setForceDialog = forceDialogPair[1]
+      // 触屏上低于 16px 的输入框会让 iOS 聚焦时放大整页，所以只抬输入框的字号，
+      // 行文案仍保持桌面字号。
+      var searchStyle = layout.touch ? Object.assign({}, S.search, { fontSize: '16px' }) : S.search
       var tabPair = React.useState('models'); var tab = tabPair[0]; var setTab = tabPair[1]
+      /**
+       * 看板入口按钮：打开弹框并直接停在数据看板页签。
+       *
+       * dialogMode 关着时弹框是紧凑下拉（下拉里没有看板页签），所以这次
+       * 强制走分区弹框。用本地状态而不是改 settings.dialogMode：看板按钮
+       * 不该顺手改掉用户自己的选型方式设置。
+       */
+      function openDashboard() {
+        setOpen(true)
+        setQuery('')
+        setTab('dashboard')
+        setForceDialog(true)
+      }
+      /** 关掉浮层：紧凑下拉与分区弹框共用一条关闭路径 */
+      function closeOverlay() {
+        setOpen(false)
+        setQuery('')
+        setForceDialog(false)
+      }
+      /** 打开选型浮层：分区弹框就停在模型页签，紧凑下拉没有页签概念 */
+      function openModelPicker() {
+        setOpen(true)
+        setQuery('')
+        if (dialogMode || forceDialog) setTab('models')
+      }
       var provPair = React.useState(null); var provider = provPair[0]; var setProvider = provPair[1]
       var qPair = React.useState(''); var query = qPair[0]; var setQuery = qPair[1]
       var stPair = React.useState(statusCache); var status = stPair[0]; var setStatus = stPair[1]
@@ -907,6 +1197,13 @@ window.__ModuleLoader__.load({
       var lanShowPair = React.useState(false); var lanShowToken = lanShowPair[0]; var setLanShowToken = lanShowPair[1]
       /** 最近一次复制回执：{ id, ok }，1.5 秒后自动清掉，按钮文字回到默认 */
       var copiedPair = React.useState(null); var copied = copiedPair[0]; var setCopied = copiedPair[1]
+      /**
+       * 展开了用量明细的 token 列（按行 key 记）。
+       *
+       * 触屏上悬停提示不弹，明细就没了入口，所以副行做成可点的按钮：点一次展开，
+       * 再点一次收起。桌面端仍然只靠悬停，不点也能看到。
+       */
+      var detailPair = React.useState({}); var detailOpen = detailPair[0]; var setDetailOpen = detailPair[1]
       /** 并发输入框的本地草稿（按模型 key），避免每敲一个字符就被轮询回写覆盖 */
       var concPair = React.useState({}); var concDraft = concPair[0]; var setConcDraft = concPair[1]
       /**
@@ -1247,15 +1544,8 @@ window.__ModuleLoader__.load({
       var currentGroup = current ? groups.find(function (g) { return g.id === current.provider }) : undefined
       var currentModel = currentGroup ? currentGroup.models.find(function (m) { return m.id === current.model }) : undefined
 
-      var failedMap = {}
       var failedList = (status && status.failed) || []
-      failedList.forEach(function (f) { failedMap[failKeyOf(f.provider, f.model)] = true })
-      // 当日失败的详情（错误码 + 完整报错文案）：看板上悬停要看的就是它。
-      // 单独的 map，不改 failedMap 的布尔语义——模型列表只关心「失败没失败」。
-      var failedDetail = {}
-      failedList.forEach(function (f) {
-        failedDetail[failKeyOf(f.provider, f.model)] = { code: f.code || null, reason: f.reason || null }
-      })
+      var lookupFailed = failedIndexOf(failedList)
       var routeGroups = (status && status.groups) || []
       var boundGroup = binding ? routeGroups.find(function (g) { return g.id === binding }) : undefined
       // 默认分组：新会话自动沿用；null = 用户从未选过（不给新会话硬塞分组）
@@ -1275,7 +1565,7 @@ window.__ModuleLoader__.load({
         var selection = { provider: providerId, model: modelId }
         if (reasoningEffort !== undefined) selection.reasoningEffort = reasoningEffort
         Promise.resolve(props.select(selection)).then(refreshInfo, refreshInfo)
-        setOpen(false)
+        closeOverlay()
       }
       function bindGroup(groupId, mode) {
         var body = { sessionId: props.sessionId, groupId: groupId }
@@ -1373,16 +1663,18 @@ window.__ModuleLoader__.load({
         var out = []
         providerGroup.models.forEach(function (m) {
           var k = keyOf(providerGroup.id, m.id)
-          var failed = failedMap[failKeyOf(providerGroup.id, m.id)] === true
+          var failed = lookupFailed(providerGroup.id, m.id) !== null
           var isCurrent = currentKey === k
-          var style = Object.assign({}, S.modelRow, isCurrent ? S.modelCurrent : {}, failed ? S.modelFailed : {})
+          // 全屏时模型行加高：手指要点得准，也让一屏的模型数不至于太多排不下
+        var style = Object.assign({}, S.modelRow, layout.fullscreen ? { padding: '11px 8px' } : {}, isCurrent ? S.modelCurrent : {}, failed ? S.modelFailed : {})
           var inGroups = groupsOf(providerGroup.id, m.id)
           out.push(e('div', { key: m.id },
             e('div', {
               style: style, title: m.name,
               onClick: function () { if (!failed && !props.locked) choose(providerGroup.id, m.id, m.reasoning && m.reasoning.defaultEffort) },
-              onMouseEnter: function (ev) { if (!isCurrent && !failed) ev.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
-              onMouseLeave: function (ev) { if (!isCurrent && !failed) ev.currentTarget.style.background = '' },
+              // 触屏没有 hover：手指点完底色会一直留在那一行，看着像选中了
+              onMouseEnter: function (ev) { if (layout.touch) return; if (!isCurrent && !failed) ev.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
+              onMouseLeave: function (ev) { if (layout.touch) return; if (!isCurrent && !failed) ev.currentTarget.style.background = '' },
             },
               e('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, m.name || m.id),
               failed && e('span', { style: S.tag }, '当日失败'),
@@ -1462,7 +1754,8 @@ window.__ModuleLoader__.load({
        * 一条状态栏和两个入口：重新探测、新窗口打开。
        */
       function retryTab() {
-        if (retryProbe === null) return e('div', { style: S.pane }, e('div', { style: S.hint }, '正在读取错误重试状态…'))
+        var back = layout.fullscreen ? tabBack() : null
+        if (retryProbe === null) return e('div', { style: S.pane }, back, e('div', { style: S.hint }, '正在读取错误重试状态…'))
         if (retryProbe.absent) {
           var why = retryProbe.detail ? '（' + retryProbe.detail + '）' : (retryProbe.status ? '（HTTP ' + retryProbe.status + '）' : '')
           return e('div', { style: S.pane },
@@ -1567,7 +1860,8 @@ window.__ModuleLoader__.load({
       }
 
       function channelTab() {
-        if (freeChannels === null) return e('div', { style: S.pane }, e('div', { style: S.hint }, '正在读取免费渠道状态…'))
+        var back = layout.fullscreen ? tabBack() : null
+        if (freeChannels === null) return e('div', { style: S.pane }, back, e('div', { style: S.hint }, '正在读取免费渠道状态…'))
         var list = Array.isArray(freeChannels.channels) ? freeChannels.channels : []
         // 前端热重载比宿主早一步时（宿主还没重启、没有 /free-channels），按本地文案把卡片
         // 列出来，状态与安装按钮留空——不假装知道装没装，也不给一个注定 404 的安装入口。
@@ -1578,6 +1872,7 @@ window.__ModuleLoader__.load({
           })
         }
         return e('div', { style: S.channelPane },
+          back,
           e('div', { style: S.hint }, '下面几个插件都能直接补几条免费模型进模型列表。装完刷新本页确认，再回「模型」页签把它们排进路由分组。'),
           stale && e('div', { style: S.hint }, '当前宿主还没有推荐表接口（改完宿主需要重启 DSH 才生效），所以这里只列介绍、不显示安装状态。'),
           list.map(function (ch) {
@@ -1682,8 +1977,9 @@ window.__ModuleLoader__.load({
        * 因为客户端要配的是完整前缀，不是端口号。
        */
       function lanTab() {
+        var back = layout.fullscreen ? tabBack() : null
         var gw = lanGw && lanGw.port !== undefined ? lanGw : (status && status.lanGateway) || null
-        if (!gw) return e('div', { style: S.pane }, e('div', { style: S.hint }, '正在读取局域网转发状态…'))
+        if (!gw) return e('div', { style: S.pane }, back, e('div', { style: S.hint }, '正在读取局域网转发状态…'))
         var on = gw.enabled === true && gw.running === true
         var configured = gw.configured || {}
         var wantOn = typeof configured.enabled === 'boolean' ? configured.enabled : false
@@ -1694,6 +1990,7 @@ window.__ModuleLoader__.load({
         var byRoute = {}
         ;(stats.byRoute || []).forEach(function (row) { if (row && row.route) byRoute[row.route] = row })
         return e('div', { style: S.lanPane },
+          back,
           e('div', { style: S.lanBar },
             e('button', {
               style: wantOn ? Object.assign({}, S.toggle, S.toggleOn) : S.toggle,
@@ -1835,6 +2132,7 @@ window.__ModuleLoader__.load({
           }))
       }
       function groupTab() {
+        var back = layout.fullscreen ? tabBack() : null
         var avail = poolOf(catalog, status)
         return e('div', { style: S.pane },
           e('div', { style: S.hint }, '会话绑定分组后，本会话的每次请求都按组内优先级（数字越小越优先）选模型；彻底失败会自动跳到下一个可用模型。↑ ↓ 调优先级，✕ 把模型移出本分组。'),
@@ -1863,14 +2161,14 @@ window.__ModuleLoader__.load({
                 var k = keyOf(m.provider, m.model)
                 // Host 已经按裸渠道算好 failed（status.groups[].models[].failed）；
                 // 失败表本身按裸名存，所以两边任一命中即可，不依赖前缀写法。
-                var f = m.failed === true || failedMap[failKeyOf(m.provider, m.model)] === true
+                var f = m.failed === true || lookupFailed(m.provider, m.model) !== null
                 var off = m.disabled === true
                 // 并发冷却：Host 因并发打满把它挡了几十秒，到期自动恢复。与「失败/禁用」
                 // 三者互不覆盖——冷却中的模型并没有坏，不该被执行线划掉。
                 var cd = m.capacityCooldown || null
                 var cdLeft = cd && typeof cd.until === 'number' ? Math.max(0, Math.round((cd.until - Date.now()) / 1000)) : 0
                 var cooling = cdLeft > 0
-                // 临时失败（bili 限流闸门）：上游让你等一会儿，到期自动恢复。
+                // 临时失败（上游限流 / 账号池整体受限）：上游让你等一会儿，到期自动恢复。
                 // 与 failed（当日失败）分开渲染——「等 10 分钟」和「等明天」是两件事。
                 var tf = m.temporaryFailure || null
                 var tfLeft = tf && typeof tf.until === 'number' ? Math.max(0, Math.round((tf.until - Date.now()) / 1000)) : 0
@@ -1884,7 +2182,7 @@ window.__ModuleLoader__.load({
                     f ? '当日失败（不参与路由）' : '',
                     off ? '已手动禁用（不参与路由）' : '',
                     cooling ? '并发已满，临时不参与路由（约 ' + cdLeft + 's 后自动恢复）' + (cd.reason ? '：' + cd.reason : '') : '',
-                    throttled ? '上游限流，临时不参与路由（约 ' + tfLeft + 's 后自动恢复，不写当日失败）' + (tf.reason ? '：' + tf.reason : '') : '',
+                    throttled ? '上游限流（或账号池整体受限），临时不参与路由（约 ' + tfLeft + 's 后自动恢复，不写当日失败）' + (tf.reason ? '：' + tf.reason : '') : '',
                   ]
                     .filter(Boolean).join('；') || '点击右侧按钮可标记失败或禁用',
                 },
@@ -2293,6 +2591,21 @@ window.__ModuleLoader__.load({
         return (cacheT + writeT) / billedInput
       }
 
+      /**
+       * 给定一组用量算缓存命中率（0~1），null = 没有输入量，算不出。
+       *
+       * 缓存命中的 token 是**输入**的一部分（billed input = 输入 + 缓存命中 +
+       * 缓存写入），所以分母是三者之和，不是「输入 + 输出」。
+       */
+      function cacheHitRatioOf(inT, readT, writeT) {
+        var input = isNum(inT) ? inT : 0
+        var read = isNum(readT) ? readT : 0
+        var write = isNum(writeT) ? writeT : 0
+        var billedInput = input + read + write
+        if (billedInput <= 0) return null
+        return (read + write) / billedInput
+      }
+
       /** 某行是否有任何采样（决定它是否参与「按当前排序重设优先级」） */
       function hasSamples(r) { return isNum(r.samples) && r.samples > 0 }
 
@@ -2304,9 +2617,9 @@ window.__ModuleLoader__.load({
        * 与其显示一个空壳错误码，不如什么都不显示。
        */
       function errorDetailOf(r, k) {
-        // k 是看板行的 keyOf（带前缀的注册表 id），失败表按裸渠道名存，两者
-        // 必须过 failKeyOf 才对得上；这里自己换算，调用点不用关心前缀写法。
-        var det = failedDetail[typeof r.provider === 'string' ? failKeyOf(r.provider, r.model) : k]
+        // 看板行的 provider 是分组条目原文（可能带前缀也可能是裸名），失败表的写法不必
+        // 相同：failedIndexOf 精确优先、裸名兜底，两条同名路由各查各的。
+        var det = typeof r.provider === 'string' ? failedIndexOf((status && status.failed) || [])(r.provider, r.model) : null
         var code = null
         var message = null
         var source = null
@@ -2706,7 +3019,8 @@ window.__ModuleLoader__.load({
             '成功率 = 区间内成功调用 / 区间内全部采样（历史全部保留，不按条数截断）；'
             + '首字 = 请求发出到第一个输出增量的时间；速度 = 输出 token / 生成耗时（大字是区间中位数 P50，'
             + '小字是该模型活跃并发区间内的合计速度——这批在跑请求从最早开始产出的那一刻算到现在，总输出字符 ÷ 4 ÷ 区间秒数）；'
-            + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用）；'
+            + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用），'
+            + '副行是这段时间的缓存命中率 =（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）；'
             + '筛选条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
             + '并发 = 正在进行的请求 / 生效上限（模型自己的上限直接在「并发」列改，按模型持久化、对所有分组统一生效；'
             + '没单独设上限的模型跟随标题栏的「默认并发」，那里改一次就全表生效；达到上限时立刻换组内其它模型，不排队）。'),
@@ -2717,7 +3031,7 @@ window.__ModuleLoader__.load({
           metricsHelp && e('div', { style: S.metricsNote },
             '副行灰字是该列的补充：成功率给成功数 / 采样数（悬停看其中多少次来自测速），首字给 P90，'
             + '速度给活跃区间合计速度（没请求在产出时不显示），'
-            + 'token 一行一个数给输入 / 缓存命中 / 缓存写入 / 输出（鼠标悬停大字看历史总量），'
+            + 'token 副行给缓存命中率（鼠标悬停看输入 / 缓存命中 / 缓存写入 / 输出的拆分，悬停大字看历史总量），'
             + '并发给等槽时间与等槽位数（闸门里不排队，只有整组都满时才有人等），模型给所属的全部分组。'
             + '一行 = 一个渠道 + 一个模型：同一渠道同一模型挂在多个分组里只出一行（样本、失败、并发都只有一份），'
             + '副行把那些分组全列出来；「移除」按分组做，只摘掉当前行所属的那一个，'
@@ -2798,13 +3112,16 @@ window.__ModuleLoader__.load({
             },
           }, orderNotice.text),
 
-          rows.length > 0 && e('div', { style: S.metricsTable },
-            e('div', { style: Object.assign({}, S.metricsRow, S.metricsRowHead) },
+          rows.length > 0 && e('div', { style: metricsTableStyle(layout.fullscreen) },
+            e('div', { style: metricsHeadStyle(layout.fullscreen) },
+              // 表头顺序与下面行内单元格的顺序都由同一条固定的列序决定：
+              // 模型 → token → 首字 → 速度 → 成功率 → 并发 → 状态。
+              // sortHead 的数字参数只决定对齐方式（右对齐 = 数值列）。
               sortHead('model', '模型', false),
-              sortHead('rate', '成功率', true),
+              sortHead('tokens', 'token', true),
               sortHead('ttft', '首字', true),
               sortHead('tps', '速度', true),
-              sortHead('tokens', 'token', true),
+              sortHead('rate', '成功率', true),
               sortHead('conc', '并发', true),
               sortHead('status', '状态', false)),
             sorted.map(function (it) {
@@ -2818,7 +3135,7 @@ window.__ModuleLoader__.load({
               var queued = isNum(r.queued) ? r.queued : 0
               var cooling = isNum(r.capacityUntil) && r.capacityUntil > now
               var coolLeft = cooling ? Math.max(1, Math.round((r.capacityUntil - now) / 1000)) : 0
-              var style = Object.assign({}, S.metricsRow,
+              var style = metricsRowStyle(layout.fullscreen,
                 r.failed ? S.metricsRowFailed : {}, r.disabled ? S.metricsRowDisabled : {})
               // 副行只在有值时才画：没采样的行单行显示，不拿「P90 —」白占高度
               function p90Cell(p50, p90, fmt) {
@@ -2865,11 +3182,103 @@ window.__ModuleLoader__.load({
               var concSub = isNum(r.waitP50) && r.waitP50 > 0 ? '等槽 ' + fmtMs(r.waitP50) : null
               var queueSub = queued > 0 ? '等槽位 ' + queued : null
               var concSubText = [concSub, queueSub].filter(Boolean).join(' · ')
+              // token：大字是**所选区间内**的总量（输入 + 输出，含缓存命中），
+              // 跟着日期筛选走——筛到某一天，这个数就只算那一天。副行只留一个
+              // **缓存命中率**：命中缓存是省钱的关键信号，而输入 / 缓存命中 /
+              // 缓存写入 / 输出四个数挤进一格会被列宽截掉。四个数放进副行的
+              // 悬停提示，明细仍然一步可得。大字的 title 留给历史总量。
+              function tokenCell(r) {
+                var rangeTotal = rangeTokensOf(r)
+                var rangeIn = isNum(r.inTokens) ? r.inTokens : null
+                var rangeOut = isNum(r.outTokens) ? r.outTokens : null
+                var rangeRead = isNum(r.cacheReadTokens) ? r.cacheReadTokens : null
+                var rangeWrite = isNum(r.cacheWriteTokens) ? r.cacheWriteTokens : null
+                var lifetimeTotal = lifetimeTokensOf(r)
+                var lifetimeIn = isNum(r.lifetimeInTokens) ? r.lifetimeInTokens : r.inTokens
+                var lifetimeOut = isNum(r.lifetimeOutTokens) ? r.lifetimeOutTokens : r.outTokens
+                var lifetimeRead = isNum(r.lifetimeCacheReadTokens) ? r.lifetimeCacheReadTokens : r.cacheReadTokens
+                var lifetimeWrite = isNum(r.lifetimeCacheWriteTokens) ? r.lifetimeCacheWriteTokens : r.cacheWriteTokens
+                var tokenSamples = isNum(r.lifetimeTokenSamples) ? r.lifetimeTokenSamples : r.tokenSamples
+                var cacheHitRatio = lifetimeCacheHitRatioOf(r)
+                // 命中率与大字同区间：数字说的是同一段时间里的两件事。
+                var rangeRatio = cacheHitRatioOf(rangeIn, rangeRead, rangeWrite)
+                return e('div', { style: S.metricsNumCell },
+                  e('span', {
+                    style: Object.assign({}, S.metricsNumMain, S.metricsNumBig),
+                    title: '所选区间内的 token 总量（输入 + 输出，含缓存命中）：'
+                      + (rangeTotal === null ? '—' : fmtTokens(rangeTotal))
+                      + '\n历史总量（全部样本）：' + (lifetimeTotal === null ? '—' : fmtTokens(lifetimeTotal))
+                      + '\n历史输入 ' + (isNum(lifetimeIn) ? fmtTokens(lifetimeIn) : '—')
+                      + ' / 缓存命中 ' + (isNum(lifetimeRead) ? fmtTokens(lifetimeRead) : '—')
+                      + ' / 缓存写入 ' + (isNum(lifetimeWrite) ? fmtTokens(lifetimeWrite) : '—')
+                      + ' / 输出 ' + (isNum(lifetimeOut) ? fmtTokens(lifetimeOut) : '—')
+                      + (cacheHitRatio !== null
+                        ? '\n历史缓存命中率：' + fmtRatio(cacheHitRatio)
+                          + '（命中 ' + (isNum(lifetimeRead) ? fmtTokens(lifetimeRead) : '0')
+                          + ' / 写入 ' + (isNum(lifetimeWrite) ? fmtTokens(lifetimeWrite) : '0') + '）'
+                        : '')
+                      + (isNum(tokenSamples) ? '\n有 token 数据的样本：' + tokenSamples + ' / ' + (isNum(r.samples) ? r.samples : 0) : ''),
+                  }, rangeTotal === null ? '—' : fmtTokens(rangeTotal)),
+                  // 副行：缓存命中率。做成可点的按钮——触屏上悬停提示不弹，
+                  // 明细就断了入口，所以点一下展开拆分，再点一下收起。
+                  rangeTotal !== null && e('button', {
+                    style: S.metricsNumSubBtn,
+                    title: '所选区间内的用量拆分：\n输入 ' + fmtTokens(rangeIn)
+                      + ' / 缓存命中 ' + fmtTokens(rangeRead)
+                      + ' / 缓存写入 ' + fmtTokens(rangeWrite)
+                      + ' / 输出 ' + fmtTokens(rangeOut)
+                      + '\n命中率 =（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）'
+                      + (rangeRatio === null ? '\n这次区间内没有输入量，算不出命中率' : '')
+                      + '\n（点一下展开明细）',
+                    onClick: function () {
+                      setDetailOpen(function (prev) {
+                        var next = Object.assign({}, prev)
+                        if (next[k]) delete next[k]
+                        else next[k] = true
+                        return next
+                      })
+                    },
+                  }, '缓存命中率 ' + (rangeRatio === null ? '—' : fmtRatio(rangeRatio))
+                    + (detailOpen[k] ? ' ▴' : ' ▾')),
+                  // 展开的明细：区间内用量的四个拆分，一行一个数。
+                  rangeTotal !== null && detailOpen[k] && e('div', { style: S.metricsNumDetail },
+                    e('span', { style: S.metricsNumDetailLine }, '↑输入 ' + fmtTokens(rangeIn)),
+                    e('span', { style: S.metricsNumDetailLine }, '命中 ' + fmtTokens(rangeRead)),
+                    e('span', { style: S.metricsNumDetailLine }, '写入 ' + fmtTokens(rangeWrite)),
+                    e('span', { style: S.metricsNumDetailLine }, '↓输出 ' + fmtTokens(rangeOut))))
+              }
+              // 成功率：主行百分比、副行「成功数/采样数」。没样本（分母 0）两行都写 —，
+              // 不显示 0%——0% 会被读成「全都失败」，与「还没打过」是两回事。
+              function rateCell(r) {
+                var ratio = rateOf(r)
+                var rateText = fmtRate(r.okSamples, r.samples)
+                // 样本太少时不下颜色判断：2 条里错 1 条不该红一整行
+                var enough = isNum(r.samples) && r.samples >= 5
+                var warn = ratio !== null && enough && ratio < 0.9
+                return e('div', { style: S.metricsNumCell },
+                  e('span', {
+                    style: Object.assign({}, S.metricsNumMain,
+                      warn ? { color: 'var(--dsw-alias-state-warn-label)', fontWeight: 600 } : {}),
+                    // probeSamples 是区间内由测速产生的样本数（Host v95 新增）。
+                    // 成功率把测速的往返一并算进分母，这里点明有多少来自测速，
+                    // 免得用户把这几次人工探测误当日常流量。旧 Host 没有该字段，
+                    // 整句省略，不写「0 次」那种看着像统计失败的零。
+                    title: '成功率 = 成功调用 / 采样数（区间内全部采样，不限条数，含测速）'
+                      + (isNum(r.okSamples) && isNum(r.samples) ? '\n' + r.okSamples + ' 成功 / ' + r.samples + ' 次' : '')
+                      + (isNum(r.probeSamples) && r.probeSamples > 0 ? '\n其中测速样本 ' + r.probeSamples + ' 次' : ''),
+                  }, rateText === null ? '—' : rateText),
+                  rateText !== null && e('span', {
+                    style: S.metricsNumSub,
+                    title: '成功数 / 采样数'
+                      + (isNum(r.probeSamples) && r.probeSamples > 0 ? '（含测速 ' + r.probeSamples + ' 次）' : ''),
+                  }, (isNum(r.okSamples) ? r.okSamples : 0) + '/' + (isNum(r.samples) ? r.samples : 0)))
+              }
               return e('div', { key: k, style: style },
-                // 模型列允许折行：provider/model 再长也看全，title 兜底完整值
+                // 模型列：桌面允许任意折行；全屏（手机）列宽固定，最多折 3 行，
+                // 超出部分省略号，title 兜底完整值。
                 e('div', { style: S.metricsCellModel },
                   e('div', {
-                    style: S.metricsModel,
+                    style: layout.fullscreen ? Object.assign({}, S.metricsModel, S.metricsModelClamp) : S.metricsModel,
                     title: r.provider + '/' + r.model
                       + (it.groupNames.length > 0 ? '\n所属分组（' + it.groupNames.length + ' 个）：' + it.groupNames.join('、') : ''),
                   }, r.provider + '/' + r.model),
@@ -2938,87 +3347,17 @@ window.__ModuleLoader__.load({
                       + (routeText ? ' · ' + routeText : '')
                       + (isNum(p.elapsedMs) ? ' · ' + fmtMs(p.elapsedMs) : ''))
                   })()),
-                // 成功率：主行百分比、副行「成功数/采样数」。没样本（分母 0）两行都写 —，
-                // 不显示 0%——0% 会被读成「全都失败」，与「还没打过」是两回事。
-                (function () {
-                  var ratio = rateOf(r)
-                  var rateText = fmtRate(r.okSamples, r.samples)
-                  // 样本太少时不下颜色判断：2 条里错 1 条不该红一整行
-                  var enough = isNum(r.samples) && r.samples >= 5
-                  var warn = ratio !== null && enough && ratio < 0.9
-                  return e('div', { style: S.metricsNumCell },
-                    e('span', {
-                      style: Object.assign({}, S.metricsNumMain,
-                        warn ? { color: 'var(--dsw-alias-state-warn-label)', fontWeight: 600 } : {}),
-                      // probeSamples 是区间内由测速产生的样本数（Host v95 新增）。
-                      // 成功率把测速的往返一并算进分母，这里点明有多少来自测速，
-                      // 免得用户把这几次人工探测误当日常流量。旧 Host 没有该字段，
-                      // 整句省略，不写「0 次」那种看着像统计失败的零。
-                      title: '成功率 = 成功调用 / 采样数（区间内全部采样，不限条数，含测速）'
-                        + (isNum(r.okSamples) && isNum(r.samples) ? '\n' + r.okSamples + ' 成功 / ' + r.samples + ' 次' : '')
-                        + (isNum(r.probeSamples) && r.probeSamples > 0 ? '\n其中测速样本 ' + r.probeSamples + ' 次' : ''),
-                    }, rateText === null ? '—' : rateText),
-                    rateText !== null && e('span', {
-                      style: S.metricsNumSub,
-                      title: '成功数 / 采样数'
-                        + (isNum(r.probeSamples) && r.probeSamples > 0 ? '（含测速 ' + r.probeSamples + ' 次）' : ''),
-                    }, (isNum(r.okSamples) ? r.okSamples : 0) + '/' + (isNum(r.samples) ? r.samples : 0)))
-                })(),
-                p90Cell(r.ttftP50, r.ttftP90, fmtMs),
-                speedCell(r),
+                // 单元格顺序必须逐个对上表头：模型 → token → 首字 → 速度 → 成功率 → 并发 → 状态。
                 // token：大字是**所选区间内**的总量（输入 + 输出，含缓存命中），
                 // 跟着日期筛选走——筛到某一天，这个数就只算那一天。副行把拆分
                 // 摊成一行一个数：命中缓存是省钱的关键信号，挤在一行里会被
                 // 省略号吃掉。历史总量放进 title，供「这个模型一共烧了多少」用。
-                (function () {
-                  var rangeTotal = rangeTokensOf(r)
-                  var rangeIn = isNum(r.inTokens) ? r.inTokens : null
-                  var rangeOut = isNum(r.outTokens) ? r.outTokens : null
-                  var rangeRead = isNum(r.cacheReadTokens) ? r.cacheReadTokens : null
-                  var rangeWrite = isNum(r.cacheWriteTokens) ? r.cacheWriteTokens : null
-                  var lifetimeTotal = lifetimeTokensOf(r)
-                  var lifetimeIn = isNum(r.lifetimeInTokens) ? r.lifetimeInTokens : r.inTokens
-                  var lifetimeOut = isNum(r.lifetimeOutTokens) ? r.lifetimeOutTokens : r.outTokens
-                  var lifetimeRead = isNum(r.lifetimeCacheReadTokens) ? r.lifetimeCacheReadTokens : r.cacheReadTokens
-                  var lifetimeWrite = isNum(r.lifetimeCacheWriteTokens) ? r.lifetimeCacheWriteTokens : r.cacheWriteTokens
-                  var tokenSamples = isNum(r.lifetimeTokenSamples) ? r.lifetimeTokenSamples : r.tokenSamples
-                  var cacheHitRatio = lifetimeCacheHitRatioOf(r)
-                  // 一行一个数：小字按「输入 / 缓存命中 / 缓存写入 / 输出」排。
-                  var split = []
-                  if (isNum(rangeIn) && rangeIn > 0) split.push({ label: '↑输入', value: rangeIn })
-                  if (isNum(rangeRead) && rangeRead > 0) split.push({ label: '缓存命中', value: rangeRead })
-                  if (isNum(rangeWrite) && rangeWrite > 0) split.push({ label: '缓存写入', value: rangeWrite })
-                  if (isNum(rangeOut) && rangeOut > 0) split.push({ label: '↓输出', value: rangeOut })
-                  var cacheTitle = cacheHitRatio !== null
-                    ? '\n历史缓存命中率：' + Math.round(cacheHitRatio * 100) + '%（'
-                      + (isNum(lifetimeRead) ? fmtTokens(lifetimeRead) : '0') + ' 命中 / '
-                      + (isNum(lifetimeWrite) ? fmtTokens(lifetimeWrite) : '0') + ' 写入）'
-                    : ''
-                  return e('div', { style: S.metricsNumCell },
-                    e('span', {
-                      style: Object.assign({}, S.metricsNumMain, S.metricsNumBig),
-                      title: '所选区间内的 token 总量（输入 + 输出，含缓存命中）：'
-                        + (rangeTotal === null ? '—' : fmtTokens(rangeTotal))
-                        + '\n区间内输入 ' + (isNum(rangeIn) ? fmtTokens(rangeIn) : '—')
-                        + ' / 缓存命中 ' + (isNum(rangeRead) ? fmtTokens(rangeRead) : '—')
-                        + ' / 缓存写入 ' + (isNum(rangeWrite) ? fmtTokens(rangeWrite) : '—')
-                        + ' / 输出 ' + (isNum(rangeOut) ? fmtTokens(rangeOut) : '—')
-                        + '\n历史总量（全部样本）：' + (lifetimeTotal === null ? '—' : fmtTokens(lifetimeTotal))
-                        + '\n历史输入 ' + (isNum(lifetimeIn) ? fmtTokens(lifetimeIn) : '—')
-                        + ' / 缓存命中 ' + (isNum(lifetimeRead) ? fmtTokens(lifetimeRead) : '—')
-                        + ' / 缓存写入 ' + (isNum(lifetimeWrite) ? fmtTokens(lifetimeWrite) : '—')
-                        + ' / 输出 ' + (isNum(lifetimeOut) ? fmtTokens(lifetimeOut) : '—')
-                        + cacheTitle
-                        + (isNum(tokenSamples) ? '\n有 token 数据的样本：' + tokenSamples + ' / ' + (isNum(r.samples) ? r.samples : 0) : ''),
-                    }, rangeTotal === null ? '—' : fmtTokens(rangeTotal)),
-                    split.map(function (part, idx) {
-                      return e('span', {
-                        key: part.label,
-                        style: S.metricsNumSub,
-                        title: '区间内' + part.label + ' token：' + fmtTokens(part.value),
-                      }, part.label + ' ' + fmtTokens(part.value))
-                    }))
-                })(),
+                tokenCell(r),
+                p90Cell(r.ttftP50, r.ttftP90, fmtMs),
+                speedCell(r),
+                // 成功率：主行百分比、副行「成功数/采样数」。没样本（分母 0）两行都写 —，
+                // 不显示 0%——0% 会被读成「全都失败」，与「还没打过」是两回事。
+                rateCell(r),
                 // 并发：两行。上行是上限输入框（与「模型」页签同一份提交逻辑，按模型
                 // 持久化、对所有分组统一生效），下行是「进行中 / 生效上限」加等槽时间
                 // 与等槽位数。这一格装两个独立事实——可编辑的上限、实时的进行中数——并排
@@ -3087,9 +3426,22 @@ window.__ModuleLoader__.load({
             })))
       }
 
+      /** 看板：窄屏时给表格留出左右滑动（七列数值在 390px 下必须横滑），页头不动 */
+      function dashboardTabWide() {
+        var body = dashboardTab()
+        if (!layout.fullscreen) return body
+        return e('div', { style: sheetArea() },
+          e('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', WebkitOverflowScrolling: 'touch' } }, body))
+      }
+
       function groupEditor(avail) {
+        // 分组编辑器是全屏弹框里再开的二级面板：窄屏时同样铺满，否则手机上
+        // 它的可选模型列表只剩 180px 高，搜索和「加入」都要来回滚。
+        // 两个媒体查询在 ModelSeat 顶部已无条件订阅，这里只读答案。
         return e(GroupEditor, {
           key: 'ge',
+          fullscreen: layout.fullscreen,
+          touch: layout.touch,
           editing: editing,
           allModels: avail,
           onPatch: function (patch) { setEditing(Object.assign({}, editing, patch)) },
@@ -3099,8 +3451,9 @@ window.__ModuleLoader__.load({
       }
 
       function failedTab() {
+        var back = layout.fullscreen ? tabBack() : null
         var reasonLimit = 90
-        // 临时失败（bili 限流闸门等）：带到期时刻，到点自动从列表消失，不需要用户操作。
+        // 临时失败（上游限流 / 账号池整体受限）：带到期时刻，到点自动从列表消失，不需要用户操作。
         // 与当日失败分开成两块——把它们混进同一张表会让人以为要等日界才恢复。
         var tempList = (status && status.temporaryFailures) || []
         var tempRows = tempList.map(function (t) {
@@ -3114,14 +3467,15 @@ window.__ModuleLoader__.load({
             }, String(t.code)))
         })
         return e('div', { style: S.pane },
+          back,
           tempRows.length > 0 && e('div', { style: { marginBottom: '10px' } },
-            e('div', { style: S.hint }, '上游限流退避（bili 限流闸门等）：这类失败自带到期时刻，到时间自动恢复并重新参与路由，不计入当日失败，也不需要手动恢复。'),
+            e('div', { style: S.hint }, '上游限流退避（限流闸门、账号池说「可用账号均在限流中」等）：这类失败自带到期时刻，到时间自动恢复并重新参与路由，不计入当日失败，也不需要手动恢复。'),
             tempRows),
           e('div', { style: S.hint }, '当日（按北京时间）彻底失败（所有重试耗尽）的模型不会参与路由；' + dayBoundaryText(status) + '，或点「恢复」立即重新启用。下面记录最近一次失败的原因（重启后保留，仅当日可见）。'),
           // 重置时刻就在这里改：用户看到失败列表想到的第一件事就是「什么时候能恢复」，
           // 让他跑到设置页去改会多一次往返。与设置页共用同一条设置（settings.failResetAt）。
           e('div', { style: { margin: '2px 0 10px' } },
-            e(FailureResetTimeControl, { status: status, onSaved: refreshStatus })),
+            e(FailureResetTimeControl, { status: status, touch: layout.touch, onSaved: refreshStatus })),
           failedList.length === 0 && e('div', { style: S.hint }, '当日暂无失败模型。'),
           failedList.length > 0 && e('button', {
             style: Object.assign({}, S.btn, { marginBottom: '8px' }),
@@ -3162,7 +3516,8 @@ window.__ModuleLoader__.load({
       ]
 
       function groupBar() {
-        return e('div', { style: S.groupBar },
+        return e('div', { style: layout.fullscreen ? Object.assign({}, S.groupBar, { flexWrap: 'wrap' }) : S.groupBar },
+
           e('span', { style: S.groupBarLabel }, '路由分组'),
           e('select', {
             style: S.select,
@@ -3207,6 +3562,48 @@ window.__ModuleLoader__.load({
           }, isDefault ? '✓ 新会话默认' : '设为新会话默认'))
       }
 
+      /**
+       * 所有页签共用的一层：全屏时由它滚动，并把面板高度钉成「视口高」。
+       * pane 自己已带 overflowY:auto；内层再撑开只是因为固定 px 的留白在手机上太少。
+       */
+      function paneShell(node) {
+        if (!layout.fullscreen) return node
+        // right>pane 已是纵向 flex，这一层只负责把高度钉在可视区上：
+        // h=100% 走不通（right 没有显式高度），交给 flex 从面板一路传下来。
+        return e('div', { style: sheetArea() }, node)
+      }
+
+      /** 页签页头的返回键：全屏时左侧提供商列表收成了横排，明确给出退回模型页的入口 */
+      function tabBack() {
+        return e('button', {
+          type: 'button', style: S.iconBtn, 'aria-label': '返回模型',
+          onClick: function () { setTab('models') },
+        }, '‹')
+      }
+
+      function tabsBar() {
+        if (!layout.fullscreen) {
+          return e('div', { style: S.tabs },
+            e('button', { style: Object.assign({}, S.tab, tab === 'models' ? S.tabActive : {}), onClick: function () { setTab('models') } }, '模型'),
+            e('button', { style: Object.assign({}, S.tab, tab === 'groups' ? S.tabActive : {}), onClick: function () { setTab('groups') } }, '路由分组'),
+            e('button', { style: Object.assign({}, S.tab, tab === 'dashboard' ? S.tabActive : {}), onClick: function () { setTab('dashboard') } }, '数据看板'),
+            e('button', { style: Object.assign({}, S.tab, tab === 'failed' ? S.tabActive : {}), onClick: function () { setTab('failed') } }, '失败模型' + (failedList.length ? ' (' + failedList.length + ')' : '')),
+            e('button', { style: Object.assign({}, S.tab, tab === 'retry' ? S.tabActive : {}), onClick: function () { setTab('retry') } }, '错误重试'),
+            e('button', { style: Object.assign({}, S.tab, tab === 'channels' ? S.tabActive : {}), onClick: function () { setTab('channels') } }, '免费渠道'),
+            e('button', { style: Object.assign({}, S.tab, tab === 'lan' ? S.tabActive : {}), onClick: function () { setTab('lan') } }, '局域网'))
+        }
+        // 全屏：七个页签排不下 390px，整条横滑；横滑而不是折两行，
+        // 否则页签区会吃掉内容表格的高度。
+        return e('div', { style: S.tabsFs },
+          TAB_LABELS.map(function (item) {
+            var text = item.label + (item.id === 'failed' && failedList.length ? ' (' + failedList.length + ')' : '')
+            return e('button', {
+              key: item.id, style: Object.assign({}, S.tab, S.tabFs, tab === item.id ? S.tabActive : {}),
+              onClick: function () { setTab(item.id) },
+            }, text)
+          }))
+      }
+
       /* ---- 弹窗 / 下拉 ---- */
       function dialog() {
         var visible = visibleGroups()
@@ -3214,37 +3611,72 @@ window.__ModuleLoader__.load({
         var active = visible.find(function (g) { return g.id === activeId })
         var right
         if (tab === 'models') {
-          right = e('div', { style: S.pane },
+          right = paneShell(e('div', { style: S.pane },
             groupBar(),
-            e('input', { style: S.search, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
+            e('input', { style: searchStyle, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
             effortRow(),
             active && modelRows(active),
-            (!active || active.models.length === 0) && e('div', { style: S.hint }, query.trim() ? '没有匹配的模型。' : '该提供商暂无可用模型。'))
+            (!active || active.models.length === 0) && e('div', { style: S.hint }, query.trim() ? '没有匹配的模型。' : '该提供商暂无可用模型。')))
         } else if (tab === 'groups') {
-          right = groupTab()
+          right = e('div', { style: sheetArea() }, groupTab())
         } else if (tab === 'dashboard') {
-          right = dashboardTab()
+          right = dashboardTabWide()
         } else if (tab === 'retry') {
           // 重试配置页自己排版，整个右边栏给它（提供商列在下面隐藏）
-          right = retryTab()
+          right = paneShell(retryTab())
         } else if (tab === 'channels') {
           // 免费渠道是卡片列表，同样不需要提供商列
-          right = channelTab()
+          right = paneShell(channelTab())
         } else if (tab === 'lan') {
           // 局域网转发按路由卡片排版，也不需要提供商列
-          right = lanTab()
+          right = paneShell(lanTab())
         } else {
-          right = failedTab()
+          right = paneShell(failedTab())
         }
         // portal 到 body：跳出 composer 席位（sticky z-index:7）的层叠上下文，
         // 否则右侧栏等更高层级会盖住弹窗。
+        //
+        // 全屏（手机）时换成纵向：左栏提供商收成顶部一排胶囊，七个页签横滑，
+        // 内容占满剩余高度；桌面结构原样保留。
+        var fullscreen = layout.fullscreen
+        if (fullscreen) {
+          var showChips = tab === 'models' || tab === 'groups' || tab === 'dashboard' || tab === 'failed'
+          return createPortal(
+            e('div', { style: overlayStyle(fullscreen), onClick: function (ev) { if (ev.target === ev.currentTarget) { closeOverlay() } } },
+              e('div', { style: dialogStyle(fullscreen), onClick: function (ev) { ev.stopPropagation() } },
+                e('div', { style: Object.assign({}, S.dialogHead, S.dialogHeadFs) },
+                  tab === 'models' ? null : tabBack(),
+                  e('span', { style: Object.assign({}, S.dialogTitle, { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }) },
+                    '选择模型' + (boundGroup ? ' · 分组：' + boundGroup.name : '')),
+                  e('button', {
+                    type: 'button', style: S.iconBtn, 'aria-label': '关闭',
+                    onClick: function () { closeOverlay() },
+                  }, '✕')),
+                showChips && e('div', { style: S.chips }, visible.map(function (g) {
+                  var isActive = g.id === activeId
+                  return e('button', {
+                    key: g.id, type: 'button',
+                    style: Object.assign({}, S.chip, isActive ? S.chipActive : {}),
+                    'aria-pressed': isActive,
+                    onClick: function () { setProvider(g.id); setTab('models') },
+                  },
+                    e('span', null, providerName(g)),
+                    e('span', { style: S.chipCount }, String(g.models.length)))
+                })),
+                tabsBar(),
+                e('div', { style: Object.assign({}, S.right, { flex: 1, minHeight: 0 }) },
+                  e('div', { style: Object.assign({}, S.pane, { height: '100%', boxSizing: 'border-box' }) }, right))),
+              // 编辑器提到弹窗根层级：从任意页签（含模型页签的 ＋ 快捷入组）触发都能显示
+              editing && groupEditor(poolOf(catalog, status))),
+            document.body)
+        }
         return createPortal(
-          e('div', { style: S.overlay, onClick: function (ev) { if (ev.target === ev.currentTarget) { setOpen(false); setQuery('') } } },
-            e('div', { style: S.dialog, onClick: function (ev) { ev.stopPropagation() } },
+          e('div', { style: overlayStyle(fullscreen), onClick: function (ev) { if (ev.target === ev.currentTarget) { closeOverlay() } } },
+            e('div', { style: dialogStyle(fullscreen), onClick: function (ev) { ev.stopPropagation() } },
             e('div', { style: S.dialogHead },
               e('span', { style: S.dialogTitle }, '选择模型'),
               boundGroup && e('span', { style: S.badge }, '分组：' + boundGroup.name),
-              e('button', { style: S.btn, onClick: function () { setOpen(false); setQuery('') } }, '关闭')),
+              e('button', { style: S.btn, onClick: function () { closeOverlay() } }, '关闭')),
             e('div', { style: S.body },
               // 错误重试页由重试插件自己的页面渲染，规则表格更吃宽度，左栏让位
               (tab === 'retry' || tab === 'channels' || tab === 'lan') ? null : e('div', { style: S.left },
@@ -3262,14 +3694,7 @@ window.__ModuleLoader__.load({
                     e('span', { style: S.count }, String(g.models.length)))
                 }))),
               e('div', { style: S.right },
-                e('div', { style: S.tabs },
-                  e('button', { style: Object.assign({}, S.tab, tab === 'models' ? S.tabActive : {}), onClick: function () { setTab('models') } }, '模型'),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'groups' ? S.tabActive : {}), onClick: function () { setTab('groups') } }, '路由分组'),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'dashboard' ? S.tabActive : {}), onClick: function () { setTab('dashboard') } }, '数据看板'),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'failed' ? S.tabActive : {}), onClick: function () { setTab('failed') } }, '失败模型' + (failedList.length ? ' (' + failedList.length + ')' : '')),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'retry' ? S.tabActive : {}), onClick: function () { setTab('retry') } }, '错误重试'),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'channels' ? S.tabActive : {}), onClick: function () { setTab('channels') } }, '免费渠道'),
-                  e('button', { style: Object.assign({}, S.tab, tab === 'lan' ? S.tabActive : {}), onClick: function () { setTab('lan') } }, '局域网')),
+                tabsBar(),
                 right))),
           // 编辑器提到弹窗根层级：从任意页签（含模型页签的 ＋ 快捷入组）触发都能显示
           editing && groupEditor(poolOf(catalog, status))),
@@ -3278,15 +3703,26 @@ window.__ModuleLoader__.load({
 
       function dropdown() {
         var visible = visibleGroups()
+        // 简化弹窗同样走全屏：手机上它的默认高度只有 82vh，列表一眼看得少
+        var fullscreen = layout.fullscreen
         return createPortal(
-          e('div', { style: S.overlay, onClick: function (ev) { if (ev.target === ev.currentTarget) { setOpen(false); setQuery('') } } },
-          e('div', { style: Object.assign({}, S.dialog, { width: 'min(92vw, 420px)', height: 'auto', maxHeight: 'min(82vh, 460px)' }), onClick: function (ev) { ev.stopPropagation() } },
-            e('div', { style: S.dialogHead },
-              e('span', { style: S.dialogTitle }, '选择模型'),
-              boundGroup && e('span', { style: S.badge }, '分组：' + boundGroup.name)),
-            e('div', { style: { padding: '6px 10px 10px', overflowY: 'auto' } },
+          e('div', { style: overlayStyle(fullscreen), onClick: function (ev) { if (ev.target === ev.currentTarget) { closeOverlay() } } },
+          e('div', {
+            style: fullscreen
+              ? Object.assign({}, dialogStyle(true), { height: '100%' })
+              : Object.assign({}, S.dialog, { width: 'min(92vw, 420px)', height: 'auto', maxHeight: 'min(82vh, 460px)' }),
+            onClick: function (ev) { ev.stopPropagation() },
+          },
+            e('div', { style: fullscreen ? Object.assign({}, S.dialogHead, S.dialogHeadFs) : S.dialogHead },
+              e('span', { style: S.dialogTitle }, '选择模型' + (boundGroup && fullscreen ? ' · 分组：' + boundGroup.name : '')),
+              (boundGroup && !fullscreen) && e('span', { style: S.badge }, '分组：' + boundGroup.name),
+              fullscreen && e('button', {
+                type: 'button', style: S.iconBtn, 'aria-label': '关闭',
+                onClick: function () { closeOverlay() },
+              }, '✕')),
+            e('div', { style: { padding: '6px 10px 10px', overflowY: 'auto', minHeight: 0, flex: 1 } },
               groupBar(),
-              e('input', { style: S.search, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
+              e('input', { style: searchStyle, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
               effortRow(),
               visible.map(function (g) {
                 return e('div', { key: g.id },
@@ -3297,18 +3733,38 @@ window.__ModuleLoader__.load({
           document.body)
       }
 
-      return e('div', { style: { position: 'relative', minWidth: 0 }, 'data-mfm': VERSION },
-        e('button', {
-          style: S.trigger, title: triggerText, disabled: props.locked || snap.status === 'loading',
-          'aria-label': '选择模型，当前 ' + (providerLabel ? providerLabel + ' 的 ' : '') + label,
-          onClick: function () { setOpen(true); setQuery(''); if (dialogMode) setTab('models') },
-        },
-          providerLabel && e('span', { style: S.triggerProvider }, providerLabel),
-          providerLabel && e('span', { style: S.triggerSep }, '·'),
-          e('span', { style: S.triggerName }, label),
-          boundGroup && e('span', { style: S.badge }, boundGroup.name),
-          effortLabel && e('span', { style: { flexShrink: 1000, color: 'var(--dsw-alias-label-caption, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, effortLabel)),
-        open && (dialogMode ? dialog() : dropdown()))
+      return e('div', { style: { position: 'relative', minWidth: 0 }, 'data-mfm': BUILD_MARK },
+        // 标签拆成两段按钮：供应商名单独一段（点了照样开选型弹框），
+        // 供应商名右边跟一个看板按钮（点了直接开数据看板）。中间不能再放
+        // 第三个 button，所以模型名单独成第二段按钮。
+        e('div', { style: S.triggerLabel },
+          providerLabel && e('button', {
+            style: Object.assign({}, S.triggerPart, { maxWidth: '132px' }),
+            title: triggerText, disabled: props.locked || snap.status === 'loading',
+            'aria-label': providerLabel ? '选择模型，供应商 ' + providerLabel : '选择模型',
+            onClick: function () { openModelPicker() },
+          },
+            e('span', { style: S.triggerProvider }, providerLabel)),
+          e('button', {
+            type: 'button', style: S.chartBtn, title: '数据看板',
+            'aria-label': '打开数据看板',
+            onClick: function () { openDashboard() },
+          },
+            // 三根柱子：比 emoji 稳（各平台字形差异大），也能跟按钮一起变色。
+            e('span', { style: S.chartIcon, 'aria-hidden': 'true' },
+              e('span', { style: Object.assign({}, S.chartBar, { height: '5px' }) }),
+              e('span', { style: Object.assign({}, S.chartBar, { height: '8px' }) }),
+              e('span', { style: Object.assign({}, S.chartBar, { height: '11px' }) }))),
+          e('button', {
+            style: S.triggerPart,
+            title: triggerText, disabled: props.locked || snap.status === 'loading',
+            'aria-label': '选择模型，当前 ' + label,
+            onClick: function () { openModelPicker() },
+          },
+            e('span', { style: S.triggerName }, label),
+            boundGroup && e('span', { style: S.badge }, boundGroup.name),
+            effortLabel && e('span', { style: { flexShrink: 1000, color: 'var(--dsw-alias-label-caption, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, effortLabel))),
+        open && ((dialogMode || forceDialog) ? dialog() : dropdown()))
     }
 
     /* ==================================================== 分组编辑器 ==== */
@@ -3696,8 +4152,28 @@ window.__ModuleLoader__.load({
       return e(React.Fragment, null,
         createPortal(
         e('div', { style: S.modalBg, onClick: function (ev) { if (ev.target === ev.currentTarget) props.onCancel() } },
-          e('div', { style: S.modal },
-          e('div', { style: { fontSize: '14px', fontWeight: 600, marginBottom: '10px' } }, isNew ? '新建路由分组' : '编辑路由分组'),
+          e('div', {
+            // 全屏时铺满宽度、上限视口高度，面板内部滚动；桌面保持居中卡片
+            style: props.fullscreen
+              ? Object.assign({}, S.modal, {
+                width: '100%', maxWidth: 'none', maxHeight: '100%', borderRadius: 0, boxShadow: 'none',
+                overflowY: 'auto',
+                paddingTop: 'calc(14px + env(safe-area-inset-top, 0px))',
+                paddingBottom: 'calc(14px + env(safe-area-inset-bottom, 0px))',
+              })
+              : S.modal,
+          },
+          e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' } },
+            props.fullscreen && e('button', {
+              type: 'button', style: S.iconBtn, 'aria-label': '返回', onClick: function () { props.onCancel() },
+            }, '‹'),
+            e('div', { style: { fontSize: '14px', fontWeight: 600, flex: 1, minWidth: 0 } }, isNew ? '新建路由分组' : '编辑路由分组'),
+            // 「完成」只补一个关闭动作；真正落盘的是下方保存按钮，所以这里只做返回
+            (props.fullscreen && !props.hideDone) && e('button', {
+
+              type: 'button', style: Object.assign({}, S.iconBtn, { width: 'auto', padding: '0 10px', fontSize: '12px' }),
+              onClick: function () { props.onSaved() },
+            }, '完成')),
           e('label', { style: { fontSize: '11px', opacity: .7 } }, '分组名称'),
           e('input', {
             style: Object.assign({}, S.input, { margin: '4px 0 10px' }), value: editing.name, placeholder: '例如：主工作流',
@@ -3717,8 +4193,8 @@ window.__ModuleLoader__.load({
               return e('div', {
                 key: keyOf(m.provider, m.model), style: Object.assign({}, S.modelRow, { fontSize: '12px' }),
                 onClick: function () { props.onPatch({ models: models.concat([{ provider: m.provider, model: m.model, priority: 99 }]), error: null }) },
-                onMouseEnter: function (ev) { ev.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
-                onMouseLeave: function (ev) { ev.currentTarget.style.background = '' },
+                onMouseEnter: function (ev) { if (props.touch) return; ev.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
+                onMouseLeave: function (ev) { if (props.touch) return; ev.currentTarget.style.background = '' },
               }, (m.name ? m.name + ' ' : '') + m.provider + '/' + m.model + (m.failed ? '（当日失败）' : ''))
             })),
           editing.error && e('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary)', marginTop: '8px' } }, editing.error),
@@ -3793,18 +4269,21 @@ window.__ModuleLoader__.load({
       }
 
       var overridden = !!(props.status && props.status.settings && props.status.settings.failResetAt)
+      // 触屏：时刻输入框抬到 16px 字号（避免 iOS 聚焦缩放），同时加宽才点得准。
+      // 这是模块级组件，只能从 props 拿判定（来自已加载的样式表 S 与 owning 组件传入的 touch）。
+      var timeInput = props.touch ? Object.assign({}, S.prio, { width: '52px', fontSize: '16px' }) : Object.assign({}, S.prio, { width: '38px' })
       return e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '2px 0' } },
         e('span', { style: { fontSize: '11px', opacity: .6 } }, '每天'),
         e('input', {
-          style: Object.assign({}, S.prio, { width: '38px' }),
+          style: timeInput,
           value: hText, inputMode: 'numeric', maxLength: 2,
-          'aria-label': '失败重置时刻（小时，北京时间）',
-          title: '小时（0–23，北京时间）',
+          'aria-label': '失败重置时刻（小时）',
+          title: '小时（0–23）',
           onChange: function (ev) { setHText(ev.currentTarget.value) },
         }),
         e('span', { style: { fontSize: '11px', opacity: .6 } }, ':'),
         e('input', {
-          style: Object.assign({}, S.prio, { width: '38px' }),
+          style: timeInput,
           value: mText, inputMode: 'numeric', maxLength: 2,
           'aria-label': '失败重置时刻（分钟）',
           title: '分钟（0–59）',
@@ -3821,6 +4300,9 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsSection() {
+      // 设置页里的分组编辑器是同一个组件：窄屏时同样铺满全屏。
+      // 无条件调用，别放进条件分支（见 dsh-responsive-ui：hook 数量必须稳定）。
+      var narrowViewport = useMediaQuery(FULLSCREEN_QUERY)
       var stPair = React.useState(statusCache); var status = stPair[0]; var setStatus = stPair[1]
       var editPair = React.useState(null); var editing = editPair[0]; var setEditing = editPair[1]
       var catPair = React.useState(catalogCache); var catalog = catPair[0]; var setCatalog = catPair[1]
@@ -3836,8 +4318,7 @@ window.__ModuleLoader__.load({
       var failed = (status && status.failed) || []
       var allModels = poolOf(catalog, status)
       var dialogMode = !!(status && status.settings && status.settings.dialogMode)
-      var failedMap = {}
-      failed.forEach(function (f) { failedMap[failKeyOf(f.provider, f.model)] = true })
+      var lookupFailed = failedIndexOf(failed)
 
       function refresh() { loadStatus().then(function (d) { if (d) setStatus(d) }) }
       function toggleDialog() {
@@ -3988,7 +4469,7 @@ window.__ModuleLoader__.load({
                 onClick: function () { fetch(API + '/groups/' + encodeURIComponent(g.id), { method: 'DELETE', credentials: 'same-origin' }).then(refresh) },
               }, '删除')),
             e('div', null, sorted.map(function (m) {
-              var f = m.failed === true || failedMap[failKeyOf(m.provider, m.model)] === true
+              var f = m.failed === true || lookupFailed(m.provider, m.model) !== null
               return e('span', { key: keyOf(m.provider, m.model), style: Object.assign({}, S.chip, f ? S.chipFailed : {}) },
                 'P' + (m.priority ?? 99) + ' ' + m.provider + '/' + m.model + (f ? ' ✕' : ''))
             })))
@@ -4010,12 +4491,15 @@ window.__ModuleLoader__.load({
             e('div', { style: { fontSize: '11px', opacity: .6 } },
               '每天到点后，所有模型的「当日失败」一起过期，重新参与路由。只影响彻底失败；'
               + '上游限流那类带到期时刻的临时失败照旧到点自动恢复，不受这里影响。'),
-            e(FailureResetTimeControl, { status: status, onSaved: refresh }))),
+            e(FailureResetTimeControl, { status: status, touch: isCoarsePointer(), onSaved: refresh }))),
         e('div', { style: { fontSize: '11px', opacity: .5, marginTop: '16px' } }, '失败状态' + dayBoundaryText(status) + '（日界线可在上面改，或在 cordis.yml 的 failResetHour / failResetMinute 里调）；会话成功完成一轮也会立即恢复对应模型。'),
         editing && e(GroupEditor, {
           key: 'editor',
           editing: editing,
           allModels: allModels,
+          // 设置页也能开同一个编辑器：手机上同样铺满，并把完成按钮换成主色块
+          fullscreen: FORCE_NARROW || narrowViewport,
+          hideDone: true,
           onPatch: function (patch) { setEditing(Object.assign({}, editing, patch)) },
           onCancel: function () { setEditing(null) },
           onSaved: function () { setEditing(null); refresh() },

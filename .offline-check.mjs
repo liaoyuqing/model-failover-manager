@@ -1896,8 +1896,10 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
     prefixedRow !== undefined && prefixedRow.samples === 1 && prefixedRow.okSamples === 1
     && typeof prefixedRow.ttftP50 === 'number',
     JSON.stringify(prefixedRow && { s: prefixedRow.samples, t: prefixedRow.ttftP50 }))
-  ok('㊾ 并发上限按裸名记进表里（ofm-pk 写进去，键是 pk/mk1）',
-    (await api('GET', '/status')).body.modelConcurrency['pk/mk1'] === 1
+  // 键是**路由身份**（写成 ofm-pk 就记 ofm-pk），不是剥掉前缀的裸名：caa-minimax 与
+  // ofm-minimax 各有一份上限，共用一份就会互相卡住。
+  ok('㊾ 并发上限按路由身份记进表里（写成 ofm-pk，键就是 ofm-pk/mk1）',
+    (await api('GET', '/status')).body.modelConcurrency['ofm-pk/mk1'] === 1
     && (await api('GET', '/status')).body.groups.find(g => g.id === 'gmf1').models[0].concurrency === 1,
     JSON.stringify((await api('GET', '/status')).body.modelConcurrency))
 
@@ -1949,7 +1951,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
   await new Promise(r => setTimeout(r, 1800))
   ok('㊾ 测速样本落盘时带 probe 标记（老样本没有该字段 = 不是测速）', (() => {
     const saved = JSON.parse(readFileSync(metricsPath, 'utf8'))
-    const list = saved['pk/mk1'] ?? []
+    const list = saved['ofm-pk/mk1'] ?? []
     return list.filter(s => s.probe === true).length === 1
   })(), 'ok')
 
@@ -1975,20 +1977,29 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
   await holdTask
   await api('POST', '/model-concurrency', { provider: 'ofm-pk', model: 'mk1', concurrency: null })
 
-  // (f) 旧 metrics.json 的带前缀桶在启动时并进裸名桶（只迁一次，按 at 升序）
+  // (f) 历史样本桶**不跨路由合并**：两个插件各一条同名路由，各留各的样本、各出一行。
+  //     旧版会把 caa-pmig/mig1 并进 ofm-pmig/mig1（那时记账键剥了前缀，两条共用一个桶），
+  //     合并等于把一条链路的历史算到另一条头上——正是用户报的「两个模型数据没分开」。
   const savedNow = JSON.parse(readFileSync(metricsPath, 'utf8'))
   savedNow['ofm-pmig/mig1'] = [
     { ttftMs: 100, inTokens: 1, outTokens: 1, speedTps: 10, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 1 },
     { ttftMs: 200, inTokens: 2, outTokens: 2, speedTps: 20, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 2 },
   ]
-  savedNow['pmig/mig1'] = [
+  savedNow['caa-pmig/mig1'] = [
     { ttftMs: 300, inTokens: 3, outTokens: 3, speedTps: 30, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 3 },
   ]
+  // 裸名桶也塞一条：它是历史遗留（旧版记账一律剥成裸名），同一份数据不能算给两条
+  // 路由，只能归裸名解析到的那条——这里的 llmStub 没注册任何 provider，解析不出前缀，
+  // 所以裸名桶就是裸名条目自己的，带前缀的两行都读不到它。
+  savedNow['pmig/mig1'] = [
+    { ttftMs: 400, inTokens: 4, outTokens: 4, speedTps: 40, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 4 },
+  ]
   writeFileSync(metricsPath, JSON.stringify(savedNow), 'utf8')
-  // 迁移用例的分组必须真的在 groups 里，否则 /metrics 根本不会列出这一行
+  // 两条条目都建上：迁移用例的分组必须真的在 groups 里，否则 /metrics 根本不会列出这一行
   // （它只列分组里出现过的模型）。先建好，用完一起删。
   await api('POST', '/groups', { id: 'gmig', name: 'GMIG', models: [
-    { provider: 'pmig', model: 'mig1', priority: 1 },
+    { provider: 'ofm-pmig', model: 'mig1', priority: 1 },
+    { provider: 'caa-pmig', model: 'mig1', priority: 2 },
   ] })
   const mountAgain = () => {
     const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
@@ -2011,29 +2022,64 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
     await new Promise(r => setTimeout(r, 30))
     return JSON.parse(res.body || '{}').rows ?? []
   }
-  const migratedRows = await readMetricsWith(mountAgain())
-  const migratedRow = migratedRows.find(r => r.model === 'mig1')
-  ok('㊾ 旧前缀桶 ofm-pmig/mig1 启动时并进裸名桶（样本数 = 两个桶之和）',
-    migratedRow?.samples === 3, JSON.stringify({ row: migratedRow && { s: migratedRow.samples }, rows: migratedRows.filter(r => r.model === 'mig1').map(r => r.provider + '/' + r.model + '=' + r.samples) }))
-  // 等落盘（防抖 1.5s）后再看文件：迁移结果必须写回去，否则下次启动又要重做
-  await new Promise(r => setTimeout(r, 1800))
-  ok('㊾ 合并后按 at 升序（最近一次失败与分位数都按顺序取，顺序错了会读到更早的样本）', (() => {
-    const list = JSON.parse(readFileSync(metricsPath, 'utf8'))['pmig/mig1'] ?? []
-    return list.length >= 3 && list.every((s, i) => i === 0 || s.at >= list[i - 1].at)
+  const migRows = (await readMetricsWith(mountAgain())).filter(r => r.model === 'mig1')
+  const migOf = (p) => migRows.find(r => r.provider === p)
+  ok('㊾ 两条同名路由各占一行（看板据此把两条链路分开显示，不再并成一行）',
+    migRows.length === 2, 'rows=' + JSON.stringify(migRows.map(r => r.provider + '=' + r.samples)))
+  ok('㊾ 历史桶不跨路由合并：各读各的样本（2 条 / 1 条），裸名桶不重复计入',
+    migOf('ofm-pmig')?.samples === 2 && migOf('caa-pmig')?.samples === 1,
+    JSON.stringify(migRows.map(r => r.provider + '=' + r.samples)))
+  ok('㊾ 每个桶内部按 at 升序（最近一次失败与分位数都按顺序取，顺序错了会读到更早的样本）', (() => {
+    const asc = (a) => a.every((s, i) => i === 0 || s.at >= a[i - 1].at)
+    return asc(savedNow['ofm-pmig/mig1']) && asc(savedNow['caa-pmig/mig1'])
   })(), 'ok')
-  ok('㊾ 迁移后文件里不再留带前缀的旧键（否则同一模型会被记两遍）', (() => {
-    const saved = JSON.parse(readFileSync(metricsPath, 'utf8'))
-    return !Object.keys(saved).some(k => k.startsWith('ofm-') && k.endsWith('/mig1'))
-  })(), 'ok')
-  // 再挂一次：合并幂等，同一份历史不会越迁越多
-  const migratedAgain = (await readMetricsWith(mountAgain())).find(r => r.model === 'mig1')
-  ok('㊾ 再次启动不重复合并（同一份历史不会越迁越多）',
-    migratedAgain?.samples === 3, JSON.stringify(migratedAgain && { s: migratedAgain.samples }))
+  // 再挂一次：同键重复读回时按 at 升序并、不同键互不影响，样本数不会越迁越多
+  const migAgain = (await readMetricsWith(mountAgain())).filter(r => r.model === 'mig1')
+  ok('㊾ 再次启动不重复累加（同一份历史不会越迁越多）',
+    migAgain.find(r => r.provider === 'ofm-pmig')?.samples === 2
+    && migAgain.find(r => r.provider === 'caa-pmig')?.samples === 1,
+    JSON.stringify(migAgain.map(r => r.provider + '=' + r.samples)))
 
-  await api('DELETE', '/groups/gmf1')
-  await api('DELETE', '/groups/gmf2')
-  await api('DELETE', '/groups/gdup1')
-  await api('DELETE', '/groups/gdup2')
+  // (g) 反向兜底：条目写**带前缀**、历史桶却停在裸名（旧版记账一律剥前缀）时要能认领回来，
+  //     否则升级后老模型在看板上集体变成「一次都没跑过」——metrics.json 里明明有几万条样本
+  //     （真机 74 个桶里绝大多数是裸名键，条目全带前缀）。裸名桶只归「裸名此刻解析到的
+  //     那条路由」（ownsBareBucket）：两条同名路由都在时谁都不认，历史不会被算两遍。
+  savedNow['pq/mq1'] = [
+    { ttftMs: 100, inTokens: 1, outTokens: 1, speedTps: 10, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 1 },
+    { ttftMs: 200, inTokens: 2, outTokens: 2, speedTps: 20, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 2 },
+  ]
+  writeFileSync(metricsPath, JSON.stringify(savedNow), 'utf8')
+  await api('POST', '/groups', { id: 'gmig2', name: 'GMIG2', models: [
+    { provider: 'ofm-pq', model: 'mq1', priority: 1 },
+    { provider: 'caa-pq', model: 'mq1', priority: 2 },
+  ] })
+  /** 按给定的注册表 id 列表挂一次插件，用来控制裸名解析到哪条路由 */
+  const mountWithLlm = (ids) => {
+    const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+    let handler = null
+    c.get = (name) => (name === 'llm' ? { listProviders: () => ids.map(id => ({ id })) } : baseGet(name))
+    c.on = ctx.on
+    c.inject = (_n, cb) => cb({
+      webServer: { register(spec) { handler = spec.handler; return () => {} } },
+      effect() {}, interval() { return () => {} },
+    })
+    applyTwice(c, { dataDir: dir })
+    return handler
+  }
+  const pqRows = (await readMetricsWith(mountWithLlm(['ofm-pq']))).filter(r => r.model === 'mq1')
+  ok('㊾ 条目写带前缀、历史桶是裸名时仍认领得到（否则升级后老模型一律显示「没跑过」）',
+    pqRows.find(r => r.provider === 'ofm-pq')?.samples === 2,
+    JSON.stringify(pqRows.map(r => r.provider + '=' + r.samples)))
+  ok('㊾ 裸名桶只归解析到的那条路由，另一条同名路由不重复计入',
+    pqRows.find(r => r.provider === 'caa-pq')?.samples === 0,
+    JSON.stringify(pqRows.map(r => r.provider + '=' + r.samples)))
+  const pqRowsCa = (await readMetricsWith(mountWithLlm(['caa-pq']))).filter(r => r.model === 'mq1')
+  ok('㊾ 裸名解析到另一条路由时，历史跟着换过去（归属按解析结果，不按前缀顺序猜）',
+    pqRowsCa.find(r => r.provider === 'caa-pq')?.samples === 2
+    && pqRowsCa.find(r => r.provider === 'ofm-pq')?.samples === 0,
+    JSON.stringify(pqRowsCa.map(r => r.provider + '=' + r.samples)))
+
+  await api('DELETE', '/groups/gmig2')
   await api('DELETE', '/groups/gmig')
   await api('POST', '/failed/reset', {})
   await api('POST', '/capacity/reset', {})
@@ -2952,6 +2998,88 @@ ok('㊱ 说明里解释 P50 / P90 是分位数（P90 = 90% 的请求都比它快
   clientText.includes('P50 / P90 是同一批采样的分位数')
   && clientText.includes('P90 表示 90% 的请求都比它快')
   && clientText.includes('首字给 P90'))
+
+// ── ㊱′ token 列的副行：缓存命中率，明细进悬停 / 点开 ─────────────────────
+// 副行只留一个命中率（四个拆分数挤进一格会被列宽截掉），明细仍然一步可得：
+// 桌面靠悬停，触屏靠点开——触屏上没有悬停，入口不能只剩 title。
+ok('㊱′ token 副行是缓存命中率（不再一行摊四个数）',
+  clientText.includes("'缓存命中率 ' + (rangeRatio === null ? '—' : fmtRatio(rangeRatio))")
+  && !clientText.includes('var split = []')
+  && !clientText.includes('split.map('))
+
+ok('㊱′ 缓存命中率的分母是 billed input（输入 + 命中 + 写入），不是输入 + 输出',
+  clientText.includes('function cacheHitRatioOf(inT, readT, writeT)')
+  && clientText.includes('var billedInput = input + read + write')
+  && clientText.includes('return (read + write) / billedInput'))
+
+ok('㊱′ 区间内四个拆分放在副行的悬停提示里，明细可点开（触屏没有悬停）',
+  clientText.includes("title: '所选区间内的用量拆分：\\n输入 '")
+  && clientText.includes("onClick: function () {\n                      setDetailOpen(function (prev) {")
+  && clientText.includes("'↑输入 ' + fmtTokens(rangeIn)")
+  && clientText.includes("'命中 ' + fmtTokens(rangeRead)")
+  && clientText.includes("'写入 ' + fmtTokens(rangeWrite)")
+  && clientText.includes("'↓输出 ' + fmtTokens(rangeOut)"))
+
+ok('㊱′ 区间内没有用量时不画副行（不写 0%）',
+  clientText.includes("rangeTotal !== null && e('button', {")
+  && clientText.includes("rangeTotal !== null && detailOpen[k] && e('div', { style: S.metricsNumDetail }"))
+
+// 表头顺序、行内单元格顺序、列模板必须一致：只改表头不改单元格会让数据错位。
+const headStart = clientText.indexOf('metricsHeadStyle(layout.fullscreen)')
+// 表头之后的第一处 sorted.map 才是看板的行映射（文件里更早还有两处同名的）
+const headOrder = [...clientText.slice(
+  headStart,
+  clientText.indexOf('sorted.map(', headStart),
+).matchAll(/sortHead\('(\w+)', '([^']+)'/g)].map(m => m[2])
+const rowStart = clientText.indexOf("return e('div', { key: k, style: style },")
+const rowText = clientText.slice(rowStart, rowStart + 30000)
+const cellOrder = ['metricsCellModel', 'tokenCell(r)', 'p90Cell(r.ttftP50', 'speedCell(r)', 'rateCell(r)',
+  'metricsConcEdit', 'metricsTagCell']
+  .map(k => [rowText.indexOf(k), k]).sort((a, b) => a[0] - b[0]).map(x => x[1])
+const deskCols = /metricsRow: \{[\s\S]*?gridTemplateColumns: '([^']+)'/.exec(clientText)[1]
+  .replace(/minmax\([^)]*\)/g, 'X').split(/\s+/).filter(Boolean).length
+const fullCols = /gridTemplateColumns: '([^']+)',\s*\n\s*minWidth: '([^']+)'/.exec(clientText)[1]
+  .split(/\s+/).filter(Boolean).length
+ok('㊱′ 表头、行内单元格、列模板三者同一套列序',
+  headOrder.join(',') === '模型,token,首字,速度,成功率,并发,状态'
+  && cellOrder.length === 7
+  && deskCols === 7 && fullCols === 7,
+  JSON.stringify({ headOrder, cellOrder, deskCols, fullCols }))
+
+// token 列的副行是「缓存命中率」，文案长；成功率列只放百分比。列宽按内容定，
+// 桌面与全屏两套模板必须一致，否则全屏那一套会把副行截成省略号。
+const deskColsRaw = /metricsRow: \{[\s\S]*?gridTemplateColumns: '([^']+)'/.exec(clientText)[1]
+  .replace(/minmax\([^)]*\)/g, 'X').split(/\s+/).filter(Boolean)
+const fullColsRaw = /gridTemplateColumns: '([^']+)',\s*\n\s*minWidth: '([^']+)'/.exec(clientText)[1]
+  .split(/\s+/).filter(Boolean)
+ok('㊱″ token 列够宽放得下「缓存命中率」，成功率列收窄',
+  deskColsRaw[1] === '126px' && deskColsRaw[4] === '48px'
+  && fullColsRaw[1] === '126px' && fullColsRaw[4] === '48px',
+  JSON.stringify({ deskColsRaw, fullColsRaw }))
+
+// 输入框里供应商名右边的看板按钮：点一下直接开分区弹框并停在数据看板页签。
+ok('㊱″ 输入框里有看板按钮，点了直接停在数据看板页签',
+  clientText.includes("'aria-label': '打开数据看板'")
+  && clientText.includes('onClick: function () { openDashboard() }')
+  && clientText.includes("setTab('dashboard')")
+  && clientText.includes('open && ((dialogMode || forceDialog) ? dialog() : dropdown())'),
+  null)
+
+// 看板按钮不能嵌在选型按钮里（button 里嵌 button 不合法），所以标签拆成
+// 两段按钮：供应商名一段、模型名一段，中间是看板按钮。
+const labelBlock = clientText.slice(clientText.indexOf('e(\'div\', { style: S.triggerLabel }'),
+  clientText.indexOf('open && ((dialogMode || forceDialog)'))
+const chartAt = labelBlock.indexOf('S.chartBtn')
+const modelNameAt = labelBlock.indexOf('S.triggerName')
+// 看板按钮与模型名按钮是兄弟：看板按钮的元素必须在模型名按钮之前闭合。
+const chartClosedBeforeModel = chartAt >= 0 && modelNameAt > chartAt
+  && labelBlock.slice(chartAt, modelNameAt).includes('}),')
+ok('㊱″ 触发区拆成两段按钮，看板按钮在供应商名之后',
+  labelBlock.indexOf('S.triggerProvider') >= 0
+  && chartAt > labelBlock.indexOf('S.triggerProvider')
+  && modelNameAt > chartAt
+  && chartClosedBeforeModel,
+  null)
 
 // ── ㊲ CodeArts 凭据镜像：并入本插件后仍按原判据镜像（原 dsh-codearts-resign-bridge）──
 // 这段既守静态接线（宿主挂载 / 设置页 / 手动同步入口），也用临时账号库跑一遍真实同步：
@@ -3879,16 +4007,17 @@ ok('㊸ 自检用的临时分组已清掉',
 
   // ── 分组里失败模型的压暗：失败表按裸渠道名记账，分组条目按注册表 id 存，
   // 两者必须归一成同一个键才对得上；否则分组里失败的模型会照常高亮（本次修复）。
-  ok('㊹ 失败表查找统一用 failKeyOf（裸渠道/model），不残留 keyOf 拼原文',
+  ok('㊹ 失败表查找按路由身份精确优先、裸名兜底（不残留 keyOf 拼原文）',
     clientText.includes('function failKeyOf(provider, model)')
-    && clientText.includes('failedMap[failKeyOf(f.provider, f.model)] = true')
-    && !/failedMap\[keyOf\(/.test(clientText)
+    && clientText.includes('function failedIndexOf(failedList)')
+    && clientText.includes('var hit = exact[prov + \'/\' + model]')
+    && !/failedMap\[/.test(clientText)
     && !/failedDetail\[keyOf\(/.test(clientText))
-  ok('㊹ 分组页签认 Host 下发的 failed 标记（分组条目带前缀、失败表是裸名，两路都不能漏）',
-    clientText.includes('var f = m.failed === true || failedMap[failKeyOf(m.provider, m.model)] === true'))
-  ok('㊹ 模型页签与可选模型池同样按裸键比对失败（否则带前缀的渠道不显示「当日失败」）',
-    clientText.includes('var failed = failedMap[failKeyOf(providerGroup.id, m.id)] === true')
-    && clientText.includes('Object.assign({}, m, { failed: failedMap[failKeyOf(m.provider, m.model)] === true }'))
+  ok('㊹ 分组页签认 Host 下发的 failed 标记（条目写裸名时按裸名兜底，不能漏）',
+    clientText.includes('var f = m.failed === true || lookupFailed(m.provider, m.model) !== null'))
+  ok('㊹ 模型页签与可选模型池同样走失败索引（否则带前缀的渠道不显示「当日失败」）',
+    clientText.includes('var failed = lookupFailed(providerGroup.id, m.id) !== null')
+    && clientText.includes('failed: lookupFailed(m.provider, m.model) !== null'))
   ok('㊹ 当日失败的块用灰字压暗（与「禁用」的虚线区分开）',
     clientText.includes("chipFailed: {\n        opacity: .45,")
     && clientText.includes("color: 'var(--dsw-alias-label-tertiary)',")
@@ -4429,6 +4558,275 @@ ok('㊸ 自检用的临时分组已清掉',
   )
   ok('㊶ 中断但读不出原因时按「用户停止」保守处理，不与停止对着干',
     switchOf('deg-unknown') === 'uk-a', `→ ${switchOf('deg-unknown')}`)
+}
+
+// ── ㊽ 记账身份按插件前缀分开：两条同名路由各记各的 ──────────────────────────
+//
+// 用户报的现场：caa-minimax/MiniMax-M3.1-Flash 与 ofm-minimax/MiniMax-M3.1-Flash 是
+// 两个插件注册的两条路由（dsh-providers-hub 的 MinimaxAuth 池 / dsh-our-free-model 的
+// channel-pack 池，两批账号、两套额度），旧版记账时把前缀剥成裸名，于是任一条 402 都会
+// 把两条一起判成当日失败，看板也只剩一行。这里把三个方向都钉住：
+//   (1) 带前缀条目失败只挡它自己；
+//   (2) 裸名条目（没有前缀、指哪条路由要靠解析）仍认同名路由的失败，不退回死循环；
+//   (3) 看板给两条路由各出一行，各自的样本互不串味。
+{
+  llmStub = { listProviders: () => [{ id: 'ofm-mm' }, { id: 'caa-mm' }] }
+  const mkGroup = (id, models) => api('POST', '/groups', { id, name: id.toUpperCase(), models })
+  await mkGroup('gmm', [
+    { provider: 'caa-mm', model: 'mm1', priority: 1 },
+    { provider: 'ofm-mm', model: 'mm1', priority: 2 },
+  ])
+  const mmAgent = makeAgent('mm-1', {}, 'mm1')
+  agents.push(mmAgent)
+  await api('POST', '/session-group', { sessionId: 'mm-1', groupId: 'gmm', mode: 'route' })
+  await api('POST', '/failed/reset', {})
+
+  // (1) caa-mm 失败：只写它自己那条记录
+  mmAgent.status = 'running'
+  await errHandler(
+    { agent: mmAgent, turn: 201, provider: 'caa-mm', failure: { code: 'QUOTA_EXCEEDED', message: 'minimax: HTTP 402 — insufficient_balance_error', status: 402 } },
+    () => Promise.resolve(undefined),
+  )
+  mmAgent.status = 'idle'
+  const mmFailed1 = (await api('GET', '/status')).body.failed.filter(f => f.model === 'mm1')
+  ok('㊽ caa-mm 的失败只记在 caa-mm 名下（不牵连 ofm-mm 那条路由）',
+    mmFailed1.length === 1 && mmFailed1[0].key === 'caa-mm/mm1',
+    JSON.stringify(mmFailed1.map(f => f.key)))
+  ok('㊽ 另一条同名路由仍然参与路由（条目是带前缀的，只认自己那条记录）',
+    (await api('GET', '/status')).body.groups.find(g => g.id === 'gmm').models
+      .find(m => m.provider === 'ofm-mm').failed !== true)
+
+  // (2) 裸名条目仍被同名路由的失败挡住：否则失败后立刻又被选中，形成死循环
+  await mkGroup('gmm-bare', [{ provider: 'mm', model: 'mm2', priority: 1 }])
+  const bareAgent = makeAgent('mm-bare', {}, 'mm2')
+  agents.push(bareAgent)
+  await api('POST', '/session-group', { sessionId: 'mm-bare', groupId: 'gmm-bare', mode: 'route' })
+  bareAgent.status = 'running'
+  await errHandler(
+    { agent: bareAgent, turn: 202, provider: 'ofm-mm', failure: { code: 'QUOTA_EXCEEDED', message: 'minimax: HTTP 402', status: 402 } },
+    () => Promise.resolve(undefined),
+  )
+  bareAgent.status = 'idle'
+  const bareRowOf = async () => (await api('GET', '/status')).body.groups
+    .find(g => g.id === 'gmm-bare').models.find(m => m.provider === 'mm' && m.model === 'mm2')
+  ok('㊽ 记账落在实际出错的那条路由上（裸名条目失败，记 ofm-mm 而不是裸 mm）',
+    (await api('GET', '/status')).body.failed.some(f => f.key === 'ofm-mm/mm2'),
+    JSON.stringify((await api('GET', '/status')).body.failed.map(f => f.key)))
+  ok('㊽ 裸名条目认同名路由的失败（避免「失败后立刻又被选中」的死循环）',
+    (await bareRowOf())?.failed === true, JSON.stringify(await bareRowOf()))
+
+  // (3) 看板：两条同名路由各一行，样本各归各的
+  const mmStream = async (provider) => {
+    const s = await streamHandler({ provider, model: 'mm3', messages: [] }, () => fakeStream())
+    for await (const _c of s) { /* 消费完整个流，触发采样 */ }
+  }
+  await mkGroup('gmm-metric', [
+    { provider: 'caa-mm', model: 'mm3', priority: 1 },
+    { provider: 'ofm-mm', model: 'mm3', priority: 2 },
+  ])
+  await mmStream('caa-mm')
+  await mmStream('caa-mm')
+  await mmStream('ofm-mm')
+  const mmRows = (await api('GET', '/metrics')).body.rows.filter(r => r.model === 'mm3')
+  ok('㊽ 看板给两条同名路由各出一行（不再并成一行）',
+    mmRows.length === 2, 'rows=' + JSON.stringify(mmRows.map(r => r.provider)))
+  ok('㊽ 每行的样本只算自己那条路由的（2 次 / 1 次，不串味）',
+    mmRows.find(r => r.provider === 'caa-mm')?.samples === 2
+    && mmRows.find(r => r.provider === 'ofm-mm')?.samples === 1,
+    JSON.stringify(mmRows.map(r => r.provider + '=' + r.samples)))
+
+  // 并发上限是**用户手写**的按模型配置，旧版一律记裸名（线上那份就有
+  // `minimax/MiniMax-M3.1-Flash: 15`）。升级后不能因为解析顺序只落到一条路由、
+  // 让另一条静默回到默认值——用户配的是「这个模型」，不是某条链路。
+  // 所以这里直接往文件里塞一条裸名旧键，再按「升级后首次启动」重挂一次读 /status。
+  const concPath = join(dir, 'model-concurrency.json')
+  const concBefore = existsSync(concPath) ? JSON.parse(readFileSync(concPath, 'utf8')) : {}
+  writeFileSync(concPath, JSON.stringify({ ...concBefore, 'mm/mm3': 7 }), 'utf8')
+  const statusAfterRestart = await (async () => {
+    const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+    let handler = null
+    c.get = baseGet
+    c.on = ctx.on
+    c.inject = (_n, cb) => cb({
+      webServer: { register(spec) { handler = spec.handler; return () => {} } },
+      effect() {}, interval() { return () => {} },
+    })
+    applyTwice(c, { dataDir: dir })
+    const res = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+    const req = new EventEmitter()
+    req.method = 'GET'; req.url = '/api/model-failover/status'
+    handler(req, res)
+    req.emit('end')
+    await new Promise(r => setTimeout(r, 30))
+    return JSON.parse(res.body || '{}')
+  })()
+  const concOf = (p) => statusAfterRestart.groups
+    .find(g => g.id === 'gmm-metric').models.find(m => m.provider === p)?.concurrency
+  ok('㊽ 按裸名配的并发上限对同名两条路由同时生效（用户配的是「这个模型」）',
+    concOf('caa-mm') === 7 && concOf('ofm-mm') === 7,
+    JSON.stringify({ caa: concOf('caa-mm'), ofm: concOf('ofm-mm') }))
+  writeFileSync(concPath, JSON.stringify(concBefore), 'utf8')
+
+  await api('DELETE', '/groups/gmm')
+  await api('DELETE', '/groups/gmm-bare')
+  await api('DELETE', '/groups/gmm-metric')
+  await api('POST', '/failed/reset', {})
+  llmStub = undefined
+}
+
+// ── ㊾ 临时失败：渠道插件说「账号均在限流中，将于 X 解禁」时按临时失败处理 ──────────
+//
+// 真实报文（dsh-providers-hub 的 throwIfAllAccountsRateLimited，code 是 QUOTA_EXCEEDED、
+// 没有 429 状态码）：
+//   MiniMax Code (中国版)：模型 MiniMax-M3.1-Flash 的可用账号均在限流中，
+//   最近一个将于 2026/12/1 16:31:27 解禁。可改用其它 provider / 模型，或等待解禁后再试。
+// 旧版只看错误码与状态码 → 判成额度耗尽 → 写成当日失败，模型被停用到日界（用户看到的
+// 就是「临时错误被当成永久失败」）。报文里那个绝对时刻才是真正的恢复依据。
+{
+  await api('POST', '/failed/reset', {})
+  const tmpAgent = makeAgent('tmp-1', {}, 'mm1')
+  agents.push(tmpAgent)
+  await api('POST', '/session-group', { sessionId: 'tmp-1', groupId: 'g2', mode: 'route' })
+  useModel('tmp-1', 'm2')
+  // 解禁时刻用「此刻 + 90 分钟」的北京时间：固定字符串会随机器时钟过期，那时插件把
+  // 已经过去的时刻夹到「现在 + 1s」是对的，用例就会变成验一件别的事。
+  const unlockAt = Math.floor((Date.now() + 90 * 60_000) / 1000) * 1000
+  const bj = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', hourCycle: 'h23',
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(unlockAt)).reduce((bag, p) => {
+    if (p.type !== 'literal') bag[p.type] = p.value
+    return bag
+  }, {})
+  const unlockText = 'MiniMax Code (中国版)：模型 MiniMax-M3.1-Flash 的可用账号均在限流中，'
+    + `最近一个将于 ${bj.year}/${Number(bj.month)}/${Number(bj.day)} ${bj.hour}:${bj.minute}:${bj.second} 解禁。`
+    + '可改用其它 provider / 模型，或等待解禁后再试（无需重新登录）。'
+  tmpAgent.status = 'running'
+  await errHandler(
+    { agent: tmpAgent, turn: 210, provider: 'p', failure: { code: 'QUOTA_EXCEEDED', message: unlockText } },
+    () => Promise.resolve(undefined),
+  )
+  tmpAgent.status = 'idle'
+  const tmpStatus = (await api('GET', '/status')).body
+  const tmpEntry = (tmpStatus.temporaryFailures || []).find(e => e.provider === 'p' && e.model === 'm2')
+  // 「将于 … 解禁」里的时刻按**北京时间**解释，与机器时区无关。
+  const wantUnlock = unlockAt
+  ok('㊾ 「账号均在限流中…将于 X 解禁」记成临时失败，不写当日失败',
+    !tmpStatus.failed.some(f => f.provider === 'p' && f.model === 'm2') && !!tmpEntry,
+    JSON.stringify({ failed: tmpStatus.failed.filter(f => f.model === 'm2'), temp: tmpStatus.temporaryFailures }))
+  ok('㊾ 到期时刻取自报文里的解禁时刻（按北京时间解释）',
+    !!tmpEntry && Math.abs(tmpEntry.until - wantUnlock) < 1500,
+    tmpEntry && `until=${new Date(tmpEntry.until).toISOString()} want=${new Date(wantUnlock).toISOString()}`)
+  ok('㊾ 临时失败期间换到组内其它模型（等解禁，不是停用到日界）',
+    (await runPreStep('tmp-1')) === 'm1')
+  await api('POST', '/failed/reset', {})
+}
+
+// ── ㊾ 账号池「全部限流」的两种报文都不写当日失败 ──────────────────────────────
+//
+// 渠道插件把每个账号都判成限流时抛的是 QUOTA_EXCEEDED、状态码没有 429，文案有两种：
+// 带解禁时刻的（dsh-providers-hub 的 throwIfAllAccountsRateLimited）与只说「都受限」的
+// （modelscope 的「所有账号对该模型均受限（…(rate_limit)）」）。两种都是等一会儿就好，
+// 落到当日失败等于凭一条限流报文把模型停用到日界。
+{
+  await api('POST', '/failed/reset', {})
+  const poolAgent = makeAgent('pool-1', {}, 'm1')
+  agents.push(poolAgent)
+  await api('POST', '/session-group', { sessionId: 'pool-1', groupId: 'g2', mode: 'route' })
+  useModel('pool-1', 'm2')
+  poolAgent.status = 'running'
+  await errHandler(
+    { agent: poolAgent, turn: 220, provider: 'p',
+      failure: { code: 'QUOTA_EXCEEDED', message: 'modelscope: 所有账号对该模型均受限（modelscope-c0b0393c(rate_limit)）' } },
+    () => Promise.resolve(undefined),
+  )
+  poolAgent.status = 'idle'
+  const poolStatus = (await api('GET', '/status')).body
+  const poolEntry = (poolStatus.temporaryFailures || []).find(e => e.provider === 'p' && e.model === 'm2')
+  ok('㊾ 只说「所有账号均受限」、不带解禁时刻，也记成临时失败而不是当日失败',
+    !poolStatus.failed.some(f => f.provider === 'p' && f.model === 'm2') && !!poolEntry,
+    JSON.stringify({ failed: poolStatus.failed.filter(f => f.model === 'm2'), temp: poolStatus.temporaryFailures }))
+  ok('㊾ 没有解禁时刻时用普通限流的保守退避（不套 24 小时上限）',
+    !!poolEntry && poolEntry.until - poolEntry.at <= 60 * 60_000 + 5_000,
+    poolEntry && `wait=${Math.round((poolEntry.until - poolEntry.at) / 1000)}s`)
+  ok('㊾ 临时失败期间照样换到组内其它模型',
+    (await runPreStep('pool-1')) === 'm1')
+  await api('POST', '/failed/reset', {})
+}
+
+// ── ㊾ 升级迁移：历史当日失败里「其实是限流」的那几条当场改判 ──────────────────
+//
+// 判据修好之后新失败不会再记错，但**已经落盘**的当日失败仍会挡住模型一整天。升级当场
+// 就该把它们转成临时失败并写回 failed.json；真额度耗尽（余额不足）与请求被拒原样保留。
+{
+  const bjDay = (shiftMs) => new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(Date.now() - shiftMs))
+  // 日界线是北京时间 8:00：当天的键 = 把时刻往回拨 8 小时后取日期。
+  const today = bjDay(8 * 60 * 60_000)
+  const failedPath = join(dir, 'failed.json')
+  writeFileSync(failedPath, JSON.stringify([
+    { key: 'p/mig-tmp', day: today, count: 3, provider: 'p', model: 'mig-tmp',
+      code: 'QUOTA_EXCEEDED',
+      reason: 'Qoder (中国版)：模型 dfmodel 的可用账号均在限流中，最近一个将于 2099/1/1 00:00:00 解禁。'
+        + '可改用其它 provider / 模型，或等待解禁后再试（无需重新登录）。', at: Date.now() - 60_000 },
+    { key: 'p/mig-pool', day: today, count: 1, provider: 'p', model: 'mig-pool',
+      code: 'QUOTA_EXCEEDED', reason: 'modelscope: 所有账号对该模型均受限（x(rate_limit)）', at: Date.now() - 30_000 },
+    { key: 'p/mig-real', day: today, count: 2, provider: 'p', model: 'mig-real',
+      code: 'QUOTA_EXCEEDED', reason: 'minimax: HTTP 402 — insufficient_balance_error', at: Date.now() - 10_000 },
+  ]), 'utf8')
+  await api('POST', '/groups', { id: 'gmig2', name: 'GMIG2', models: [
+    { provider: 'p', model: 'mig-tmp', priority: 1 },
+    { provider: 'p', model: 'mig-pool', priority: 2 },
+    { provider: 'p', model: 'mig-real', priority: 3 },
+  ] })
+  // 重新挂一次插件＝升级后首次启动：迁移就发生在这一步。
+  const remount = () => {
+    const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+    let handler = null
+    c.get = baseGet
+    c.on = ctx.on
+    c.inject = (_n, cb) => cb({
+      webServer: { register(spec) { handler = spec.handler; return () => {} } },
+      effect() {}, interval() { return () => {} },
+    })
+    applyTwice(c, { dataDir: dir })
+    return handler
+  }
+  const readStatusWith = async (handler) => {
+    const res = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+    const req = new EventEmitter()
+    req.method = 'GET'; req.url = '/api/model-failover/status'
+    handler(req, res)
+    req.emit('end')
+    await new Promise(r => setTimeout(r, 30))
+    return JSON.parse(res.body || '{}')
+  }
+  const migHandler = remount()
+  const afterMig = await readStatusWith(migHandler)
+  const tempKeys = (afterMig.temporaryFailures || []).map(e => e.model)
+  const failedKeys = (afterMig.failed || []).map(f => f.model)
+  ok('㊾ 历史限流类当日失败在启动时改判为临时失败（两种话术都认）',
+    tempKeys.includes('mig-tmp') && tempKeys.includes('mig-pool') && !failedKeys.includes('mig-tmp') && !failedKeys.includes('mig-pool'),
+    JSON.stringify({ temp: tempKeys, failed: failedKeys }))
+  ok('㊾ 真额度耗尽（余额不足）不被迁移，仍留在当日失败里',
+    failedKeys.includes('mig-real') && !tempKeys.includes('mig-real'),
+    JSON.stringify({ temp: tempKeys, failed: failedKeys }))
+  ok('㊾ 迁移结果写回 failed.json（下次启动没有可迁的，幂等）', (() => {
+    const saved = JSON.parse(readFileSync(failedPath, 'utf8'))
+    return saved.length === 1 && saved[0].model === 'mig-real'
+  })(), JSON.stringify(JSON.parse(readFileSync(failedPath, 'utf8')).map(f => f.model)))
+  // 迁移过的条目已经从 failed.json 里删掉，再启动一次没有可迁的——临时失败表是内存态，
+  // 重启后本来就从空开始；这里要钉的是「不会重复迁移、也不会把删掉的条目又读回来」。
+  const again = await readStatusWith(remount())
+  ok('㊾ 再启动一次没有可迁的（迁移幂等，不会重复累加）',
+    (again.temporaryFailures || []).length === 0
+    && (again.failed || []).map(f => f.model).join() === 'mig-real',
+    JSON.stringify({ temp: (again.temporaryFailures || []).map(e => e.model), failed: (again.failed || []).map(f => f.model) }))
+  await api('DELETE', '/groups/gmig2')
+  await api('POST', '/failed/reset', {})
+  writeFileSync(failedPath, '[]', 'utf8')
 }
 
 const failed = checks.filter(c => !c.pass).length
