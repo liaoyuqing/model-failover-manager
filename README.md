@@ -617,6 +617,8 @@ token 列的排序键跟大字是同一个数（区间内总量），不按历�
 
 顶部有日期筛选：两个 `YYYY-MM-DD` 输入框 +「今天」「近 7 天」「全部」快捷项，按北京时间整天、两端包含。**默认区间是今天**：打开看板要回答的是「这会儿跑得怎么样」，累计几个月的数据会把当天的状况摊平（尤其是 token 与成功率）。想看全部点「全部」，清掉筛选即回到不限区间。「已筛选」的灰字只在离开默认视角时出现，默认状态下不提示。筛选在宿主侧做：成功率、分位数、token 合计都要按所选区间算，不能先在界面里取一段缓冲再汇总。
 
+筛选条右侧常驻一个**区间总 token** 块：把当前筛选区间内**所有模型**的 token 用量加总，口径与每行 token 大字完全一致（输入 + 输出 + 缓存命中 + 缓存写入），所以「表里每行的大字加起来」就等于这个数；鼠标悬停可看区间内输入 / 缓存命中 / 缓存写入 / 输出的拆分，以及有几个模型报了用量。它跟着日期筛选走——换一天、切到近 7 天或「全部」，这个数立即重算。一个报了 `usage` 的样本都没有时整块不显示，不显示成 0（0 会被读成「这个区间确实没用」，而实际是没记）。一行按「渠道 + 模型」去重，同一份样本只出一行，所以加总不会把同一批调用算两次。
+
 采样**不设条数上限**：每个模型保留启动以来的全部调用样本。条数上限会把「所选区间」偷换成「最近 N 条」——筛选早一点的日期、或模型一天里跑上万次，成功率和 token 合计就只是最后一段的和。单条样本只有几十字节，按条数砍掉的是用户要看的历史。
 
 样本会落盘到 `dataDir/metrics.json`（全量样本，写盘防抖 1.5 秒、卸载时强制刷新），所以看板数据跨重启保留。老样本缺 token 字段时按「无数据」处理，不补 0。
@@ -924,6 +926,15 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   dashboard does not describe its own starting state as something you chose. Filtering runs in the
   host so that success rate, percentiles, and token totals are all computed over the range you
   picked.
+
+  To the right of the filter sits a permanent **range token total**: the usage of every model in the
+  current range, summed on exactly the same basis as each row's large number (input plus cache hits
+  plus cache writes plus output), so the rows add up to it. Its tooltip breaks the total into input /
+  cache hits / cache writes / output and states how many models reported usage. It follows the filter —
+  switching the day, last 7 days, or "clear" recomputes it on the spot. With no sample that reported
+  `usage` the block disappears rather than showing 0, which would read as "the range used nothing"
+  instead of "nothing was recorded". Rows are deduplicated per provider + model, so the sum never
+  counts one call twice.
 - Samples have **no count cap**: every model keeps every call it has seen since the plugin started.
   A cap would quietly redefine the statistics as "the latest N" — a range that starts earlier, or a
   model busy enough to pass the cap in a day, would report only the tail of what was asked for.

@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
     var API = '/api/model-failover'
     // dsh-llm-error-retry 的界面与配置 API 都挂在这个前缀上（同源，相对路径即可）。
     var RETRY_UI = '/llm-error-retry'
-    var VERSION = 'v33'
+    var VERSION = 'v34'
 
     /* ------------------------------------------------------------ styles -- */
     // 只用 ui-theme 已定义的 --dsw-alias-* token，不写硬编码兜底色：
@@ -333,10 +333,25 @@ window.__ModuleLoader__.load({
         fontSize: '11px', lineHeight: '1.6', color: 'var(--dsw-alias-label-tertiary)',
         padding: '0 2px 8px',
       },
-      /** 日期筛选条：日期输入 + 快捷区间 */
+      /** 日期筛选条：日期输入 + 快捷区间 + 区间合计 */
       metricsFilter: {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
         padding: '0 2px 8px',
+      },
+      /** 筛选条右侧的区间合计：标签 + 大数，与日期筛选同屏，跟着筛选走 */
+      metricsRangeTotal: {
+        display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0,
+        marginLeft: 'auto', padding: '2px 9px',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        borderRadius: 'var(--dsw-radius-sm)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+      },
+      metricsRangeTotalLabel: {
+        fontSize: '11px', opacity: .6, flexShrink: 0,
+      },
+      metricsRangeTotalNum: {
+        fontVariantNumeric: 'tabular-nums', fontSize: '13px', fontWeight: 600,
+        letterSpacing: '-.2px', color: 'var(--dsw-alias-label-primary)',
       },
       /** 操作条：分组选择 + 起始优先级 + 重设按钮 + 一键测速（表格正上方） */
       metricsActions: {
@@ -658,12 +673,13 @@ window.__ModuleLoader__.load({
     function fmtInflight(inflight, limit) {
       return String(inflight) + (limit === null ? '（不限）' : '/' + String(limit))
     }
-    /** 压缩计数写法：1234 → 1.2K，1234567 → 1.2M；保留一位小数，够看板比对用量 */
+    /** 压缩计数写法：1234 → 1.2K，1234567 → 1.2M，1234567890 → 1.2B；保留一位小数，够看板比对用量 */
     function fmtTokens(v) {
       if (!isNum(v)) return '—'
       if (v < 1000) return String(Math.round(v))
       if (v < 1e6) return (Math.round(v / 100) / 10).toFixed(1) + 'K'
-      return (Math.round(v / 1e5) / 10).toFixed(1) + 'M'
+      if (v < 1e9) return (Math.round(v / 1e5) / 10).toFixed(1) + 'M'
+      return (Math.round(v / 1e8) / 10).toFixed(1) + 'B'
     }
     /**
      * 成功率：ok / samples 的百分比。保留一位小数，但 100% 与 0% 不加小数——
@@ -2231,6 +2247,39 @@ window.__ModuleLoader__.load({
         return (hasIn ? inT : 0) + (hasOut ? outT : 0) + (hasCache ? crT : 0) + (hasCache ? cwT : 0)
       }
 
+      /**
+       * 当前筛选区间内所有模型的 token 合计（输入 + 输出 + 缓存命中 + 缓存写入）。
+       *
+       * 与每行 token 大字共用 rangeTokensOf，口径一致，所以「表里每行加起来」等于这个数。
+       * 一行按「渠道 + 模型」去重、同一份样本只有一行，加总不会把同一批样本算两次。
+       * 一个报了 usage 的样本都没有时返回 null（不是 0）：0 会被读成「这个区间确实没用」。
+       */
+      function rangeTokensTotal(rows) {
+        var counted = 0
+        var totalIn = 0
+        var totalCacheRead = 0
+        var totalCacheWrite = 0
+        var totalOut = 0
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i]
+          if (!(r.tokenSamples > 0)) continue
+          counted++
+          totalIn += isNum(r.inTokens) ? r.inTokens : 0
+          totalCacheRead += isNum(r.cacheReadTokens) ? r.cacheReadTokens : 0
+          totalCacheWrite += isNum(r.cacheWriteTokens) ? r.cacheWriteTokens : 0
+          totalOut += isNum(r.outTokens) ? r.outTokens : 0
+        }
+        if (counted === 0) return null
+        return {
+          total: totalIn + totalCacheRead + totalCacheWrite + totalOut,
+          in: totalIn,
+          cacheRead: totalCacheRead,
+          cacheWrite: totalCacheWrite,
+          out: totalOut,
+          rows: counted,
+        }
+      }
+
       /** 某行历史输入里命中缓存的比例（0~1），null = 不知道 / 没有输入量 */
       function lifetimeCacheHitRatioOf(r) {
         var inT = isNum(r.lifetimeInTokens) ? r.lifetimeInTokens : r.inTokens
@@ -2293,6 +2342,8 @@ window.__ModuleLoader__.load({
         var today = beijingToday()
         var rangeFiltered = !!(range.since || range.until)
           && !(range.since === today && range.until === today)
+        // 区间合计：把各行「区间内用量」加总，与每行 token 大字同口径，改日期即跟着变。
+        var rangeTotals = rangeTokensTotal(rows)
 
         // ---- 「按当前排序重设优先级」与「一键测速」共用的一份目标清单 ----
         //
@@ -2627,7 +2678,21 @@ window.__ModuleLoader__.load({
             // 默认区间就是今天，此时不必再提示「已筛选」——它只在用户真的离开
             // 默认视角（换了日期或点了全部）时才有信息量。
             rangeFiltered && e('span', { style: { fontSize: '11px', opacity: .5 } },
-              '已筛选，结果不含区间外的样本')),
+              '已筛选，结果不含区间外的样本'),
+            // 区间合计：与每行 token 大字同一口径，跟着日期筛选走；区间内一条报了
+            // usage 的样本都没有时整块不显示，不拿 0 冒充「这个区间确实没用」。
+            rangeTotals && e('span', {
+              style: S.metricsRangeTotal,
+              title: '所选区间内所有模型的 token 合计（与每行大字同口径：输入 + 输出，含缓存命中 / 缓存写入）\n'
+                + '区间输入 ' + fmtTokens(rangeTotals.in)
+                + ' / 缓存命中 ' + fmtTokens(rangeTotals.cacheRead)
+                + ' / 缓存写入 ' + fmtTokens(rangeTotals.cacheWrite)
+                + ' / 输出 ' + fmtTokens(rangeTotals.out)
+                + '\n共 ' + rangeTotals.rows + ' 个模型报了用量',
+            },
+              e('span', { style: S.metricsRangeTotalLabel }, '区间总 token'),
+              e('span', { style: S.metricsRangeTotalNum }, fmtTokens(rangeTotals.total))),
+          ),
           // 口径说明默认收起：表头已经写着列名，说明只在真要抠口径时展开，
           // 否则它占掉的两三行正好是表格最需要的空间
           e('button', {
@@ -2642,6 +2707,7 @@ window.__ModuleLoader__.load({
             + '首字 = 请求发出到第一个输出增量的时间；速度 = 输出 token / 生成耗时（大字是区间中位数 P50，'
             + '小字是该模型活跃并发区间内的合计速度——这批在跑请求从最早开始产出的那一刻算到现在，总输出字符 ÷ 4 ÷ 区间秒数）；'
             + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用）；'
+            + '筛选条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
             + '并发 = 正在进行的请求 / 生效上限（模型自己的上限直接在「并发」列改，按模型持久化、对所有分组统一生效；'
             + '没单独设上限的模型跟随标题栏的「默认并发」，那里改一次就全表生效；达到上限时立刻换组内其它模型，不排队）。'),
           metricsHelp && e('div', { style: S.metricsNote },
