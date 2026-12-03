@@ -146,7 +146,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v143' // 一组闸门可含多个时段，并可按组选「仅此时段可路由」或「时段内禁用」
+const HOST_VERSION = 'v144' // 并发占位改为按会话：本轮跑完（回到 idle）才还格，跑工具的间隙不被别的会话抢占
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -1301,9 +1301,14 @@ export function apply(ctx, config = {}) {
   // ② 数据看板要能看首字延迟和 token 输出速度。
   //
   // 并发闸门挂在 `llm/stream`（waterfall，宿主每次模型调用都会经过）：
-  // 进流前占一个槽，流出完/出错释放。占不到槽时**立刻**把这次调用判成 CAPACITY_TIMEOUT，
-  // 交给失败路径临时换到组内其它模型：闸门自己改不了 provider/model（selection 在
-  // pre-step 已冻结），报错是它唯一能推动切换的动作。
+  // 占位按**会话**算，不按单条流算：会话从进入 running 就占住它这一轮的模型，
+  // 直到这一轮结束回到 idle 才释放。会话在两步之间跑工具、等子代理、等用户回话时，
+  // `llm/stream` 上并没有流，但那一格仍然属于它——否则它一喘息，别的会话就会挤进来，
+  // 等它回来时发现自己被「并发已满」赶到了备用模型上。
+  //
+  // 占不到位时**立刻**把这次调用判成 CAPACITY_TIMEOUT，交给失败路径临时换到组内其它
+  // 模型：闸门自己改不了 provider/model（selection 在 pre-step 已冻结），报错是它唯一
+  // 能推动切换的动作。整组都满、一个可换目标都没有时才转为等槽位。
   //
   // 速度采样同样在 `llm/stream` 里做，但只用流上的时间戳与事件算：
   //  · 首字延迟（TTFT）= 第一个 text/reasoning/tool-call delta 到达的时刻 - 请求发出时刻
@@ -1322,8 +1327,28 @@ export function apply(ctx, config = {}) {
    */
   const speedTestCallOptions = new WeakSet()
 
-  /** provider/model -> 正在占用中的并发数 */
+  /**
+   * provider/model -> 正在占用中的并发数。
+   *
+   * 计数单位是**占位**，不是「正在跑的流」：一个 running 会话算一格（见
+   * {@link holdSessionSlot}），不经会话的逐次请求（测速、局域网转发、摘要这类辅助
+   * 调用）各算一格（见 {@link acquireSlot}）。看板上的「当前进行中」问的就是这个数。
+   */
   const inflightByModel = new Map()
+
+  /**
+   * sessionId -> 这个会话此刻占住的那一格。
+   *
+   * 为什么要按会话占位：一次模型调用结束不等于这一轮结束。会话在两步之间跑工具、
+   * 等子代理、等用户回话时，`llm/stream` 上一条流都没有，那一格如果跟着流一起还回去，
+   * 别的会话就会在这段间隙里把它抢走；等它回来发下一步，闸门只看到「并发已满」，
+   * 于是把它换到一个本来不需要的备用模型上——这才是「跑工具时被别的会话抢占」。
+   *
+   * 所以占位从该会话这一轮的第一笔请求开始，一直留到它回到 idle（或会话消失）。
+   * 同一轮里的第二步、第三步是**重入**：同一个 key 不再重复计数，也不会被判满。
+   */
+  const sessionHolds = new Map()
+
   /** 等槽位释放的订阅者（只有「整组都满」那条路会用到），按 provider/model 分组保证 FIFO */
   const waitingByModel = new Map()
 
@@ -1359,7 +1384,56 @@ export function apply(ctx, config = {}) {
   const CAPACITY_TIMEOUT_CODE = 'CAPACITY_TIMEOUT'
 
   /**
-   * 占用一个并发槽；满了**立刻**失败，不排队。
+   * 占一格并发，返回释放函数。
+   *
+   * @param {string} key - `provider/model`。
+   * @returns {() => void} 释放函数；重复调用安全，并会唤醒一个等槽位的人。
+   */
+  function takeOccupancy(key) {
+    inflightByModel.set(key, (inflightByModel.get(key) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const now = (inflightByModel.get(key) ?? 1) - 1
+      if (now <= 0) inflightByModel.delete(key)
+      else inflightByModel.set(key, now)
+      wakeOneWaiter(key)
+    }
+  }
+
+  /**
+   * 唤醒一个等槽位的人（只有「整组都满」那条路会挂在这里）。
+   *
+   * 唤醒只告诉他「有人释放了」，槽位可能立刻被别的请求抢走，所以他要自己再看一次。
+   *
+   * @param {string} key - `provider/model`。
+   * @returns {void}
+   */
+  function wakeOneWaiter(key) {
+    const waiters = waitingByModel.get(key)
+    if (waiters === undefined || waiters.length === 0) return
+    const next = waiters.shift()
+    if (waiters.length === 0) waitingByModel.delete(key)
+    next()
+  }
+
+  /**
+   * 该路由此刻被占了几格。
+   *
+   * @param {string} key - `provider/model`。
+   * @param {string} [exceptSessionId] - 不计入的会话：它自己那一格不该挡住它自己。
+   * @returns {number} 占用格数。
+   */
+  function occupiedOf(key, exceptSessionId) {
+    const total = inflightByModel.get(key) ?? 0
+    if (exceptSessionId === undefined) return total
+    const held = sessionHolds.get(exceptSessionId)
+    return held !== undefined && held.key === key ? Math.max(0, total - 1) : total
+  }
+
+  /**
+   * 占一格并发；满了**立刻**失败，不排队。
    *
    * 为什么不在闸门里等：闸门挂在 `llm/stream`，那里改不了 provider/model（selection 在
    * pre-step 已冻结），闸门唯一能推动切换的动作就是把这次调用判成失败，让宿主走
@@ -1373,50 +1447,131 @@ export function apply(ctx, config = {}) {
    * 不决定要不要统计。看板要给「没配上限」的模型显示当前并发数，靠的就是这条计数。
    *
    * @param {string} key - `provider/model`。
-   * @param {number} limit - 上限，0 = 不限（永远占得到，但仍占槽计数）。
+   * @param {number} limit - 上限，0 = 不限（永远占得到，但仍占一格计数）。
    * @param {boolean} [force] - 满了也占（只给测速用，见 speedTestCallOptions）；
    *   这次调用会照常计数，只是不判失败，因此上限可能短暂被超出。
+   * @param {string} [exceptSessionId] - 不计入的会话（它自己已经占着这一格）。
    * @returns {() => void} 释放函数；重复调用安全。
    * @throws 槽位已满时抛 `{ code: CAPACITY_TIMEOUT_CODE }`。
    */
-  function acquireSlot(key, limit, force) {
-    /**
-     * 占一个槽位，返回释放函数。
-     *
-     * 占与释放是配对的，所以两条路径（有上限、无上限）共用这里：上限只决定
-     * 「满了怎么办」（判失败还是直接放行），不决定「要不要计数」。
-     *
-     * @returns {() => void} 释放函数；重复调用安全。
-     */
-    const takeSlot = () => {
-      inflightByModel.set(key, (inflightByModel.get(key) ?? 0) + 1)
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        const now = (inflightByModel.get(key) ?? 1) - 1
-        if (now <= 0) inflightByModel.delete(key)
-        else inflightByModel.set(key, now)
-        // 唤醒一个等槽位的人（只有「整组都满」那条路会挂在这里）。唤醒只告诉他
-        // 「有人释放了」，槽位可能立刻被别的请求抢走，所以他要自己再看一次。
-        const waiters = waitingByModel.get(key)
-        if (waiters !== undefined && waiters.length > 0) {
-          const next = waiters.shift()
-          if (waiters.length === 0) waitingByModel.delete(key)
-          next()
-        }
-      }
-    }
-    // 不限上限（limit=0）：照常计数，也不占槽就放行。计数与上限是两件事——
-    // 看板的「当前并发」问的是「此刻几个请求正在跑」，没配上限的模型一样在跑，
-    // 提前返回空释放会让这些行永远显示 0（用户以为链路没在用）。
-    if (limit <= 0) return takeSlot()
-    const inflight = inflightByModel.get(key) ?? 0
-    if (inflight < limit || force === true) return takeSlot()
-    // 满了：不占槽、不入队，直接把这次调用判成失败，让分组路由换组内其它模型。
+  function acquireSlot(key, limit, force, exceptSessionId) {
+    // 不限上限（limit=0）：照常计数。计数与上限是两件事——看板的「当前进行中」问的是
+    // 「此刻有几格被占着」，没配上限的模型一样在占，提前返回空释放会让这些行永远显示 0。
+    if (limit <= 0) return takeOccupancy(key)
+    const inflight = occupiedOf(key, exceptSessionId)
+    if (inflight < limit || force === true) return takeOccupancy(key)
+    // 满了：不占格、不入队，直接把这次调用判成失败，让分组路由换组内其它模型。
     const err = new Error(`${key} 的并发已满（${inflight}/${limit}），立刻换组内其它模型`)
     err.code = CAPACITY_TIMEOUT_CODE
     throw err
+  }
+
+  /**
+   * 让会话占住这条路由的那一格（本轮第一笔请求时调用）。
+   *
+   * 会话原来占的是别的 key（上一轮换了模型，或本轮换了模型）时，新的一格占稳之后
+   * 才还掉旧的：占不到就让这次调用按「并发已满」失败，由路由把这个会话换到别处去。
+   *
+   * @param {string} sessionId - 会话 id。
+   * @param {string} key - 该会话这一轮要占的 `provider/model`。
+   * @param {{provider: string, model: string}} route - 记账用的路由身份，只进日志。
+   * @param {number} limit - 上限，0 = 不限。
+   * @returns {void}
+   * @throws 槽位已满时抛 `{ code: CAPACITY_TIMEOUT_CODE }`。
+   */
+  function holdSessionSlot(sessionId, key, route, limit) {
+    const previous = sessionHolds.get(sessionId)
+    if (previous !== undefined && previous.key === key) return
+    const release = acquireSlot(key, limit, false, sessionId)
+    sessionHolds.set(sessionId, { key, provider: route.provider, model: route.model, since: Date.now(), release })
+    if (previous !== undefined) previous.release()
+  }
+
+  /**
+   * 还掉一个会话的占位。
+   *
+   * @param {string} sessionId - 会话 id。
+   * @param {string} [why] - 释放原因，只进日志。
+   * @returns {boolean} 确实还掉了一格则为 true。
+   */
+  function releaseSessionHold(sessionId, why) {
+    const held = sessionHolds.get(sessionId)
+    if (held === undefined) return false
+    sessionHolds.delete(sessionId)
+    held.release()
+    if (why !== undefined) ctx.logger.info(`[model-failover] 会话 ${sessionId} 释放 ${held.provider}/${held.model} 的并发占位（${why}）`)
+    return true
+  }
+
+  /**
+   * 丢掉「会话已经不在跑」的占位。
+   *
+   * 正常释放走 `agent/status` 的 idle 边沿与 `agent/disposed`。但驱动器在异常分支上
+   * 未必回到 idle，插件也可能在会话运行中途被卸载重载；占位一旦漏掉，那个模型的这一格
+   * 就再也空不出来。所以每次取用前都对一遍「这个会话还活着、并且还在 running 吗」。
+   *
+   * 读不到 agents 服务、或 agent 没有报出运行态时**不动**任何占位：那都是「读不到」，
+   * 不是「已经空闲」。宁可留一个待回收的格子，也不能误放掉正在跑的会话的那一格。
+   *
+   * @returns {void}
+   */
+  function reapStaleHolds() {
+    if (sessionHolds.size === 0) return
+    let agentsService
+    try { agentsService = ctx.get('agents') } catch { return }
+    if (!agentsService || typeof agentsService.get !== 'function') return
+    for (const sessionId of [...sessionHolds.keys()]) {
+      let agent
+      try { agent = agentsService.get(sessionId) } catch { continue }
+      if (agent === null || agent === undefined) {
+        releaseSessionHold(sessionId, '会话已不在注册表')
+        continue
+      }
+      if (typeof agent.status !== 'string' || agent.status === 'running') continue
+      releaseSessionHold(sessionId, '会话已空闲')
+    }
+  }
+
+  /**
+   * 这次调用算不算**会话自己这一轮**的请求（决定按会话占位还是各占一格）。
+   *
+   * 宿主的约定是「普通对话请求不带 purpose，辅助调用带」（见 GenerateOptions.purpose），
+   * 摘要、标题、测速、局域网转发都属于后者：它们绝不能去动会话本轮的占位——那会让
+   * 会话在跑工具期间丢掉原本属于自己的那一格。
+   *
+   * @param {{sessionId?: unknown, purpose?: unknown}} options - 本次调用参数。
+   * @returns {string|null} 会话 id；不属于会话本轮请求时为 null。
+   */
+  function turnSessionIdOf(options) {
+    if (options?.purpose !== undefined) return null
+    return callerSessionIdOf(options)
+  }
+
+  /**
+   * 这次调用是哪个会话发起的（不看 purpose）；无会话的调用（测速、局域网转发）为 null。
+   *
+   * @param {{sessionId?: unknown}} options - 本次调用参数。
+   * @returns {string|null} 会话 id；不从会话发起时为 null。
+   */
+  function callerSessionIdOf(options) {
+    const raw = options?.sessionId
+    return typeof raw === 'string' && raw !== '' ? raw : null
+  }
+
+  /**
+   * 这次辅助调用能不能**搭**在该会话已有的占位上（不再另占一格）。
+   *
+   * 摘要、标题这类调用确实属于某个会话，并且绝大多数就打在会话自己当前的模型上。
+   * 若让它们各占一格，配了 `limit: 1` 的模型上会话一跑起来就没法压缩——闸门只会
+   * 看到「并发已满」。所以同会话、同路由的辅助调用直接透传；打在别的路由上才另占一格。
+   *
+   * @param {string} sessionId - 发起该调用的会话。
+   * @param {string} key - 本次要用的 `provider/model`。
+   * @returns {boolean} 可以搭现有占位时为 true。
+   */
+  function ridesOnSessionHold(sessionId, key) {
+    const held = sessionHolds.get(sessionId)
+    return held !== undefined && held.key === key
   }
 
   /**
@@ -1427,13 +1582,15 @@ export function apply(ctx, config = {}) {
    *
    * @param {string} provider - provider id。
    * @param {string} model - model id。
+   * @param {string} [exceptSessionId] - 不计入的会话：它自己那一格不算「被占」。
    * @returns {boolean} 现在就能占到槽位则为 true。
    */
-  function hasFreeSlot(provider, model) {
+  function hasFreeSlot(provider, model, exceptSessionId) {
+    reapStaleHolds()
     if (capacityCooldownOf(provider, model) !== null) return false
     const limit = concurrencyLimitOf(provider, model)
     if (limit <= 0) return true
-    return (inflightByModel.get(routeKeyOf(inflightByModel, provider, model)) ?? 0) < limit
+    return occupiedOf(routeKeyOf(inflightByModel, provider, model), exceptSessionId) < limit
   }
 
   /**
@@ -1445,11 +1602,12 @@ export function apply(ctx, config = {}) {
    * @param {string} key - `provider/model`。
    * @param {number} limit - 该模型的上限；0 = 不限（永远有空位）。
    * @param {number} timeoutMs - 最多等多久；0 = 无限等。
+   * @param {string} [exceptSessionId] - 不计入的会话：它自己那一格不算「被占」。
    * @returns {Promise<boolean>} true = 现在就有空位或等到了；false = 超时。
    */
-  async function awaitSlotFree(key, limit, timeoutMs) {
+  async function awaitSlotFree(key, limit, timeoutMs, exceptSessionId) {
     if (limit <= 0) return true
-    if ((inflightByModel.get(key) ?? 0) < limit) return true
+    if (occupiedOf(key, exceptSessionId) < limit) return true
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null
     for (;;) {
       const remaining = deadline === null ? null : deadline - Date.now()
@@ -1478,7 +1636,7 @@ export function apply(ctx, config = {}) {
       })
       if (!woken) return false
       // 唤醒只说明有人释放了，槽位可能已被同组别的请求抢走，所以要重新看一次。
-      if ((inflightByModel.get(key) ?? 0) < limit) return true
+      if (occupiedOf(key, exceptSessionId) < limit) return true
     }
   }
 
@@ -2256,6 +2414,12 @@ export function apply(ctx, config = {}) {
    * 按「临时换到组内其它模型」接手。这是 llm/stream 里唯一能推动切换的方式：
    * selection 在 pre-step 已经冻结，闸门自己改不了 provider/model。
    *
+   * 占位分三种，按这次调用是谁发的（见 {@link turnSessionIdOf}）：
+   *  · 会话本轮自己的请求 → 占位**不随流结束释放**，一直留到该会话回到 idle
+   *    （见 {@link holdSessionSlot}）。同一轮的第二、三步是重入，不重复计数；
+   *  · 该会话的辅助调用（摘要/标题）打在同一条路由上 → 搭现成的那一格（见 ridesOnSessionHold）；
+   *  · 其余无会话或打到别的路由上的调用（测速、局域网转发…）→ 各占一格，流结束即还。
+   *
    * @param {import('@deepseek-ai/dsh-llm').GenerateOptions} options - 本次调用参数。
    * @param {() => AsyncIterable<any>} next - 下游适配器的流。
    * @returns {AsyncIterable<any>} 原样透传的 chunk 流。
@@ -2271,10 +2435,17 @@ export function apply(ctx, config = {}) {
     const limit = concurrencyLimitOf(provider, model)
     // 测速的最小请求：满了也放行（照常计数、照常记样本），见 speedTestCallOptions
     const probe = speedTestCallOptions.has(options)
+    // 会话本轮请求：占位挂到会话上，不随这条流结束还回去。
+    const sessionId = turnSessionIdOf(options)
+    // 辅助调用（摘要/标题…）打在本会话已占住的那条路由上时搭现成的格子，不再另占。
+    const caller = sessionId === null ? callerSessionIdOf(options) : null
+    const rides = caller !== null && !probe && ridesOnSessionHold(caller, key)
     const startedAt = Date.now()
-    let release
+    let release = null
     try {
-      release = acquireSlot(key, limit, probe)
+      // 会话本轮请求按会话占位（重入，同一轮里第二、三步不再计数）；其余各占一格。
+      if (sessionId !== null) holdSessionSlot(sessionId, key, { provider, model }, limit)
+      else if (!rides) release = acquireSlot(key, limit, probe)
     } catch (err) {
       // 到这里只可能是「槽位已满」：不占槽、不生成，记一次失败样本，再把这次调用判成
       // CAPACITY_TIMEOUT——宿主会走 agent/request-error，本插件在那里换模型。
@@ -2332,7 +2503,9 @@ export function apply(ctx, config = {}) {
         yield chunk
       }
     } finally {
-      release()
+      // 只有「各占一格」的调用在这里还；会话本轮的占位由 agent/status 的 idle 边沿
+      // 与 agent/disposed 释放——它要一直留到这一轮真正结束（见 holdSessionSlot）。
+      release?.()
       // 从在跑清单里摘掉：实时速度问的是「此刻」，这条流已经不在此刻了。
       // 不管正常结束、失败还是取消都摘——否则调用方能一直看到一个不动的数。
       const liveList = liveRequests.get(key)
@@ -2488,9 +2661,13 @@ export function apply(ctx, config = {}) {
    * 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
    *
    * @param {Array<{provider: string, model: string, effort?: string}>} models - 已排好序的候选条目。
+   * @param {string} [sessionId] - 正在挑选的会话：它自己占着的那一格不算「已被占」，
+   *   否则一个 `limit: 1` 的模型会因为「这个会话自己在用」而被自己排除掉。
    * @returns {{provider: string, model: string, effort?: string}|null} 选中的候选。
    */
-  function pickCandidate(models) {
+  function pickCandidate(models, sessionId) {
+    // 挑选前先补收漏掉的占位：会话异常退出、没走过 idle 边沿时，它那一格若不复核就永远「满」。
+    reapStaleHolds()
     let fallback = null
     // 并发已满的候选只在没有任何空闲候选时才用：它不像失败/禁用那样「不可用」，
     // 只是要排队，所以留作兜底而不是直接排除（否则全组都满时会误报无可用模型）。
@@ -2507,7 +2684,7 @@ export function apply(ctx, config = {}) {
         continue
       }
       const limit = concurrencyLimitOf(m.provider, m.model)
-      if (limit > 0 && (inflightByModel.get(key) ?? 0) >= limit) {
+      if (limit > 0 && occupiedOf(key, sessionId) >= limit) {
         if (busyFallback === null) busyFallback = candidateOf(m)
         continue
       }
@@ -2607,8 +2784,8 @@ export function apply(ctx, config = {}) {
   }
 
   /** 组内第一个可路由模型（未失败、在窗内、未过期；优先压缩代理看得见的） */
-  function firstAvailableInGroup(groupId) {
-    return pickCandidate(sortedModels(groupId))
+  function firstAvailableInGroup(groupId, sessionId) {
+    return pickCandidate(sortedModels(groupId), sessionId)
   }
 
   /** 组内该 provider/model 的条目；不在组内或组不存在时返回 null */
@@ -2648,7 +2825,7 @@ export function apply(ctx, config = {}) {
   }
 
   /** 组内除 exclude 外的下一个可路由模型（按优先级顺序；优先压缩代理看得见的） */
-  function nextInGroup(groupId, exclude, alsoSkip) {
+  function nextInGroup(groupId, exclude, alsoSkip, sessionId) {
     return pickCandidate(sortedModels(groupId).filter((m) => {
       // providerEquals：exclude 可能是注册表 id（ofm-qoder），分组里是裸 'qoder'
       if (providerEquals(m.provider, exclude.provider) && m.model === exclude.model) return false
@@ -2656,7 +2833,7 @@ export function apply(ctx, config = {}) {
       // alsoSkip 里存的是本轮因「请求被拒」跳过的路由键；条目写成裸名时要能对上那条路由。
       if (alsoSkip !== undefined && alsoSkip.has(routeKeyOf(alsoSkip, m.provider, m.model))) return false
       return true
-    }))
+    }), sessionId)
   }
 
   /**
@@ -2665,11 +2842,12 @@ export function apply(ctx, config = {}) {
    * @param {{id: string}|undefined} group - 会话绑定的启用分组；undefined 表示未绑定。
    * @param {{provider: string, model: string}} exclude - 刚失败的那个模型。
    * @param {Set<string>|undefined} alsoSkip - 本轮已因请求被拒跳过的 `provider/model`。
+   * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
    * @returns {{provider: string, model: string, effort?: string}|null} 选中的目标。
    */
-  function pickNext(group, exclude, alsoSkip) {
-    if (group !== undefined) return nextInGroup(group.id, exclude, alsoSkip)
-    const fallback = findFailover(exclude.provider, exclude.model)
+  function pickNext(group, exclude, alsoSkip, sessionId) {
+    if (group !== undefined) return nextInGroup(group.id, exclude, alsoSkip, sessionId)
+    const fallback = findFailover(exclude.provider, exclude.model, sessionId)
     if (fallback === null || alsoSkip === undefined) return fallback
     return alsoSkip.has(routeKeyOf(alsoSkip, fallback.provider, fallback.model)) ? null : fallback
   }
@@ -2684,8 +2862,12 @@ export function apply(ctx, config = {}) {
    *
    * 同一个模型可能同时属于多个分组，所以第一轮不因「某个分组挑不出候选」就收手：
    * 「第一处命中即返回」的旧行为让排在前面那个分组成了隐形上限。
+   *
+   * @param {string} currentProvider - 当前模型 provider。
+   * @param {string} currentModel - 当前模型 id。
+   * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
    */
-  function findFailover(currentProvider, currentModel) {
+  function findFailover(currentProvider, currentModel, sessionId) {
     // 三处比较都用 providerEquals：当前模型可能来自注册表（ofm-qoder），分组里是裸 id
     const isSelf = (cand) => providerEquals(cand.provider, currentProvider) && cand.model === currentModel
     const holdsCurrent = (group) => group.models.some(m => providerEquals(m.provider, currentProvider) && m.model === currentModel)
@@ -2693,12 +2875,12 @@ export function apply(ctx, config = {}) {
       if (!group.enabled || !holdsCurrent(group)) continue
       const self = group.models.find(m => providerEquals(m.provider, currentProvider) && m.model === currentModel)
       const limit = self?.priority ?? 99
-      const preferred = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand) && (cand.priority ?? 99) <= limit))
+      const preferred = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand) && (cand.priority ?? 99) <= limit), sessionId)
       if (preferred) return preferred
     }
     for (const group of groups) {
       if (!group.enabled || !holdsCurrent(group)) continue
-      const relaxed = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand)))
+      const relaxed = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand)), sessionId)
       if (relaxed) return relaxed
     }
     return null
@@ -2826,7 +3008,7 @@ export function apply(ctx, config = {}) {
     if (overrides.has(String(session.id))) return
     const agent = findAgent(ctx, session.id)
     if (!agent?.session) return
-    const pick = firstAvailableInGroup(own.groupId)
+    const pick = firstAvailableInGroup(own.groupId, String(session.id))
     if (!pick) return
     await applyActiveModel(agent, pick)
   }
@@ -2917,6 +3099,13 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // 会话消失（子代理跑完、会话被关掉）时，它可能还没走过 idle 边沿：那一格必须在这里还，
+  // 否则它占过的模型会一直空不出来，直到 reapStaleHolds 在下次读取时补上。
+  const disposeAgentGone = ctx.on('agent/disposed', ({ agent }) => {
+    if (!agent?.session) return
+    releaseSessionHold(String(agent.session.id), '会话已销毁')
+  })
+
   /* ============ 状态序列诊断（排障用，环形缓冲） ============ */
   //
   // 「会话在跑，GUI 却显示空闲」这类问题的判定点是**事件到达顺序**，而不是任一
@@ -3003,6 +3192,9 @@ export function apply(ctx, config = {}) {
     const sessionId = String(agent.session.id)
     logStatus('agent/status', sessionId, status === 'running')
     if (status === 'idle') {
+      // 这一轮结束了：会话本轮占的那一格这才还回去。不能提前到流结束——两步之间
+      // 跑工具、等子代理时没有流，但这一轮仍然在用这个模型（见 holdSessionSlot）。
+      releaseSessionHold(sessionId, '本轮结束')
       // 失败切换后等的就是这个时刻：驱动器已经收尾，followup 才会开新一轮。
       // 必须是异步投递，不能在本回调里直接 followup——理由见文件头。
       scheduleContinuation(sessionId)
@@ -3047,7 +3239,7 @@ export function apply(ctx, config = {}) {
       // 读不到当前模型（理论上只在异常路径）：路由模式交给分组，兜底模式不插手
       return
     }
-    const pick = firstAvailableInGroup(group.id)
+    const pick = firstAvailableInGroup(group.id, id)
     if (!pick) return
     const ok = await applyActiveModel(agent, pick)
     if (!ok) return
@@ -3080,8 +3272,7 @@ export function apply(ctx, config = {}) {
     if (capacityCooldownOf(prev.provider, prev.model) !== null) return
     const target = groupMember(group.id, prev.provider, prev.model)
     if (!target || !routable(target)) return
-    const limit = concurrencyLimitOf(prev.provider, prev.model)
-    if (limit > 0 && (inflightByModel.get(routeKeyOf(inflightByModel, prev.provider, prev.model)) ?? 0) >= limit) return
+    if (!hasFreeSlot(prev.provider, prev.model, id)) return
     const ok = await applyActiveModel(agent, candidateOf(target))
     if (ok) ctx.logger.info(`[model-failover] 会话 ${id} 并发已恢复，切回 ${prev.provider}/${prev.model}`)
   }
@@ -4363,7 +4554,7 @@ export function apply(ctx, config = {}) {
     const inherited = effectiveBinding(agent.session)
     const binding = inherited?.binding
     const group = binding ? groups.find(g => g.id === binding.groupId && g.enabled) : undefined
-    const target = pickNext(group, { provider, model }, rejectedNow)
+    const target = pickNext(group, { provider, model }, rejectedNow, id)
     if (!target) {
       const why = binding
         ? (group ? '分组内无其它可路由模型（全部当日失败/不在时段/已过期/本轮已因请求被拒跳过/退化类冷却中）' : '绑定的分组已停用或不存在')
@@ -4378,12 +4569,12 @@ export function apply(ctx, config = {}) {
     //
     // 这不等同于「排队」：模型自己满时闸门是立刻失败的（见 acquireSlot），只有
     // 「整组都满」这一条路才会等，因为那一刻除了等没有别的选择。
-    if (capacityFailure && !hasFreeSlot(target.provider, target.model)) {
+    if (capacityFailure && !hasFreeSlot(target.provider, target.model, id)) {
       const key = failKey(target.provider, target.model)
       const limit = concurrencyLimitOf(target.provider, target.model)
       const budget = concurrencyQueueTimeoutMs > 0 ? `${Math.round(concurrencyQueueTimeoutMs / 1000)}s` : '不限'
       ctx.logger.warn(`[model-failover] ${provider}/${model} 并发已满，组内 ${target.provider}/${target.model} 也满，等槽位释放（最多 ${budget}）`)
-      const freed = await awaitSlotFree(key, limit, concurrencyQueueTimeoutMs)
+      const freed = await awaitSlotFree(key, limit, concurrencyQueueTimeoutMs, id)
       if (disposed || !freed) {
         const why = freed ? '插件已卸载，放弃这次切换' : `组内模型全部并发已满，等 ${budget} 仍没有槽位`
         ctx.logger.warn(`[model-failover] ${provider}/${model} ${why}`)
@@ -5261,6 +5452,8 @@ export function apply(ctx, config = {}) {
     const path = url.pathname.replace(/\/+$/, '') || '/'
 
     if (path === `${API_PATH}/status` && req.method === 'GET') {
+      // 读之前先对一遍占位是否还活着：漏掉的占位只会在下一次读取时被补收。
+      reapStaleHolds()
       sendJson(res, 200, {
         groups: groups.map(g => ({
           id: g.id, name: g.name, enabled: g.enabled,
@@ -5383,6 +5576,7 @@ export function apply(ctx, config = {}) {
 
     /* ----- 数据看板：各模型的首字延迟与输出速度 ----- */
     if (path === `${API_PATH}/metrics` && req.method === 'GET') {
+      reapStaleHolds()
       // 日期筛选：`since` / `until` 为 YYYY-MM-DD（按北京时间整天，两端包含）。
       // 在北京时间上取自然日，与「当日失败」的日界线口径一致；筛选在这里做，
       // 因为缓冲区只有最近 N 条样本，界面拿不到被裁掉的更早数据。
@@ -6436,6 +6630,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     disposed = true
     disposeCreated()
+    disposeAgentGone()
     disposeStatus()
     disposeApiStatus()
     disposeLlmStream()

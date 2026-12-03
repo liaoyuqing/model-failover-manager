@@ -1431,6 +1431,80 @@ await api('POST', '/model-concurrency', { provider: 'pcx', model: 'mx2', concurr
 await api('POST', '/capacity/reset', {})
 await api('DELETE', '/groups/gcap')
 
+// ⑬d 按会话占位：会话这一轮还在跑（哪怕两条流之间有工具调用的间隙），它占的那一格
+//     不能还回去——否则间隙里别的会话会挤进来，等它回来时被「并发已满」赶到备用模型上。
+//     这一整段直接驱动 llm/stream 闸门，用 options.sessionId（普通对话请求不带 purpose）
+//     区分「会话本轮请求」与「辅助调用」。
+await api('POST', '/groups', { id: 'gsh', name: 'GSH', models: [
+  { provider: 'psh', model: 'sh', priority: 1 },
+] })
+await api('POST', '/model-concurrency', { provider: 'psh', model: 'sh', concurrency: 1 })
+const shRow = async () => (await api('GET', '/metrics')).body.rows.find(r => r.provider === 'psh' && r.model === 'sh')
+const drainStream = async (it) => { const out = []; for await (const c of it) out.push(c); return out }
+{
+  // 会话 hold-1 进入 running，发第一笔请求；流跑完后（模拟「这一步结束了，下去跑工具」）
+  // 它那一格必须**仍在**——这是整段的关键前置。
+  const hold1 = makeAgent('hold-1', {}, 'sh')
+  hold1.status = 'running'
+  agents.push(hold1)
+  const iter1 = await streamHandler({ provider: 'psh', model: 'sh', sessionId: 'hold-1', messages: [] },
+    () => fakeStream())
+  const out1 = await drainStream(iter1)
+  ok('⑬d 会话本轮请求跑完一条流（正常收尾）',
+    out1.map(c => c.type).join(',') === 'text-delta,text-delta,usage,finish', `out1=${out1.map(c => c.type).join(',')}`)
+  ok('⑬d 流结束后会话仍占着那一格（跑工具的间隙不会被抢走）',
+    (await shRow())?.inflight === 1, JSON.stringify({ inflight: (await shRow())?.inflight }))
+
+  // 另一个会话此刻挤进来：同一个 1/1 的模型必须当场 CAPACITY_TIMEOUT，且不去上游。
+  const other1 = makeAgent('other-1', {}, 'sh')
+  other1.status = 'running'
+  agents.push(other1)
+  let otherUpstream = false
+  const iterOther = await streamHandler({ provider: 'psh', model: 'sh', sessionId: 'other-1', messages: [] },
+    () => { otherUpstream = true; return fakeStream() })
+  const outOther = await drainStream(iterOther)
+  ok('⑬d 另一个会话在间隙里抢不到：当场 CAPACITY_TIMEOUT（不排队、不占着连接）',
+    outOther.length === 1 && outOther[0]?.reason?.failure?.code === 'CAPACITY_TIMEOUT' && otherUpstream === false,
+    `outOther=${JSON.stringify(outOther.map(c => c.type))} upstream=${otherUpstream}`)
+
+  // 同一个会话本轮的第二笔请求（第二步）是重入：不重复计数、也不被判满。
+  const iter1b = await streamHandler({ provider: 'psh', model: 'sh', sessionId: 'hold-1', messages: [] },
+    () => fakeStream())
+  const out1b = await drainStream(iter1b)
+  ok('⑬d 同一会话本轮第二笔请求是重入（不被自己的占位判满）',
+    out1b.map(c => c.type).join(',') === 'text-delta,text-delta,usage,finish' && (await shRow())?.inflight === 1,
+    `out1b=${out1b.map(c => c.type).join(',')} inflight=${(await shRow())?.inflight}`)
+
+  // 该会话的辅助调用（带 purpose）打在同一条路由上：搭现成的格子，不另占、也不失败。
+  const iterAux = await streamHandler({ provider: 'psh', model: 'sh', sessionId: 'hold-1', purpose: 'compaction', messages: [] },
+    () => fakeStream())
+  const outAux = await drainStream(iterAux)
+  ok('⑬d 同会话辅助调用（如压缩）搭现成占位，不被自己的格判满',
+    outAux.map(c => c.type).join(',') === 'text-delta,text-delta,usage,finish' && (await shRow())?.inflight === 1,
+    `outAux=${outAux.map(c => c.type).join(',')} inflight=${(await shRow())?.inflight}`)
+
+  // 会话回到 idle：这一轮结束，那一格才还回去。此后另一个会话就能占到了。
+  hold1.status = 'idle'
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: hold1, status: 'idle' })
+  ok('⑬d 会话回到 idle 后占位释放（归零）', (await shRow())?.inflight === 0,
+    JSON.stringify({ inflight: (await shRow())?.inflight }))
+  const iterFree = await streamHandler({ provider: 'psh', model: 'sh', sessionId: 'other-1', messages: [] },
+    () => fakeStream())
+  const outFree = await drainStream(iterFree)
+  ok('⑬d 释放后另一个会话占得到（不再被判满）',
+    outFree.map(c => c.type).join(',') === 'text-delta,text-delta,usage,finish' && (await shRow())?.inflight === 1,
+    `outFree=${outFree.map(c => c.type).join(',')} inflight=${(await shRow())?.inflight}`)
+
+  // 会话被销毁（子代理跑完、会话关掉）时即使没走 idle 边沿也要把占位还回去。
+  other1.status = 'idle'
+  for (const fn of handlers.getAll('agent/disposed')) fn({ agent: other1 })
+  ok('⑬d 会话销毁时占位一并释放（agent/disposed）', (await shRow())?.inflight === 0,
+    JSON.stringify({ inflight: (await shRow())?.inflight }))
+}
+await api('POST', '/model-concurrency', { provider: 'psh', model: 'sh', concurrency: null })
+await api('DELETE', '/groups/gsh')
+
+
 // ⑭ 数据看板：首字延迟与输出速度
 const metrics = (await api('GET', '/metrics')).body
 ok('⑭ /metrics 返回分组内模型的看板行', Array.isArray(metrics?.rows) && metrics.rows.length > 0,
