@@ -6,3 +6,5 @@ Thumbs.db
 # 热重载用的一次性宿主副本：内容与 host.mjs 相同，只是换个文件名让 ESM 重新求值
 # 只约束仓库根目录；compat/dsh-connection-compat/host.v3.mjs 是真正的运行时入口，必须入库
 /host.v*.mjs
+# mnemon 插件在插件目录里写的项目文档/热记忆（运行时状态，不入库）
+/.mnemon/

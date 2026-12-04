@@ -4299,6 +4299,189 @@ window.__ModuleLoader__.load({
         saveMsg !== '' && e('span', { style: { fontSize: '11px', opacity: .65 } }, saveMsg))
     }
 
+    /**
+     * bili 多实例池控件：开关、实例数、端口、状态目录，以及此刻的现场。
+     *
+     * 为什么改完要重建而不是热改：实例数/端口/状态目录任一变化都要换掉整棵进程树，
+     * 只有「停旧起新」能保证新参数全量生效、旧 lane 不残留（见 Host 的
+     * restartBiliPoolNow）。重建由 Host 同步完成，按钮点完靠 /status 轮询回填结果。
+     *
+     * 输入用文本 + 失焦/回车提交：这样「留空 = 跟随 cordis.yml」是合法操作，
+     * 也能避免 number 输入框把空串变成 NaN 时清掉用户正在敲的内容。
+     */
+    function BiliPoolControl(props) {
+      var pool = (props.status && props.status.biliPool) || {}
+      var eff = pool.effective || {}
+      var overrides = pool.overrides || {}
+      var draftPair = React.useState({ lanes: '', basePort: '', lanePort: '', routerPort: '', homeMaxBytes: '', stateDir: '', healthMs: '' })
+      var draft = draftPair[0]; var setDraft = draftPair[1]
+      var msgPair = React.useState(''); var msg = msgPair[0]; var setMsg = msgPair[1]
+      var synced = React.useRef('')
+      // 生效值变了（别处保存过、重启后换了值）就同步回显；用户正在输入时不被轮询打断。
+      React.useEffect(function () {
+        var key = [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs].join('|')
+        if (key === synced.current) return
+        synced.current = key
+        setDraft({
+          lanes: String(eff.lanes == null ? '' : eff.lanes),
+          basePort: String(eff.basePort == null ? '' : eff.basePort),
+          lanePort: String(eff.lanePort == null ? '' : eff.lanePort),
+          routerPort: String(eff.routerPort == null ? '' : eff.routerPort),
+          homeMaxBytes: String(eff.homeMaxBytes == null ? '' : eff.homeMaxBytes),
+          stateDir: String(eff.stateDir == null ? '' : eff.stateDir),
+          healthMs: String(eff.healthMs == null ? '' : eff.healthMs),
+        })
+      }, [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs])
+
+      function send(patch, note) {
+        setMsg('')
+        apiSend(API + '/bili-pool', 'POST', patch).then(function (res) {
+          if (res && res.ok === false) { setMsg((res && res.error) || '保存失败'); return }
+          setMsg(note || '已生效')
+          if (props.onSaved) props.onSaved()
+        }).catch(function (err) { setMsg('失败：' + String((err && err.message) || err)) })
+      }
+      /** 数字字段：空 = 跟随 config，其余按整数提交。 */
+      function commitNumber(field, key) {
+        var raw = String(draft[field] == null ? '' : draft[field]).trim()
+        var patch = {}
+        patch[key] = raw === '' ? null : Number(raw)
+        send(patch, '已按新参数重建')
+      }
+      function commitStateDir() {
+        var raw = String(draft.stateDir == null ? '' : draft.stateDir).trim()
+        send({ stateDir: raw === '' ? null : raw }, '已按新目录重建')
+      }
+      var onEnter = function (fn) {
+        return function (ev) { if (ev.key === 'Enter') { ev.currentTarget.blur(); fn() } }
+      }
+      var numInput = function (field, key, extra) {
+        return Object.assign({
+          value: draft[field],
+          inputMode: 'numeric',
+          onChange: function (ev) {
+            var next = Object.assign({}, draft); next[field] = ev.currentTarget.value; setDraft(next)
+          },
+          onBlur: function () { commitNumber(field, key) },
+          onKeyDown: onEnter(function () { commitNumber(field, key) }),
+        }, extra || {})
+      }
+
+      var lanes = pool.lanes || []
+      var router = pool.router || {}
+      var bili = pool.bili || {}
+      var live = pool.attached === true
+      var byPort = router.byPort || {}
+      var spreadText = Object.keys(byPort).length === 0
+        ? '还没有请求经过路由'
+        : Object.keys(byPort).map(function (port) { return port + '：' + byPort[port] + ' 次' }).join(' · ')
+      var installed = bili.installed !== false
+      var liveText = !eff.enabled
+        ? '未启用：宿主仍用它自带的 bili 代理（单进程），压缩并发不摊开。'
+        : (!installed
+          ? '未启用：' + (bili.reason || '未检测到 bili 安装') + '。'
+          : (live
+            ? '路由在 :' + eff.routerPort + ' 接管 bili 的附着入口（模型调用与工具/控制面一起分流），'
+              + lanes.length + ' 个实例在跑；分流 ' + spreadText + '；粘住 ' + (router.sticky || 0) + ' 个会话'
+              + '；留在默认实例 ' + (router.modelHome || 0) + ' 次'
+              + (router.keptIndexed > 0 ? '（其中 ' + router.keptIndexed + ' 次是老会话，状态就在默认实例上，不搬）' : '')
+              + (router.keptBig > 0 ? '（' + router.keptBig + ' 次体积超过首见上限）' : '')
+              + (router.keptNoIndex > 0 ? '（' + router.keptNoIndex + ' 次因归属扫描没读全而不敢新分配）' : '')
+              + (router.adoptedOwner > 0 ? '；按索引认领回原实例 ' + router.adoptedOwner + ' 次' : '')
+              + (router.degradedHome > 0 ? '；归属实例暂时不可用、临时交给默认实例 ' + router.degradedHome + ' 次（粘性没动）' : '')
+              + (router.forkRouted + router.forkHome > 0
+                ? '；子代理采纳 ' + router.forkRouted + ' 次跟父会话走、' + router.forkHome + ' 次落默认实例'
+                : '')
+              + (router.controlLane > 0 ? '；工具/控制面跟会话走 ' + router.controlLane + ' 次' : '')
+              + (router.fallbackHome > 0 ? '；lane 拒连回退 ' + router.fallbackHome + ' 次' : '')
+              + (router.errors > 0 ? '；出错 ' + router.errors + ' 次' : '')
+              + (router.indexComplete === false ? '。注意：至少一台实例的会话索引读不到，此刻新会话一律留在默认实例' : '')
+              + '。'
+            : '未接管：' + (pool.reason || pool.routerError || pool.startError || '启动中')
+              + '（流量留在 bili 自己的单实例，功能不受影响）'))
+      if (pool.note) liveText += ' 注意：' + pool.note + '。'
+
+      return e('div', { style: S.toggleRow },
+        e('div', { style: { flex: 1, minWidth: 0 } },
+          e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            e('button', {
+              style: Object.assign({}, S.toggle, eff.enabled ? S.toggleOn : {}),
+              'aria-pressed': !!eff.enabled, 'aria-label': 'bili 多实例池',
+              onClick: function () { send({ enabled: !eff.enabled }, eff.enabled ? '已关闭（退回单实例）' : '已开启') },
+            }, e('span', { style: Object.assign({}, S.toggleKnob, eff.enabled ? S.toggleKnobOn : {}) })),
+            e('span', { style: { fontSize: '13px', fontWeight: 600 } }, 'bili 多实例池（压缩并发）')),
+          e('div', { style: { fontSize: '11px', opacity: .6, marginTop: '2px' } },
+            'bili 的压缩是单进程单线程的：库大了就会在它自己的事件循环里 slow-ingest，'
+            + '宿主侧表现为「发消息卡很久」和 watcher 注册 2 秒超时。开启后本插件在自己的端口上起一个会话感知路由，'
+            + '用 BILLION_CONTEXT_ATTACH 让 bili 附着到它，于是模型调用与工具/控制面一起按会话分流到多个实例，'
+            + '每个实例独立数据库，互不写同一个 index.db；不抢 bili 自己的端口。'
+            + '代价：每个实例约 150–200MB 内存；新库对老会话没有前缀缓存，那一轮会整段重发一次。'
+            + '没装 bili 时本项自动不启用，不影响本插件其它功能。'),
+          e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', flexWrap: 'wrap' } },
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '实例数'),
+            e('input', numInput('lanes', 'lanes', { style: Object.assign({}, S.prio, { width: '46px' }), type: 'number', min: 1, max: 16, 'aria-label': 'bili 实例数', title: '1..16；每个实例约 150–200MB 内存' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '基准端口'),
+            e('input', numInput('basePort', 'basePort', { style: Object.assign({}, S.prio, { width: '62px' }), type: 'number', min: 1, max: 65535, 'aria-label': 'bili 实例基准端口', title: '第一个实例的端口，第 N 个是基准 + N' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '默认实例端口'),
+            e('input', numInput('lanePort', 'lanePort', { style: Object.assign({}, S.prio, { width: '62px' }), type: 'number', min: 1, max: 65535, 'aria-label': 'bili 默认实例端口', title: 'bili 自己的 lane 端口，默认 18793；路由把不认识的一切交给它' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '路由端口'),
+            e('input', numInput('routerPort', 'routerPort', { style: Object.assign({}, S.prio, { width: '62px' }), type: 'number', min: 1, max: 65535, 'aria-label': 'bili 路由端口', title: '本插件自己的端口，bili 附着到这里；不能与默认实例端口或实例端口段相同' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '首见上限(B)'),
+            e('input', numInput('homeMaxBytes', 'homeMaxBytes', { style: Object.assign({}, S.prio, { width: '86px' }), type: 'number', min: 1, 'aria-label': '首见体积上限', title: '第一次见到的会话，请求体超过这个字节数就留在默认实例（默认 1 MiB）' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '探测间隔(ms)'),
+            e('input', numInput('healthMs', 'healthMs', { style: Object.assign({}, S.prio, { width: '58px' }), type: 'number', min: 1000, max: 60000, 'aria-label': 'bili 实例健康探测间隔', title: '只影响故障转移，不改写已粘好的会话分配' }))),
+          e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '4px', flexWrap: 'wrap' } },
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '状态目录'),
+            e('input', {
+              style: Object.assign({}, S.prio, { flex: 1, minWidth: '180px' }),
+              value: draft.stateDir,
+              'aria-label': 'bili 实例状态目录',
+              title: '每个实例一个子目录（lane-N），池清单与粘性表也在里面',
+              onChange: function (ev) {
+                var next = Object.assign({}, draft); next.stateDir = ev.currentTarget.value; setDraft(next)
+              },
+              onBlur: commitStateDir,
+              onKeyDown: onEnter(commitStateDir),
+            }),
+            e('button', { style: S.btn, title: '按下当前参数停旧起新（改端口/实例数后必须重建）', onClick: function () { send({ restart: true }, '已重建') } }, '重启池'),
+            e('button', {
+              style: S.btn,
+              title: '清掉这里所有覆盖，改回 cordis.yml 的 biliPool* 出厂值',
+              onClick: function () {
+                send({
+                  enabled: null, lanes: null, basePort: null, lanePort: null, routerPort: null,
+                  homeMaxBytes: null, healthMs: null, stateDir: null,
+                }, '已改为跟随 cordis.yml')
+              },
+            }, '跟随配置')),
+          e('div', {
+            style: { fontSize: '11px', marginTop: '2px', color: (!eff.enabled || live) ? 'var(--dsw-alias-label-tertiary)' : 'var(--dsw-alias-label-caption)' },
+          }, liveText),
+          lanes.length > 0 && e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' } },
+            lanes.map(function (lane) {
+              var ok = lane.alive === true && lane.health && lane.health.ok === true
+              return e('span', {
+                key: lane.name,
+                style: Object.assign({}, S.chip, ok ? {} : S.chipFailed),
+                title: (lane.dir || '') + (lane.health ? ' · /status ' + lane.health.status + ' · ' + lane.health.ms + 'ms' : ''),
+              }, lane.name + ' :' + lane.port + (ok ? ' ✓' : ' ✕'))
+            })),
+          // bili 的面板是单实例视角：会话在哪个实例上，它的面板就在那台的端口上。
+          // 这里直接把对应关系列出来，省得在本机上猜该开哪个 18793。
+          eff.enabled && live && (router.stickyMap || []).length > 0 && e('div', { style: { marginTop: '6px' } },
+            e('div', { style: { fontSize: '11px', opacity: .6 } }, '已分流的会话（点端口看那台的 bili 面板）'),
+            (router.stickyMap || []).slice(0, 12).map(function (row) {
+              return e('div', { key: row.id, style: { fontSize: '11px', display: 'flex', gap: '6px', alignItems: 'center', marginTop: '2px' } },
+                e('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }, title: row.id }, row.id),
+                e('a', {
+                  href: 'http://127.0.0.1:' + row.port + '/__bili/',
+                  target: '_blank', rel: 'noreferrer',
+                  style: { fontVariantNumeric: 'tabular-nums' },
+                }, ':' + row.port))
+            })),
+          msg !== '' && e('div', { style: { fontSize: '11px', opacity: .65, marginTop: '2px' } }, msg)))
+    }
+
     function SettingsSection() {
       // 设置页里的分组编辑器是同一个组件：窄屏时同样铺满全屏。
       // 无条件调用，别放进条件分支（见 dsh-responsive-ui：hook 数量必须稳定）。
@@ -4447,6 +4630,9 @@ window.__ModuleLoader__.load({
               }),
               e('span', { style: { fontSize: '11px', opacity: .6 } }, '秒同步一次'),
               e('button', { style: S.btn, onClick: syncResignNow }, '立即同步')))),
+
+        // bili 多实例池：压缩并发。改完由 Host 停旧起新，不必重启宿主。
+        e(BiliPoolControl, { status: status, onSaved: refresh }),
 
         e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' } },
           e('span', { style: { fontSize: '13px', fontWeight: 600 } }, '路由分组'),

@@ -92,6 +92,24 @@ import {
   providerEquals,
   claimFreeChannels,
 } from './provider-prefix.mjs'
+// qoder 家族的「压缩形态」判定（见 qoder-route-kind.mjs 顶部）：
+//  · native-loopback（@dmh2002/dsh-connect-qoder）的请求是明文 OpenAI 发到它自己的
+//    127.0.0.1 loopback，bili 的端点白名单只认路径后缀、不看主机名，所以它**天然**被
+//    压缩——守卫不能把它当成「压缩旁路」，更不该把它降级；
+//  · shim-patched（channel-pack / providers-hub 的 WASM 加密器）只有本插件的 qoder
+//    压缩 shim 接管后才有压缩；
+//  · encrypted 仍未接管时才是真正的旁路。
+import { QODER_FAMILY, qoderRouteKindOf } from './qoder-route-kind.mjs'
+// connect-qoder 的图片预算运行时补丁（见 qoder-image-budget.mjs 顶部）：它的自建 profile
+// 缺 requestImageBudgetCount，导致 maxImageBytes 算成 NaN，贴图时报
+// 「Image request maxImageBytes must be a positive integer.」。
+import { startQoderImageBudgetFix } from './qoder-image-budget.mjs'
+// 采样落盘的写盘线程（见 metrics-writer.mjs 顶部）：本插件唯一值得搬出主线程的活。
+import { startMetricsWriter } from './metrics-writer.mjs'
+// bili 附着入口路由（见 bili-router.mjs 顶部）：只依赖 node 内置模块，静态导入不会拖垮宿主。
+// 必须静态导入——它要在 bili 的插件完成附着校验**之前**同步绑好端口并宣告
+// BILLION_CONTEXT_ATTACH，动态 import 的那一拍就可能来不及。
+import { startBiliRouter, detectBiliInstall, DEFAULT_HOME_MAX_BYTES } from './bili-router.mjs'
 // 明文进 bili、密文出上游的 shim（见 qoder-compress-shim.mjs 顶部）。
 // 用带构建号的动态 import：改 shim 后重载插件即可换上新代码（ESM 按 URL 缓存），
 // 而监听端口与 prototype 补丁由 shim 的 globalThis 槽跨重载保持。
@@ -100,6 +118,10 @@ const QODER_SHIM_MODULE = './qoder-compress-shim.mjs'
 const QODER_SHIM_BUILD = '67'
 /** shim 只换得掉这两家的加密端点（QoderEncryptedInfer#prepareInfer 的使用者）。 */
 const QODER_SHIM_PROVIDERS = new Set(['qoder', 'qodercn'])
+// qoder 家族的完整裸名集合（含 connect-qoder 的 qoder-global）：用于「是不是 qoder 系」
+// 的身份判断、free-channels 认领与压缩守卫。压缩 shim 只接管其中的 channel-pack 那份
+// 加密器，所以「是不是 qoder 系」与「shim 能不能接管」是两件事，不能混用同一个集合。
+const QODER_IDENTITY_PROVIDERS = new Set(['qoder', 'qodercn', 'qoder-global'])
 // trae 压缩 shim（见 trae-compress-shim.mjs 顶部）：TRAE 走 SOLO wire，bili 的端点白名单
 // 里没有它，请求被 DIRECT 直发、一次也不压缩。shim 把 body 折成 OpenAI 先经 bili 压缩，
 // 收到压缩结果再还原 SOLO 发上游，回程把 OpenAI SSE 重建为 SOLO 事件交给 adapter。
@@ -124,6 +146,9 @@ const LAN_GATEWAY_MODULE = './lan-gateway.mjs'
 /** 构建号：改动 lan-gateway.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
 const LAN_GATEWAY_BUILD = '8'
 
+/** bili 多实例池（见 bili-pool-host.mjs）：同样用动态 import，避免插件装不上时拖垮整个宿主。 */
+const BILI_POOL_HOST_MODULE = './bili-pool-host.mjs'
+
 export const name = 'model-failover-manager'
 export const inject = ['timer']
 
@@ -146,7 +171,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v144' // 并发占位改为按会话：本轮跑完（回到 idle）才还格，跑工具的间隙不被别的会话抢占
+const HOST_VERSION = 'v153' // 池路由：粘性只认领一次不因健康抖动改写 + 跨实例归属扫描认领已分裂会话 + fork 跟随父会话（子代理继承链不再被拆开）+ 索引读不全不新分配
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -844,6 +869,67 @@ export function apply(ctx, config = {}) {
     ctx.logger.warn(`[model-failover] config.doubaoShimPort=${JSON.stringify(doubaoShimPortRaw)} 非法（需 1..65535 整数），回退 47031`)
   }
 
+  // bili 多实例池（见 bili-pool-host.mjs / bili-router.mjs）：把 bili 的压缩代理拆成 N 个进程，
+  // 由本插件在自己的端口上做会话粘性分发。
+  //
+  // 分流点是 bili 的**附着入口**：bili 的模型调用与工具/控制面都发往它 attach 的那个 origin
+  // （`register.base`），而这个 origin 可以用环境变量 `BILLION_CONTEXT_ATTACH` 指定。
+  // 本插件在自己的端口上起一个会话感知路由，把这个变量指向它，于是两类流量一起被分流——
+  // 不抢 bili 的 lane 端口，也不改写 `globalThis.fetch`（控制面根本不走那条链）。
+  //
+  // 出厂**关闭**：它会替换掉宿主已经自带的那条压缩链路，属于换实现而不是加开关，
+  // 必须由用户显式打开，并接受「首次对话丢掉旧前缀缓存、整段重发」的代价。
+  const biliPoolRaw = config.biliPool
+  const biliPoolEnabled = typeof biliPoolRaw === 'boolean' ? biliPoolRaw : false
+  if (biliPoolRaw !== undefined && typeof biliPoolRaw !== 'boolean') {
+    ctx.logger.warn(`[model-failover] config.biliPool=${JSON.stringify(biliPoolRaw)} 非法（需布尔值），回退 false`)
+  }
+  const biliPoolLanesRaw = config.biliPoolLanes
+  const biliPoolLanes = Number.isInteger(biliPoolLanesRaw) && biliPoolLanesRaw >= 1 && biliPoolLanesRaw <= 16 ? biliPoolLanesRaw : 2
+  if (biliPoolLanesRaw !== undefined && biliPoolLanes !== biliPoolLanesRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolLanes=${JSON.stringify(biliPoolLanesRaw)} 非法（需 1..16 整数），回退 2`)
+  }
+  const biliPoolBasePortRaw = config.biliPoolBasePort
+  const biliPoolBasePort = Number.isInteger(biliPoolBasePortRaw) && biliPoolBasePortRaw > 0 && biliPoolBasePortRaw < 65536 ? biliPoolBasePortRaw : 18800
+  if (biliPoolBasePortRaw !== undefined && biliPoolBasePort !== biliPoolBasePortRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolBasePort=${JSON.stringify(biliPoolBasePortRaw)} 非法（需 1..65535 整数），回退 18800`)
+  }
+  // 18793 是 bili 自己的 dsh lane 端口；它是路由的「默认实例」，改它等于让宿主找不到代理。
+  const biliPoolLanePortRaw = config.biliPoolLanePort
+  const biliPoolLanePort = Number.isInteger(biliPoolLanePortRaw) && biliPoolLanePortRaw > 0 && biliPoolLanePortRaw < 65536 ? biliPoolLanePortRaw : 18793
+  if (biliPoolLanePortRaw !== undefined && biliPoolLanePort !== biliPoolLanePortRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolLanePort=${JSON.stringify(biliPoolLanePortRaw)} 非法（需 1..65535 整数），回退 18793`)
+  }
+  // 本插件自己的路由端口：bili 被宣告附着到这里。必须与 bili 的 lane 端口、lane 端口段都不同。
+  const biliPoolRouterPortRaw = config.biliPoolRouterPort
+  const biliPoolRouterPort = Number.isInteger(biliPoolRouterPortRaw) && biliPoolRouterPortRaw > 0 && biliPoolRouterPortRaw < 65536 ? biliPoolRouterPortRaw : 18999
+  if (biliPoolRouterPortRaw !== undefined && biliPoolRouterPort !== biliPoolRouterPortRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolRouterPort=${JSON.stringify(biliPoolRouterPortRaw)} 非法（需 1..65535 整数），回退 18999`)
+  }
+  // 首次见到的会话，多大的请求体才允许分到空实例上长大。超过它（或体积未知）一律留在
+  // 默认实例：把一条已经很大的会话搬去空库，那台要把整段历史重折一遍，真机上 4.2M token
+  // 的会话折到 12/32 轮都不收敛，那一轮永远回不来。
+  const biliPoolHomeMaxBytesRaw = config.biliPoolHomeMaxBytes
+  const biliPoolHomeMaxBytes = Number.isInteger(biliPoolHomeMaxBytesRaw) && biliPoolHomeMaxBytesRaw > 0 ? biliPoolHomeMaxBytesRaw : DEFAULT_HOME_MAX_BYTES
+  if (biliPoolHomeMaxBytesRaw !== undefined && biliPoolHomeMaxBytes !== biliPoolHomeMaxBytesRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolHomeMaxBytes=${JSON.stringify(biliPoolHomeMaxBytesRaw)} 非法（需正整数），回退 ${DEFAULT_HOME_MAX_BYTES}`)
+  }
+  // 状态根：每个 lane 一个子目录，池清单 pool.json 与粘性表 sticky.json 也在这里。
+  // 与 bili 自己的 sessions.dir 同根不同文件（lane 在子目录里），不会和宿主自带的
+  // 那个 index.db 抢写。
+  const biliPoolStateDir = typeof config.biliPoolStateDir === 'string' && config.biliPoolStateDir.trim()
+    ? config.biliPoolStateDir.trim()
+    : join(process.env['DSH_HOME'] || join(homedir(), '.dsh'), 'bili-state')
+  const biliPoolHealthMsRaw = config.biliPoolHealthMs
+  const biliPoolHealthMs = Number.isInteger(biliPoolHealthMsRaw) && biliPoolHealthMsRaw >= 1000 ? biliPoolHealthMsRaw : 5000
+  if (biliPoolHealthMsRaw !== undefined && biliPoolHealthMs !== biliPoolHealthMsRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolHealthMs=${JSON.stringify(biliPoolHealthMsRaw)} 非法（需 ≥1000 整数），回退 5000`)
+  }
+  // lane 进程实际执行的入口：默认指向宿主 profile 里安装的那份 bili。
+  const biliPoolScript = typeof config.biliPoolScript === 'string' && config.biliPoolScript.trim()
+    ? config.biliPoolScript.trim()
+    : join(process.env['DSH_HOME'] || join(homedir(), '.dsh'), 'profiles', 'web', 'node_modules', 'billion-context', 'dist', 'index.js')
+
   // CodeArts 凭据镜像（见 codearts-resign-bridge.mjs）：dsh-codearts 的 AK/SK 随刷新轮换，
   // 而 billion-context 改写请求体后必须用「入站 AK 对应的那份」凭据重签，否则 403
   // signed_request_requires_resign → 账号被连带 disable。默认开启：它只在装了 CodeArts
@@ -1185,6 +1271,10 @@ export function apply(ctx, config = {}) {
     // 局域网网关的总开关与端口：null = 跟随 config 的出厂值（默认关闭 / 47021）。
     // 存界面上改过的值，与 CodeArts 凭据镜像同一套「null 表示没覆盖」的语义。
     lanEnabled: null, lanPort: null,
+    // bili 多实例池：null = 跟随 config 的出厂值（默认关闭 / 2 个实例 / 18800 起）。
+    // 与局域网网关同一套语义：设置页改过就以存下的值为准，改完立刻重建池、不必重启宿主。
+    biliPool: null, biliPoolLanes: null, biliPoolBasePort: null, biliPoolLanePort: null,
+    biliPoolStateDir: null, biliPoolHealthMs: null, biliPoolRouterPort: null, biliPoolHomeMaxBytes: null,
     // 账号换号开关：null = 跟随 config 的出厂值（默认关闭），改过就以存下的值为准。
     ofmAccountHandoff: null,
     ofmSwitchOnTurnEnd: null,
@@ -1209,6 +1299,34 @@ export function apply(ctx, config = {}) {
   } else if (settings.ofmSwitchOnTurnEnd !== null) {
     ctx.logger.warn(`[model-failover] settings.ofmSwitchOnTurnEnd=${JSON.stringify(settings.ofmSwitchOnTurnEnd)} 非法（需布尔值或 null），按未覆盖处理，跟随 config 的 ${configSwitchOnTurnEnd}`)
     settings.ofmSwitchOnTurnEnd = null
+  }
+
+  /**
+   * bili 池的生效设置：设置页改过就用存下的，否则跟随 config 的出厂值。
+   *
+   * 每次启停/读状态都重新算一遍，所以设置页里改完立刻生效，不必重启宿主。
+   * 非法值一律当成「没覆盖」而不是报错：池的旋钮不该让插件起不来。
+   *
+   * @returns {{enabled: boolean, lanes: number, basePort: number, lanePort: number, routerPort: number, homeMaxBytes: number, healthMs: number, stateDir: string, script: string}}
+   *   生效的池参数。
+   */
+  function biliPoolEffective() {
+    const pickBool = (value, fallback) => (typeof value === 'boolean' ? value : fallback)
+    const pickInt = (value, fallback, min, max) =>
+      (Number.isInteger(value) && value >= min && value <= max ? value : fallback)
+    return {
+      enabled: pickBool(settings.biliPool, biliPoolEnabled),
+      lanes: pickInt(settings.biliPoolLanes, biliPoolLanes, 1, 16),
+      basePort: pickInt(settings.biliPoolBasePort, biliPoolBasePort, 1, 65535),
+      lanePort: pickInt(settings.biliPoolLanePort, biliPoolLanePort, 1, 65535),
+      routerPort: pickInt(settings.biliPoolRouterPort, biliPoolRouterPort, 1, 65535),
+      homeMaxBytes: pickInt(settings.biliPoolHomeMaxBytes, biliPoolHomeMaxBytes, 1, Number.MAX_SAFE_INTEGER),
+      healthMs: pickInt(settings.biliPoolHealthMs, biliPoolHealthMs, 1000, 60000),
+      stateDir: typeof settings.biliPoolStateDir === 'string' && settings.biliPoolStateDir.trim()
+        ? settings.biliPoolStateDir.trim()
+        : biliPoolStateDir,
+      script: biliPoolScript,
+    }
   }
 
   /**
@@ -1294,6 +1412,8 @@ export function apply(ctx, config = {}) {
   let shimRegistryProbe = null
   /** shim 启动异常（详情进 /status，方便不翻日志） */
   let shimStartError = null
+  /** connect-qoder 图片预算运行时补丁的句柄（见 qoder-image-budget.mjs） */
+  let qoderImageBudgetHandle = null
 
   /* ==================== 并发闸门与速度采样 ==================== */
   //
@@ -2178,10 +2298,25 @@ export function apply(ctx, config = {}) {
   const STATS_CACHE_MAX = 512
 
   /**
-   * 采样落盘文件。缓冲区是内存态的，重启即清空；看板要跨重启保留，
-   * 所以每次记样本后整体覆写一份到 dataDir（不写增量日志，也就不会留下半截文件）。
+   * 旧采样文件：一整份 JSON（`key -> 样本数组`），每次落盘整体覆写。
+   *
+   * 迁移成 {@link metricsLogFile} 之后不再写入，只留作一次性迁移源（可手动删除）。
    */
   const metricsFile = join(dataDir, 'metrics.json')
+
+  /**
+   * 采样日志，追加式，一行一条 JSON：
+   *
+   *  · 首行是快照 `{"v":3,"snapshot":true,"samples":{...}}`（迁移时由写盘线程把旧
+   *    `metrics.json` 的字节直接包进去，不解析、不重新序列化）；
+   *  · 其后每行一次观测 `{"k":"provider/model","s":{...}}`。
+   *
+   * 为什么不是「整份覆写」：旧写法每次落盘都要把全部样本 stringify 一遍，而样本不设
+   * 上限——文件长到 65 MB 后，每 1.5 秒就有一次几百毫秒的主线程停顿，正是「发消息
+   * 有时卡很久」里属于插件的那一部分。追加式每次只序列化一条（几十字节），看板读的
+   * 仍是内存里的全量样本，统计口径一点没变。
+   */
+  const metricsLogFile = join(dataDir, 'metrics.jsonl')
 
   /**
    * 正在跑的请求：`provider/model` -> 这批请求的实时读数。
@@ -2205,10 +2340,25 @@ export function apply(ctx, config = {}) {
     return list
   }
 
-  /** 落盘防抖：一次会话里连续几十次调用不必每次同步写盘 */
+  /** 落盘防抖：只在退路（写盘线程起不来）上还有用 */
   let metricsFlushTimer = null
   const METRICS_FLUSH_DELAY_MS = 1500
 
+  /**
+   * 写盘线程句柄；null 表示线程起不来，退回「整份覆写」的老路。
+   * @type {{append: (key: string, sample: object) => void, stop: () => void}|null}
+   */
+  let metricsWriter = null
+
+  /**
+   * 退路：把全部样本整份覆写进 `metrics.json`。
+   *
+   * 只在线程起不来、或线程被外部环境禁掉时才会走这里——它的问题正是这次改造要
+   * 修的那个（每次落盘 stringify 全量样本）。留着是因为「看板历史」不能因为一个
+   * 线程起不来就彻底不落盘。
+   *
+   * @returns {void}
+   */
   function flushMetrics() {
     if (metricsFlushTimer !== null) { clearTimeout(metricsFlushTimer); metricsFlushTimer = null }
     try {
@@ -2244,10 +2394,49 @@ export function apply(ctx, config = {}) {
    */
   const sampleKeyOf = (rawKey) => String(rawKey ?? '')
 
+  /**
+   * 读回磁盘上的历史样本，返回 `桶键 -> 样本数组`。
+   *
+   * 优先读追加式日志；日志不存在（首次升级、或文件被删）才读旧的整份 JSON。
+   * **两者不叠加**：迁移后日志的首行快照就是旧文件的全部内容，再加一遍等于把历史
+   * 样本翻倍，看板的分位数与总量都会失真。
+   *
+   * 日志里半截的行（进程被杀、磁盘写满）直接跳过：一条样本没了是小事，整个历史读不
+   * 出来才是大事。
+   *
+   * @returns {Record<string, any[]>} 桶键 -> 样本数组。
+   */
+  function readSampleHistory() {
+    if (!existsSync(metricsLogFile)) return readJson(metricsFile, null) ?? {}
+    /** @type {Record<string, any[]>} */
+    const out = {}
+    const push = (key, sample) => {
+      if (typeof key !== 'string' || key === '') return
+      if (!sample || typeof sample.at !== 'number') return
+      const list = out[key] ?? (out[key] = [])
+      list.push(sample)
+    }
+    const text = readFileSync(metricsLogFile, 'utf8')
+    for (const line of text.split('\n')) {
+      if (line === '') continue
+      let row
+      try { row = JSON.parse(line) } catch { continue }
+      if (row && row.snapshot === true && row.samples && typeof row.samples === 'object') {
+        for (const [key, list] of Object.entries(row.samples)) {
+          if (!Array.isArray(list)) continue
+          for (const sample of list) push(key, sample)
+        }
+        continue
+      }
+      if (row && typeof row.k === 'string') push(row.k, row.s)
+    }
+    return out
+  }
+
   // 启动时读回历史样本；样本字段随版本增补（如 inTokens），
   // 老样本缺字段时按 null 处理——不拿 0 冒充，否则看板会把「没记」显示成「用了 0」。
   try {
-    const saved = readJson(metricsFile, null)
+    const saved = readSampleHistory()
     if (saved && typeof saved === 'object') {
       for (const [rawKey, list] of Object.entries(saved)) {
         if (!Array.isArray(list)) continue
@@ -2269,6 +2458,10 @@ export function apply(ctx, config = {}) {
       }
     }
   } catch { /* 损坏的采样文件当作没有历史，不让插件起不来 */ }
+
+  // 历史读完再起写盘线程：线程启动时会看日志在不在，不在就把旧文件迁移过去——
+  // 迁移的字节拷贝在线程里做，不占主线程的首屏。
+  metricsWriter = startMetricsWriter({ logFile: metricsLogFile, legacyFile: metricsFile, logger: ctx.logger })
 
   /**
    * 从失败事实里取出能给人看的文案。
@@ -2303,7 +2496,9 @@ export function apply(ctx, config = {}) {
     const list = speedSamples.get(key) ?? []
     list.push(sample)
     speedSamples.set(key, list)
-    scheduleMetricsFlush()
+    // 正常路径只投递一行增量给写盘线程；线程起不来时才退回全量覆写。
+    if (metricsWriter !== null) metricsWriter.append(key, sample)
+    else scheduleMetricsFlush()
   }
 
   /**
@@ -4242,18 +4437,31 @@ export function apply(ctx, config = {}) {
    * 会让守卫在「补丁挂上了但一个请求都没经过它」时宣布正常，2026-10-26 就是这样静默
    * 失效的。
    *
+   * 除了 effective，还要看这条路由**本身**的压缩形态（见 qoder-route-kind.mjs）：
+   *  · native-loopback（connect-qoder 的明文 loopback）：bili 原生压缩，无需 shim，
+   *    直接算「已覆盖」——它根本不该在旁路名单里被降级；
+   *  · shim-patched：shim 已接管；
+   *  · encrypted / unknown：没压缩，按旁路处理。
+   *
    * @param {string} provider - provider id。
    * @returns {boolean} 已接管则为 true。
    */
   function qoderShimCovers(provider) {
-    if (!QODER_SHIM_PROVIDERS.has(bareProvider(provider))) return false
-    if (qoderShimHandle === null) return false
-    try {
-      const st = qoderShimHandle.status()
-      return st !== null && st.effective === true
-    } catch {
-      return false
+    if (!QODER_IDENTITY_PROVIDERS.has(bareProvider(provider))) return false
+    let registry = null
+    try { registry = ctx.get('llm')?.adapters ?? null } catch { registry = null }
+    // shim 是否 effective（channel-pack 加密器那份的接管证明）。
+    let shimEffective = false
+    if (qoderShimHandle !== null) {
+      try { shimEffective = qoderShimHandle.status()?.effective === true } catch { shimEffective = false }
     }
+    const kind = qoderRouteKindOf(provider, registry, () => shimEffective)
+    // 明文 loopback 天然有 bili 压缩；其余形态只有真接管了才算覆盖。注册表里查不到
+    // （unknown）时退回旧判据（effective），避免 shim 尚未起来时把所有 qoder 都误报成旁路。
+    if (kind.kind === 'native-loopback') return true
+    if (kind.kind === 'shim-patched') return true
+    if (kind.kind === 'encrypted') return false
+    return shimEffective
   }
 
   /**
@@ -4377,7 +4585,29 @@ export function apply(ctx, config = {}) {
       degradedSessions.push({ sessionId, provider: m.provider, model: m.model })
     }
     // 三家 shim 的覆盖名单合起来看：互不相交，各自一条产线。
-    const shimProviders = [...new Set([...QODER_SHIM_PROVIDERS, ...TRAE_SHIM_PROVIDERS, ...DOUBAO_SHIM_PROVIDERS])]
+    // qoder 用完整的家族集合（含 connect-qoder 的 qoder-global）：它虽然不需要 shim，
+    // 但同样出现在 uncompressedProviders 里时要能被正确标注为「已覆盖（原生 loopback）」。
+    const shimProviders = [...new Set([...QODER_IDENTITY_PROVIDERS, ...TRAE_SHIM_PROVIDERS, ...DOUBAO_SHIM_PROVIDERS])]
+    // qoder 各路由此刻的压缩形态：native-loopback / shim-patched / encrypted / unknown。
+    // 只看 shimCovered 分不清「靠 shim」和「靠 bili 原生」，这一项直接给结论。
+    let registry = null
+    try { registry = ctx.get('llm')?.adapters ?? null } catch { registry = null }
+    let shimEffectiveNow = false
+    if (qoderShimHandle !== null) {
+      try { shimEffectiveNow = qoderShimHandle.status()?.effective === true } catch { shimEffectiveNow = false }
+    }
+    const qoderRoutes = []
+    const seenQoder = new Set()
+    try {
+      const llm = ctx.get('llm')
+      const ids = typeof llm?.listProviders === 'function' ? (llm.listProviders() ?? []).map(p => String(p?.id ?? '')) : []
+      for (const id of ids) {
+        if (!QODER_FAMILY.has(bareProvider(id)) || seenQoder.has(id)) continue
+        seenQoder.add(id)
+        const kind = qoderRouteKindOf(id, registry, () => shimEffectiveNow)
+        qoderRoutes.push({ id, kind: kind.kind, baseUrl: kind.baseUrl })
+      }
+    } catch { /* listProviders 不可用时不报这条诊断 */ }
     return {
       enabled: compactionGuard,
       biliActive: biliCompactionActive(),
@@ -4386,6 +4616,8 @@ export function apply(ctx, config = {}) {
       shimCovered: shimProviders.filter((id) => uncompressedProviders.has(id) && shimCovers(id)),
       // shim 挂上了补丁但还没接管运行时（多半是注入口写进文件后宿主没重启）
       shimPending: shimProviders.filter((id) => uncompressedProviders.has(id) && !shimCovers(id)),
+      // qoder 家族各路由的压缩形态（connect-qoder 应显示 native-loopback）
+      qoderRoutes,
       downgradedModels: downgradedModels.slice(0, 50),
       degradedSessions,
       lastDiagnosis: lastCompressionDiagnosis,
@@ -5530,6 +5762,8 @@ export function apply(ctx, config = {}) {
         hostVersion: HOST_VERSION,
         // qoder 压缩 shim：截获 prepareInfer 的明文请求 + 经 bili 转发回来的压缩结果
         qoderShim: { ...describeQoderShim(), registryProbe: shimRegistryProbe, startError: shimStartError },
+        // connect-qoder 图片预算补丁：哪些 qoder profile 补了 requestImageBudgetCount / maxImageBytes
+        qoderImageBudget: qoderImageBudgetHandle === null ? { enabled: false } : qoderImageBudgetHandle.status(),
         // trae 压缩 shim：接管了哪些 adapter、压缩前后正文变化、回程重建情况
         traeShim: describeTraeShim(),
         // 豆包压缩 shim：接管、压缩比、回程原文是否取到
@@ -5538,6 +5772,8 @@ export function apply(ctx, config = {}) {
         resignBridge: describeResignBridge(),
         // 局域网转发：监听地址、可复制给客户端的 baseUrl、各路由累计与最近请求
         lanGateway: describeLanGateway(),
+        // bili 多实例池：接管了哪个端口、几个 lane 活着、粘性表与分流计数
+        biliPool: await describeBiliPool(),
         // codearts 自救是否具备执行条件：loader 可见 + 找得到运行中的条目。
         // 这两项缺一就先在这里暴露出来，而不是等真失败时才发现救不了。
         codeartsSelfHeal: await describeCodeartsSelfHeal(),
@@ -5875,6 +6111,81 @@ export function apply(ctx, config = {}) {
       } catch (e) { sendJson(res, 500, { ok: false, error: String(e) }) }
       return
     }
+    /* ----- bili 多实例池：开关、实例数、端口、状态目录（改完立刻重建） ----- */
+    //
+    // 与局域网网关同一套写法：设置页写 settings.json（null = 跟随 config），
+    // 然后停旧起新。重建而不是热改的理由见 restartBiliPoolNow。
+    if (path === `${API_PATH}/bili-pool` && req.method === 'POST') {
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}')
+        let changed = false
+        /** 统一的取值校验：null / 空串 = 跟随 config。 */
+        const takeInt = (key, min, max, label) => {
+          const raw = body[key]
+          if (raw === null || raw === '') {
+            settings[key] = null
+            return true
+          }
+          const n = Number(raw)
+          if (!Number.isInteger(n) || n < min || n > max) {
+            sendJson(res, 400, { ok: false, error: `${key} 需为 ${min}..${max} 的整数，或 null / 留空表示跟随 config` })
+            return false
+          }
+          settings[key] = n
+          return true
+        }
+        if ('enabled' in body) {
+          if (body.enabled !== null && typeof body.enabled !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'enabled 需为布尔值，或 null 表示跟随 config' })
+            return
+          }
+          settings.biliPool = body.enabled
+          changed = true
+        }
+        if ('lanes' in body) {
+          if (!takeInt('biliPoolLanes', 1, 16, '实例数')) return
+          changed = true
+        }
+        if ('basePort' in body) {
+          if (!takeInt('biliPoolBasePort', 1, 65535, '基准端口')) return
+          changed = true
+        }
+        if ('lanePort' in body) {
+          if (!takeInt('biliPoolLanePort', 1, 65535, 'lane 端口')) return
+          changed = true
+        }
+        if ('routerPort' in body) {
+          if (!takeInt('biliPoolRouterPort', 1, 65535, '路由端口')) return
+          changed = true
+        }
+        if ('homeMaxBytes' in body) {
+          if (!takeInt('biliPoolHomeMaxBytes', 1, Number.MAX_SAFE_INTEGER, '首见体积上限')) return
+          changed = true
+        }
+        if ('healthMs' in body) {
+          if (!takeInt('biliPoolHealthMs', 1000, 60000, '健康探测间隔')) return
+          changed = true
+        }
+        if ('stateDir' in body) {
+          const raw = body.stateDir
+          if (raw === null || (typeof raw === 'string' && raw.trim() === '')) settings.biliPoolStateDir = null
+          else if (typeof raw !== 'string') {
+            sendJson(res, 400, { ok: false, error: 'stateDir 需为非空字符串，或 null 表示跟随 config' })
+            return
+          } else settings.biliPoolStateDir = raw.trim()
+          changed = true
+        }
+        if (body.restart === true) changed = true
+        if (!changed) { sendJson(res, 200, { ok: true, biliPool: await describeBiliPool() }); return }
+        saveSettings()
+        const next = await restartBiliPoolNow()
+        const eff = biliPoolEffective()
+        ctx.logger.info(`[model-failover] bili 池：${eff.enabled ? `开（${eff.lanes} 个实例，端口 ${eff.basePort}+，路由 ${eff.routerPort} → 默认实例 ${eff.lanePort}）` : '关'}`)
+        sendJson(res, 200, { ok: true, biliPool: next })
+      } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
+      return
+    }
+
     // 手动同步一次 CodeArts 凭据（设置页「立即同步」；排障时也用得上）
     if (path === `${API_PATH}/resign-bridge/sync` && req.method === 'POST') {
       if (resignBridgeHandle === null) { sendJson(res, 503, { ok: false, error: 'CodeArts 凭据镜像未挂载' }); return }
@@ -6266,6 +6577,27 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  /* ==================== qoder 图片预算补丁 ==================== */
+  //
+  // connect-qoder（@dmh2002/dsh-connect-qoder）用 pi-ai 承载 qoder / qoder-global，
+  // 自建 profile 缺 requestImageBudgetCount ⇒ maxImageBytes 算成 NaN ⇒ 贴图报
+  // 「Image request maxImageBytes must be a positive integer.」。这里在运行时给它补上
+  // 两个字段（见 qoder-image-budget.mjs 顶部）。不改第三方包、不落盘，重启即还原。
+  //
+  // 认领靠 llm/adapters-updated 事件：connect-qoder 与本插件谁先 apply 没有保证，冷启动
+  // 时注册表里可能还没有 qoder，adapter 一注册进来就补；定时器只是兜底。
+  void (async () => {
+    try {
+      qoderImageBudgetHandle = startQoderImageBudgetFix({ ctx, logger: ctx.logger })
+      const st = qoderImageBudgetHandle.status()
+      if (st.patchedProfiles > 0) {
+        ctx.logger.info(`[model-failover] connect-qoder 图片预算已修补 ${st.patchedProfiles} 个 profile（requestImageBudgetCount + maxImageBytes），贴图不应再报 maxImageBytes 错误`)
+      }
+    } catch (err) {
+      ctx.logger.warn(`[model-failover] connect-qoder 图片预算补丁启动失败：${err && err.message ? err.message : String(err)}（贴图可能仍报 maxImageBytes 错误）`)
+    }
+  })()
+
   /* ==================== qoder 压缩 shim ==================== */
   //
   // 把 QoderEncryptedInfer#prepareInfer 换成「返回明文 OpenAI 请求，指向本机 shim」，
@@ -6567,6 +6899,230 @@ export function apply(ctx, config = {}) {
   }
 
   if (lanEffective().enabled) void startLanGatewayNow()
+  /* ==================== bili 多实例池 ==================== */
+  //
+  // 把 bili 的压缩代理从"一个进程"变成"N 个进程，按会话分流"。
+  // 开关有两个来源：config 的出厂值，与设置页写进 settings.json 的覆盖值（后者优先）。
+  // 出厂关闭——它换掉的是宿主自带的那条压缩链路，不是加一个可选副作用。
+  //
+  // 分流点在 bili 的附着入口（见 bili-router.mjs）：本插件在自己的端口上起一个会话感知
+  // 路由，再用 `BILLION_CONTEXT_ATTACH` 把 bili 的 attach origin 指过去。模型调用与
+  // 工具/控制面都发往那个 origin，所以两类流量一起被分流；bili 自己的 lane 端口不被占用，
+  // 它反而成了路由的"默认实例"。
+  //
+  // 顺序是硬要求：路由必须在 bili 完成附着校验**之前**就绑好端口并宣告，所以它同步创建，
+  // lane 之后再异步拉起。lane 全灭时路由照样工作（一切交给默认实例）。
+  let biliPoolHandle = null
+  let biliPoolStartError = null
+  /** 路由句柄；null = 没绑上（没装 bili / 端口被占 / 池关着）。 */
+  let biliRouter = null
+  /** 路由当前生效的参数；参数没变就不必重建路由（重建会让 bili 失去附着目标）。 */
+  let biliRouterSig = null
+  let biliRouterError = null
+  /** 换了路由端口/默认实例端口之后，bili 要等宿主重启才会重新附着。 */
+  let biliRouterNote = ''
+  /** 最近一次 bili 安装检测结果（/status 直接回传，没装 bili 时界面要能看到原因）。 */
+  let biliDetected = null
+  /** 本插件接管 BILLION_CONTEXT_ATTACH 之前的原值；停池时原样还回去。 */
+  let biliAttachEnvPrevious
+  let biliAttachEnvOwned = false
+
+  /** 把环境变量恢复成本插件接管之前的样子。重复调用无害。 */
+  function restoreAttachEnv() {
+    if (!biliAttachEnvOwned) return
+    biliAttachEnvOwned = false
+    if (biliAttachEnvPrevious === undefined) delete process.env['BILLION_CONTEXT_ATTACH']
+    else process.env['BILLION_CONTEXT_ATTACH'] = biliAttachEnvPrevious
+  }
+
+  /**
+   * 同步预置路由：检测 bili → 绑端口 → 宣告 attach。
+   *
+   * 同步是刻意的：bili 的附着校验在它自己的 bootstrap 之后（要发几次网络请求），
+   * 而 `server.listen()` 在调用内就把套接字绑好。晚一拍就可能让 bili 校验时发现目标
+   * 不可达——而它对「显式附着目标不可达」的处理是**不再派生第二个实例**，模型流量会一直失败。
+   */
+  function prepareBiliRouter() {
+    const eff = biliPoolEffective()
+    if (!eff.enabled) return
+    biliDetected = detectBiliInstall(eff.script)
+    if (!biliDetected.installed) {
+      biliRouterError = biliDetected.reason
+      return
+    }
+    const signature = `${eff.routerPort}|${eff.lanePort}|${eff.stateDir}|${eff.homeMaxBytes}`
+    if (biliRouter !== null && biliRouterSig === signature) return
+    const portChanged = biliRouter !== null
+    if (biliRouter !== null) {
+      biliRouter.stop()
+      biliRouter = null
+      biliRouterSig = null
+    }
+    try {
+      biliRouter = startBiliRouter({
+        port: eff.routerPort,
+        homePort: eff.lanePort,
+        stateDir: eff.stateDir,
+        homeMaxBytes: eff.homeMaxBytes,
+        log: (line) => ctx.logger.info(`[model-failover] bili 路由：${line}`),
+        onBindError: (error) => {
+          // 端口没拿到就必须立刻撤回宣告：让 bili 附着到一个不存在的 origin 会把模型流量打死，
+          // 而它不会自己派生兜底实例。
+          restoreAttachEnv()
+          biliRouterError = `路由端口 ${eff.routerPort} 绑定失败：${String(error && error.message ? error.message : error)}`
+          ctx.logger.warn(`[model-failover] bili 路由不可用：${biliRouterError}`)
+        },
+      })
+      biliAttachEnvPrevious = process.env['BILLION_CONTEXT_ATTACH']
+      process.env['BILLION_CONTEXT_ATTACH'] = `http://127.0.0.1:${biliRouter.port}`
+      biliAttachEnvOwned = true
+      biliRouterSig = signature
+      biliRouterError = null
+      biliRouterNote = portChanged
+        ? '路由端口或默认实例端口变了：bili 已经附着在旧入口上，要重启宿主才会重新附着'
+        : ''
+      if (biliRouterNote !== '') ctx.logger.warn(`[model-failover] bili 路由：${biliRouterNote}`)
+    } catch (err) {
+      biliRouter = null
+      biliRouterSig = null
+      biliRouterError = String(err && err.message ? err.message : err)
+      ctx.logger.warn(`[model-failover] bili 路由启动失败：${biliRouterError}`)
+    }
+  }
+
+  async function startBiliPoolNow() {
+    const eff = biliPoolEffective()
+    if (!eff.enabled) return
+    if (biliRouter === null) {
+      // 池开着但路由没起来（没装 bili / 端口被占）：不起 lane，只把原因报给 /status。
+      biliPoolStartError = biliRouterError ?? '路由未就绪'
+      return
+    }
+    try {
+      const poolModule = await import(BILI_POOL_HOST_MODULE)
+      biliPoolHandle = await poolModule.startBiliPool({
+        logger: ctx.logger,
+        router: biliRouter,
+        onFatal: (reason) => {
+          // 池保不住它的承诺（默认实例起不来）：撤回附着宣告并收掉路由，
+          // 让 bili 在下一轮校验里自己拉起单实例，而不是把模型流量挂在一个空 origin 上。
+          ctx.logger.warn(`[model-failover] bili 路由撤回：${reason}`)
+          void stopBiliPoolNow().then(() => { biliRouterError = reason })
+        },
+        options: {
+          enabled: true,
+          lanes: eff.lanes,
+          basePort: eff.basePort,
+          lanePort: eff.lanePort,
+          stateDir: eff.stateDir,
+          biliScript: biliDetected?.script ?? eff.script,
+          healthIntervalMs: eff.healthMs,
+        },
+      })
+      biliPoolStartError = null
+    } catch (err) {
+      biliPoolStartError = String(err && err.message ? err.message : err)
+      ctx.logger.warn(`[model-failover] bili 池启动失败：${biliPoolStartError}`)
+    }
+  }
+
+  /** 关掉池：先撤分流（流量立刻回到 bili 自己的单实例），再停 lane 与路由、还回环境变量。重复调用无害。 */
+  async function stopBiliPoolNow() {
+    if (biliPoolHandle !== null) {
+      const handle = biliPoolHandle
+      biliPoolHandle = null
+      try { await handle.stop() } catch (err) {
+        ctx.logger.warn(`[model-failover] bili 池停止时出错：${String(err && err.message ? err.message : err)}`)
+      }
+    }
+    if (biliRouter !== null) {
+      biliRouter.stop()
+      biliRouter = null
+      biliRouterSig = null
+    }
+    restoreAttachEnv()
+    biliRouterNote = ''
+  }
+
+  /**
+   * 按当前设置重建池：设置页改完立刻生效，不必重启宿主。
+   *
+   * 停旧起新而不是「热改」：实例数、端口、状态目录任何一项变化都要换进程树，
+   * 重建是唯一能保证「新参数全量生效、旧进程不残留」的顺序。撤分流与停进程分开做，
+   * 中间那一瞬的请求仍走 bili 自己的单实例，不会掉在半路。
+   *
+   * @returns {Promise<object>} 重建后的 /status.biliPool。
+   */
+  async function restartBiliPoolNow() {
+    await stopBiliPoolNow()
+    const eff = biliPoolEffective()
+    if (eff.enabled) {
+      prepareBiliRouter()
+      await startBiliPoolNow()
+    }
+    return describeBiliPool()
+  }
+
+  /** /status 用：生效参数、配置出厂值、bili 安装检测、路由现场与 lane 健康。 */
+  async function describeBiliPool() {
+    const eff = biliPoolEffective()
+    const base = {
+      configured: biliPoolEnabled,
+      effective: { ...eff, script: undefined },
+      config: {
+        enabled: biliPoolEnabled,
+        lanes: biliPoolLanes,
+        basePort: biliPoolBasePort,
+        lanePort: biliPoolLanePort,
+        routerPort: biliPoolRouterPort,
+        homeMaxBytes: biliPoolHomeMaxBytes,
+        stateDir: biliPoolStateDir,
+        healthMs: biliPoolHealthMs,
+      },
+      overrides: {
+        enabled: settings.biliPool !== null,
+        lanes: settings.biliPoolLanes !== null,
+        basePort: settings.biliPoolBasePort !== null,
+        lanePort: settings.biliPoolLanePort !== null,
+        routerPort: settings.biliPoolRouterPort !== null,
+        homeMaxBytes: settings.biliPoolHomeMaxBytes !== null,
+        stateDir: settings.biliPoolStateDir !== null,
+        healthMs: settings.biliPoolHealthMs !== null,
+      },
+      lanePort: eff.lanePort,
+      routerPort: eff.routerPort,
+      stateDir: eff.stateDir,
+      bili: biliDetected ?? detectBiliInstall(eff.script),
+      router: biliRouter === null ? null : biliRouter.status(),
+      routerError: biliRouterError,
+      note: biliRouterNote,
+      startError: biliPoolStartError,
+    }
+    if (biliPoolHandle === null) {
+      return {
+        enabled: eff.enabled,
+        attached: false,
+        ...base,
+        reason: eff.enabled
+          ? (biliRouterError ?? biliPoolStartError ?? '启动中')
+          : '总开关未开启（config.biliPool 或设置页）',
+        lanes: [],
+        healthy: [],
+      }
+    }
+    try {
+      // 顺序要紧：池自己的 status 里也带 enabled（表示句柄存在），
+      // 生效开关必须以设置页/配置算出来的 eff.enabled 为准，所以它放在最后。
+      return { ...base, ...(await biliPoolHandle.status()), enabled: eff.enabled }
+    } catch (err) {
+      return { enabled: eff.enabled, attached: false, ...base, reason: `读取池状态失败：${String(err && err.message ? err.message : err)}`, lanes: [], healthy: [] }
+    }
+  }
+
+  if (biliPoolEffective().enabled) {
+    prepareBiliRouter()
+    void startBiliPoolNow()
+  }
   /* ==================== CodeArts 凭据镜像 ==================== */
   //
   // 把 dsh-codearts 账号库里的 AK/SK/token 持续写进 bili 重签用的 credentials ref。
@@ -6639,15 +7195,19 @@ export function apply(ctx, config = {}) {
     disposeAgentError()
     disposeStop()
     if (qoderShimHandle) qoderShimHandle.stop()
+    if (qoderImageBudgetHandle) qoderImageBudgetHandle.stop()
     if (traeShimHandle) traeShimHandle.stop()
     if (doubaoShimHandle) doubaoShimHandle.stop()
     void stopLanGatewayNow()
+    void stopBiliPoolNow()
     if (resignBridgeHandle) resignBridgeHandle.stop()
     if (routeDisposer) routeDisposer()
     // 兜底闹钟随插件一起结束：卸载后既没人投递，也不该再留定时器
     for (const timer of continuationTimers.values()) clearTimeout(timer)
     continuationTimers.clear()
-    // 卸载即刷新待写样本，否则最近 1.5s 内的采样会随进程一起消失
-    flushMetrics()
+    // 卸载即收尾落盘：线程路径每条样本都是当场写下去的，这里只需结束线程；
+    // 退路路径仍有 1.5s 的待写窗口，必须刷新一次。
+    if (metricsWriter !== null) { metricsWriter.stop(); metricsWriter = null }
+    else flushMetrics()
   }, 'model-failover-manager: unmount')
 }

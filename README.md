@@ -307,7 +307,7 @@ Providers Hub 的安装 spec 用插件市场里这条的包名 `dsh-providers-hu
    - 这类失败重试没有意义、换模型才有意义；换到哪个由分组路由决定，诊断不改变切换路径。
 3. **判定 bili 是否在压缩**：只读全局量 `__BILI_DSH_COMPACTION_VERDICT__`，值为 `'active'` 才算在压缩。它由 bili 在 dsh-native 的 `apply(ctx)` 里、`plan.mode !== 'off'` 时无条件置位——只要 bili 原生通道启用就是 `active`，不需要压缩代理真的连上，也不依赖端口、鉴权与网络；`bili-compaction-gate` 读的是同一个量，两边判定不会分叉。bili 没启用时宿主自带压缩还在跑，这些 provider 照常有压缩。
 
-「压缩旁路」要四个条件同时成立：`compactionGuard` 开着、provider 在 `uncompressedProviders` 名单里、bili 此刻在压缩，**并且** shim 没有接管它。前三条缺一条都不算；shim 装上之后 qoder/qodercn 的请求已经以明文进 bili，压缩照常发生，因此它们自动退出这份名单、路由也不再被降级。
+「压缩旁路」要四个条件同时成立：`compactionGuard` 开着、provider 在 `uncompressedProviders` 名单里、bili 此刻在压缩，**并且** shim 没有接管它。前三条缺一条都不算；qoder 这一格有两种「覆盖」方式：shim 装上之后 channel-pack 那份加密器的请求已经以明文进 bili；而 `@dmh2002/dsh-connect-qoder` 本来就把明文 OpenAI 发到自己的 loopback（`native-loopback`），bili 不看主机名照样压缩。两种都让该 provider 退出这份名单、路由也不再被降级；只有 `encrypted`（加密器在跑但 shim 没接管到运行时那份）才算真旁路。
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
@@ -321,7 +321,7 @@ Providers Hub 的安装 spec 用插件市场里这条的包名 `dsh-providers-hu
 | 环节 | 归一方式 |
 | --- | --- |
 | 压缩旁路守卫 `compressionGapOf` | 先 `bareProvider(provider)` 再查 `uncompressedProviders`，返回的也是裸名 |
-| qoder shim 覆盖判定 `qoderShimCovers` | `QODER_SHIM_PROVIDERS.has(bareProvider(provider))` |
+| qoder shim 覆盖判定 `qoderShimCovers` | 先按 `QODER_IDENTITY_PROVIDERS`（`qoder` / `qodercn` / `qoder-global`）剥裸名，再按 `qoder-route-kind.mjs` 判这条路由的压缩形态：`native-loopback`（connect-qoder 的明文 loopback，bili 原生压缩）与 `shim-patched` 都算已覆盖，`encrypted` / `unknown` 不算 |
 | trae shim 覆盖判定 `traeShimCovers` | 同上；并额外要求该 provider 的**某一条注册表路由**出现在 `status.targets` 里（`trae-global` 没接管、`trae` 接管了时不能被当成全覆盖） |
 | 豆包 shim 覆盖判定 `doubaoShimCovers` | 同 trae；豆包在注册表里也是 `caa-doubao` 这类带前缀 id，按裸名比 |
 | shim 认领 adapter（三家） | `collectShimRegistrations` / `collectAdapters` 按裸名分组、**同裸名的多条活路由逐条全收**（`ofm-qoder` 与 `caa-qoder` 各有一份加密器拷贝，只收一条会有另一条静默直发） |
@@ -421,6 +421,7 @@ lastExchange.diff[1] = {kind:"shrunk", role:"user", beforeLen:6003, afterLen:410
   "biliActive": true,
   "uncompressedProviders": ["qoder", "qodercn"],
   "shimCovered": ["qoder", "qodercn"],
+  "qoderRoutes": [{ "id": "qoder", "kind": "native-loopback", "baseUrl": "http://127.0.0.1:51234/v1" }],
   "downgradedModels": [{ "groupId": "g-1", "provider": "qoder", "model": "..." }],
   "degradedSessions": [{ "sessionId": "...", "provider": "qoder", "model": "..." }],
   "lastDiagnosis": { "at": 1730000000000, "provider": "qoder", "model": "...", "code": "CONTEXT_LENGTH_EXCEEDED", "hint": "billion-context（bili）现在是唯一的压缩器，但…" }
@@ -430,6 +431,7 @@ lastExchange.diff[1] = {kind:"shrunk", role:"user", beforeLen:6003, afterLen:410
 - `enabled` / `biliActive`：守卫开没开、bili 此刻是不是唯一压缩器。任一为 `false`，下面两份名单都说明不了「此刻真的拿不到压缩」。
 - `uncompressedProviders`：生效中的名单。
 - `shimCovered`：名单里已被压缩 shim 改道的 provider。它们不再计入 `downgradedModels` / `degradedSessions`——请求已经以明文进 bili，压缩照常。
+- `qoderRoutes`：qoder 家族每条在线路由此刻的压缩形态（`id` / `kind` / `baseUrl`）。`kind` 见「connect-qoder」一节：`native-loopback` 就是 connect-qoder 那种靠 bili 原生压缩的明文 loopback，它虽在 `uncompressedProviders` 名单里却算已覆盖、不降级。
 - `downgradedModels`：所有启用分组里会被降为兜底的条目，最多 50 条。不剔除当日失败、或此刻不在任何启用闸门内的条目——它们本来也不参与路由。
 - `degradedSessions`：本插件已接管、且生效模型落在名单里的会话，也就是此刻正跑在无压缩链路上的那些。
 - `lastDiagnosis`：最近一次压缩旁路失败的结论（`at` 是毫秒时间戳）；一次都没发生过时为 `null`。
@@ -470,6 +472,39 @@ lastExchange.diff[1] = {kind:"shrunk", role:"user", beforeLen:6003, afterLen:410
 - `targets`：实际打了补丁的目标。出现 `pack:__mfQoderEncryptor` 才说明接管了运行时真正在跑的那份加密器。
 - `hookRepair`：`pack.js` 注入口的检查结果，`copies` 逐份列出（`plugins` 与 `profile:<name>` 是两份不同文件，宿主读的是后者）。`repaired` 表示刚补回（下一次宿主启动生效），`pending-restart` 表示文件里有、进程还没执行到。
 - `portals` / `seenRequests`：在 adapter 的 `fetchImpl` 上装的观测点数量与经过它的请求数。它只用来确认「请求到底走向 shim 还是直连加密端点」，不参与压缩。
+
+### connect-qoder：明文 loopback，无需 shim；但要补图片预算
+
+`@dmh2002/dsh-connect-qoder`（免费渠道页签里那张 Qoder 卡，注册裸 id `qoder` / `qoder-global`）和上面那些 WASM 加密渠道**不是一回事**：它是 pi-ai 适配器，请求是**明文 OpenAI**，发到它自己进程内的 loopback shim（`http://127.0.0.1:<port>/v1/chat/completions`），再由那个 shim 加密发上游。bili 的 `isModelApiUrl` 只认路径后缀 `/chat/completions`、**不看主机名**（`hoplessForLoopback` 也只去 proxy hop，不跳过压缩），所以这条 loopback 请求天然会被 bili 压缩后回投——它**不需要本插件的 qoder 压缩 shim**，也不该被当成旁路降级。
+
+`qoder-route-kind.mjs` 负责把这件事判清楚，`/status.compressionGuard` 的 `qoderRoutes` 逐条给出形态：
+
+| 形态 | 含义 | 守卫怎么算 |
+| --- | --- | --- |
+| `native-loopback` | connect-qoder 这类明文 loopback（adapter 的 baseUrl 是 `127.0.0.1` / `localhost`） | 已覆盖（bili 原生压缩），不降级 |
+| `shim-patched` | 有 `prepareInfer` 的 WASM 加密器，且已被 qoder 压缩 shim 接管 | 已覆盖 |
+| `encrypted` | 有 `prepareInfer` 但 shim 没接管到运行时那份 | 旁路（降级 + 诊断） |
+| `unknown` | 注册表里找不到这条路由、或结构不认识 | 保守按未覆盖 |
+
+判定先按**精确 id** 取注册表条目（多前缀下不会被同裸名的另一条抢走），再退回按裸名扫第一条活 adapter。
+
+#### 图片预算运行时补丁（`qoder-image-budget.mjs`）
+
+connect-qoder 自建的 resolved profile 只填了旧字段 `requestImageMaxBytes`，缺 DSH 0.2.3 起 `resolveImageRequestBudget` 要读的 `requestImageBudgetCount`：
+
+```
+allocatedBytes = floor(maxRequestImageBytes / requestImageBudgetCount / 4) * 3 = NaN
+maxImageBytes  = min(NaN, maxImageBytes ?? catalogBytes ?? 1 MiB)             = NaN
+```
+
+NaN 一路传到 `attachment-local/src/request-image.ts` 的 `checkedInteger`（NaN 会穿过后面的 `< 1` 判断），贴图就报 **`Image request maxImageBytes must be a positive integer.`** —— 和上下文压缩无关。
+
+本插件在**运行时**给那个 profile 对象补两个键，不改第三方包、不改任何磁盘文件（补丁只落在内存里，重启宿主即消失；注意是就地改写，停用插件不会把已补的字段抹掉，要恢复得重启）：
+
+- `requestImageBudgetCount = 14`：14 是让 20 MiB 的均分份额仍高于 1 MiB 的除数（`floor(20971520/14/4)*3 = 1_123_473`；15 只剩 1_048_575、差 1 字节，20 只有 786_432）。
+- `maxImageBytes = 1 MiB`：旧字段名在新宿主 resolved profile 上的落点，同时给出，cap 稳定落在 1 MiB。
+
+`startQoderImageBudgetFix` 与 shim 一样**可重试认领**（connect-qoder 与本插件谁先 apply 没有保证）：主路径是订阅 `llm/adapters-updated`，adapter 一注册进来就补，不用等；`unref` 定时器（1.5s）作兜底，事件没挂上或 adapter 被重建时仍能补上。现场看 `/status.qoderImageBudget`（`patchedProfiles` / `patchedAdapters` / `budgets` / `eventHooked` / `lastError`）。
 
 ### trae 压缩 shim
 
@@ -536,6 +571,99 @@ TRAE 的推理请求走自己的 SOLO wire：`POST /api/agent/v3/llm_utils_chat`
 `doubao` 默认**不在** `uncompressedProviders` 里（与 trae 一样）：名单的作用是「shim 没跑起来时把它降为兜底候选」，而豆包只在历史极大时才撞上限，强行降级会把只用豆包的分组挤空。想在这种时候也避开它，把 `doubao` 加进名单即可——shim 一旦接管，覆盖判定会让它自动退出名单。
 
 ⚠️ 一个容易误读的现象：bili 的折叠是**会话级、逐轮累积**的。真实会话压得极狠（`bili.log` 里 `inbound=13.6MiB, outbound=327.8KiB` 这样的比例），但一次性的探针会话只拿到协议注入，正文反而略涨 —— 那不是 shim 没工作，是 bili 那边的块还没成形。
+
+### bili 多实例池（`config.biliPool`）
+
+bili 的压缩是**单进程、单线程**的：`node:sqlite` 是同步 API，压缩与索引写入都跑在它自己的事件循环上。库长到几个 GB、WAL 攒到几百 MB 时，`bili.log` 里会出现 `slow-ingest: took=4623ms … starving the event loop (#5744)`，连带宿主侧 `watcher registration … failed (TimeoutError)`——那条超时是 2 秒硬超时，代理一旦卡住必然报。
+
+要增并发只能加进程，而**分流点只有一处**：bili 的 dsh 插件把**两类**流量都发往它 attach 的那个 origin（代码里叫 `register.base` / `state.origin`）——
+
+- 模型调用：它的 `globalThis.fetch` 补丁把上游 URL 改写成 `readyOrigin(state) + 原 path`；
+- 工具与 `/__bili/` 控制面：`forwardTool(register.base, …)`。
+
+而这个 origin 不是写死的：`verifyAttachAndRecover()` 读环境变量 **`BILLION_CONTEXT_ATTACH`**，用 `GET /__bili/plugin/manifest` 校验版本后，把 `state.origin = register.base` 指向它。所以本插件在自己的端口上起一个**会话感知路由**，再把这个变量指过去，两类流量就一起进了分流点。
+
+```
+DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127.0.0.1:18999  本插件路由
+                                                              ├─▶ 18793  bili 自己的实例（默认/home，池负责拉起）
+                                                              ├─▶ 18800  lane-0 / index.db
+                                                              └─▶ 18801  lane-1 / index.db
+```
+
+**默认实例必须由池自己提供**：一旦宣告了附着目标，bili 就明确拒绝再派生第二个实例（`explicit attach target … unreachable — NOT spawning a second instance; re-checks continue`），路由的 home 就没有着落，所有请求会 `ECONNREFUSED`。所以池在起 lane 之前先把 `biliPoolLanePort` 上的默认实例拉起来（端口上已经有人应答就沿用），并且**不给它设 `BILI_SESSIONS_DIR`**——它用 bili 自己配置里的 `sessions.dir`，老会话与它们的压缩状态原样保留。池停止时默认实例**故意留着**：它就是 bili 本来会自己拉起的那个代理，池撤掉后宿主会重新收养它。默认实例起不来时，池撤回附着宣告并收掉路由，让宿主退回它自带的单实例。
+
+**为什么前四版都失败了**（都是实测，不是推测）：
+
+1. 在 bili 的 lane 端口上放路由 → `EADDRINUSE`，那个端口是 bili 自己占的。
+2. 改写 `globalThis.fetch` → 只能改到模型调用。实测池挂载 90 秒，宿主 fetch 链上**一条 `/__bili/` 请求都没有**，控制面走 bili 自己的 fetch 实现。被分到 lane 的会话因此 `acp_status` 一律 `404 unknown plugin conversation`。
+3. 伪造 bili 实例记录 → 被 codeFingerprint + lifecycle gate 拦住。
+4. 把既有大会话分到空 lane → 那台要把整段历史重折一遍，4.2M token 的会话折到 `preflight round 12/32` 都不收敛，那一轮永远回不来。
+
+路由这一版把 2 和 4 一起解决了：控制面进了分流点（工具跟着会话走），并且老会话不搬家。
+
+**`sticky.json` 的 `v` 从 3 升到 4，旧表整表作废**：v3 的槽位算法与"探测失败就重新分配"是绑在一起的，升级后不能沿用它的映射，否则会把已经分裂的会话继续按旧映射乱派。v4 启动时粘性表为空，靠归属扫描把每条会话收回它此刻真正有状态的那台，顺带把已经分裂的状态愈合掉（一个会话只认一台）。
+
+- **粘性**：按会话 id（`x-bili-plugin-conversation`，兜底 `x-bili-session`）钉死在一个实例上；压缩状态按会话存在**各自**的 `index.db` 里，会话漂移等于丢缓存前缀、整段重发。粘性表落盘（`sticky.json`，`v:4`），重启后前缀缓存仍落在同一台。**粘性只会被"这条会话第一次被认领"写一次，之后任何健康抖动都不许改写它**：归属的那台暂时没通过探测时，这一条交给默认实例跑（`degradedHome` 计数），粘性原样留着，等那台回到健康列表就自动回去。旧版会在探测超时后把会话重新分配到别的 lane，于是同一个会话在两台实例上各有一份状态——那正是"压缩状态被撕成两份"的根因。
+- **归属扫描**：除了粘性表，路由还会扫**默认实例 + 所有见过的 lane** 的会话索引（`/__bili/sessions`，TTL 5 秒、单台超时 800 毫秒），按 `requests` 最大的那台认领"索引里已经有它"的会话（`adoptedOwner` 计数）。它与粘性表互为兜底：粘性表丢了（比如升级作废了旧表）也能靠扫描把会话收回原位，而不是当新会话重新分配。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
+- **死掉的 lane 会退役**：一台永久读不到索引、且已经不在发布列表里的 lane，连续三次扫描都读不到就**移出扫描目标**（状态里的 `retiredLanes`），之后每 30 秒试探一次、能读到就重新纳入。不这样做的话"读不全"会永远成立，一台死 lane 就能让整个池悄悄退回单实例。仍在发布列表里的 lane 不归这条规则管——先由健康探测摘掉，才轮到退役。
+- **子代理（fork）跟随父会话**：`POST /__bili/plugin/fork` 的 body 用 `parentConversationId` / `childConversationId`，路由按**父**的归属选实例，并把**子**会话粘到同一台——否则子代理的模型请求会被当新会话分到别的 lane，父会话折叠好的块继承不到（bili 在目标实例上找不到父就 `starting fresh`）。父认不出就整条走默认实例并把子钉在默认实例；目标实例拒连则回退默认实例并把子改钉在默认实例。fork body 带父前缀可能很大，路由只读前 64 KiB 取 id、其余流式转发。
+- **工具调用只在 body 里带会话 id**：`POST /__bili/plugin/tool` 一个会话头都不带，只有 `{conversationId}`。路由因此会**读小型控制请求的 body**（≤64 KiB）取身份；模型请求绝不缓冲。
+- **控制面认会话、不认回合**：已经分到某个实例的会话，它的控制面就去那台（粘性表和归属扫描都认）；认不出会话的（watcher 注册、`/status`、manifest、关机）留在 bili 自己的默认实例上，那里是它 attach 的家。**绝不拿 `x-bili-turn-id` 选实例**。
+- **插件注册扇出**：`/__bili/plugin/register` 同时发给默认实例和全部 lane（响应取默认实例那份），每台都认这个插件。
+- **老会话不搬**：首次见到的会话要过两道闸——所有实例的会话索引里都没有它，且请求体不超过 `biliPoolHomeMaxBytes`（默认 1 MiB）；体积未知（chunked）也一律留在原地。
+- **槽位固定**：新会话按 `hash(会话 id) % 16 % 当前 lane 数` 选槽位。lane 数量变化只会让一部分会话换槽位，而不是像旧版那样**全部**会话重新洗牌。
+- **不缓存流**：请求体可达数 MiB，SSE 逐帧直通，首字延迟不受影响。
+- **失败姿态**：lane 在**一个字节都没发出去**之前拒连，就改回默认实例重发一次；一旦已经发出，绝不重放（重放等于重复一次非幂等生成）。一个 lane 都没有时路由照样工作，一切交给默认实例。
+- **lane 目录互不共享**：每个 lane 用自己的 `BILI_SESSIONS_DIR`（`<stateDir>/lane-N/sessions`）。bili 对"两个进程写同一个 sessions 目录"只 warn 不拦（#394），靠自律。默认实例不设这个变量，用的是 bili 自己的 `sessions.dir`。
+- **健康探测走本地接口**：探测打的是 `/__bili/sessions`（实例自己回答），不是通用路径——不认识的路径会被 bili 转发到模型上游，存活判定就会依赖网络与上游心情，还会把 bili 日志刷满转发的 403。判定口径仍是「有 HTTP 响应且不是 5xx 就算活着」。**进程没了立即摘除；活着但没应答要连续三次才摘**——单次探测超时就把 lane 摘掉，会让它上面所有会话一起"失忆"。
+- **面板是单实例视角**：bili 的 `/__bili/` 面板只显示**它自己库里**的会话。被分到 lane 的会话要看它得去那台的端口；设置页的池卡片直接列出"会话 → 端口"，点端口即开对应实例的面板。
+
+代价与前提，打开前先认：
+
+1. 每个 lane 是独立进程，空载约 150–200 MB RSS；`lanes: 2` 大约多占 300–400 MB。
+2. 每个 lane 一个独立库，**跨实例不共享压缩状态**。新库对老会话没有前缀缓存，那一轮会整段重发一次。
+3. 它替换的是宿主原本那条压缩链路，属于换实现而不是加开关——所以出厂关闭。
+4. **路由是单点**：bili 对「显式附着目标不可达」的处理是**不再派生第二个实例**，所以路由必须在 bili 完成附着校验之前就绑好端口，而默认实例也必须由池提供（见上）。绑定失败或默认实例起不来时，本插件立刻撤回环境变量并把原因写进 `/status`，此时宿主退回它自带的单实例，功能不受影响。
+5. **换路由端口要重启宿主**：bili 只在 attach 校验时读一次 origin。改 `biliPoolRouterPort` / `biliPoolLanePort` 之后，界面会提示需要重启；只改实例数、基准端口、状态目录、探测间隔则立刻生效。
+6. **没装 bili 时本项自动不启用**：`detectBiliInstall()` 先做纯文件系统探测，找不到 `billion-context` 就不起 lane、不绑端口、不碰环境变量，`/status.biliPool.bili` 会写明原因；本插件其它功能完全不受影响。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `biliPool` | `false` | 总开关。开才起路由与 lane |
+| `biliPoolLanes` | `2` | 实例数（1..16）。单核打满的瓶颈按实例数线性摊开，但每个都吃内存 |
+| `biliPoolBasePort` | `18800` | 第一个 lane 的端口，第 N 个是 `base + N` |
+| `biliPoolLanePort` | `18793` | bili 自己那个实例的端口，路由把它当**默认实例**（一切认不出的流量都交给它）。改它要跟 bili 的 `port-zone.json` 一致 |
+| `biliPoolRouterPort` | `18999` | 本插件路由的端口，`BILLION_CONTEXT_ATTACH` 指向它。不能与默认实例端口、lane 端口段相同 |
+| `biliPoolHomeMaxBytes` | `1048576` | 首次见到的会话，请求体超过它（或体积未知）就留在默认实例 |
+| `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 目录、池清单 `pool.json`、粘性表 `sticky.json` 的根。与 bili 自己的 `sessions.dir` 同根不同文件（lane 在子目录里）。默认跟着 `DSH_HOME` 走，换机器不用改；要放到别的盘就在设置页改（写进 `settings.json`，`bili-pool.mjs` 也会读这个值） |
+| `biliPoolHealthMs` | `5000` | 上游健康探测间隔（毫秒，≥1000）。探测只影响"哪些 lane 能接流量"，不改已经粘好的分配 |
+| `biliPoolScript` | `$DSH_HOME/profiles/web/node_modules/billion-context/dist/index.js` | lane 实际执行的 bili 入口 |
+
+这一组也能在 **设置 → 模型故障转移 → 「bili 多实例池（压缩并发）」** 里改：开关、实例数、基准端口、默认实例端口、路由端口、首见上限、状态目录、探测间隔，外加「重启池」和「跟随配置」。界面上的值存 `settings.json`（`null` = 跟随上面这张表），改动由宿主**停旧起新**完成——实例数、端口、状态目录任何一项变化都要换掉整棵进程树，重建是唯一能保证新参数全量生效、旧 lane 不残留的顺序。对应的接口是 `POST /api/model-failover/bili-pool`，请求体 `{ enabled, lanes, basePort, lanePort, routerPort, homeMaxBytes, healthMs, stateDir, restart }`，返回重建后的 `/status.biliPool`。
+
+**怎么确认它在工作**：`GET /status` 的 `biliPool` 段给出 `attached`、`bili`（安装检测结果）、`router`（`listening` / `port` / `byPort` 各实例实际分流计数 / `modelRouted` / `modelHome` / `keptIndexed` / `keptNoIndex` / `degradedHome` / `adoptedOwner` / `forkRouted` / `forkHome` / `controlLane` / `fallbackHome` / `sticky` / `indexComplete` / `errors`），以及每个 lane 的 `alive`/`health`。`attached: false` 时 `reason` 会说清是路由没绑上、bili 没装、还是 lane 全都没通过探测。
+
+新增的几个计数怎么读：`adoptedOwner` 是靠归属扫描认领回来的会话数（粘性表里没有、但某台实例的索引里有它）；`degradedHome` 是"归属实例暂时不可用、这一条交给默认实例跑但粘性没动"的次数；`keptNoIndex` 是"归属扫描没读全、因此没敢新分配"的次数；`forkRouted` / `forkHome` 是子代理采纳请求分别去了 lane 还是默认实例；`indexComplete` 为 `false` 说明至少有一台实例的索引读不到，此刻新会话会一律留在默认实例；`retiredLanes` 列出已被移出扫描目标、正在被低频试探的 lane 端口。
+
+判断"真生效"只看两个数：**发过消息之后 `router.requests` 必须增长，且 `router.modelRouted` 增长**。`requests` 一直是 0 说明 bili 没有附着到路由上（多半是宿主启动时本插件还没绑好端口，或路由端口在它校验之后才生效）——此时池等于没接管，重启宿主即可。`requests` 增长而 `modelRouted` 不增长，说明流量都按规则留在了默认实例（全是老会话或体积超限），这也是正确行为。
+
+不开宿主也能单独验池：
+
+```sh
+node bili-pool.mjs start --lanes 2 --base-port 18800
+node bili-pool.mjs status
+node bili-pool.mjs stop
+```
+
+它会看和宿主同一份配置：状态目录按 `BILI_POOL_STATE` → 设置页写进 `settings.json` 的 `biliPoolStateDir` → `$DSH_HOME/bili-state` 的顺序取，bili 入口按 `BILI_POOL_SCRIPT` → 本机 DSH profile 里的 `billion-context` 的顺序找；找不到就报出原因并退出，不会去起一堆注定失败的进程。
+
+路由本身的判定逻辑不依赖真 bili，自带一份自检（三个假实例顶在前面，读响应就知道请求去了哪台；覆盖粘性不改写、归属认领、索引读不全不分配、fork 跟随父会话与拒连回退、大 fork body 流式转发等）：
+
+```sh
+node bili-pool.selfcheck.mjs
+```
+
+lane 进程继承宿主的环境变量，所以 bili 自己的旋钮照旧有效。真正和"卡顿"直接相关的两个：`BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES`（给 WAL 设上限，避免它涨到几百 MB 后每次保存都在做检查点）与 `BILI_PERSIST_DEBOUNCE_MS`（把一次保存拆成多次写入的频率压下来）。这两个不需要改代码，写在启动脚本的 `set` 里即可被所有 lane 继承。
 
 ## 安装
 
@@ -621,7 +749,14 @@ token 列的排序键跟大字是同一个数（区间内总量），不按历�
 
 采样**不设条数上限**：每个模型保留启动以来的全部调用样本。条数上限会把「所选区间」偷换成「最近 N 条」——筛选早一点的日期、或模型一天里跑上万次，成功率和 token 合计就只是最后一段的和。单条样本只有几十字节，按条数砍掉的是用户要看的历史。
 
-样本会落盘到 `dataDir/metrics.json`（全量样本，写盘防抖 1.5 秒、卸载时强制刷新），所以看板数据跨重启保留。老样本缺 token 字段时按「无数据」处理，不补 0。
+样本会落盘到 `dataDir/metrics.jsonl`（追加式日志，一行一条；写盘由单独的 worker 线程持有，主线程只投递一行增量），所以看板数据跨重启保留。老样本缺 token 字段时按「无数据」处理，不补 0。
+
+改造前的写法是「每次落盘把全量样本 `JSON.stringify` 后整份覆写」，样本又不设上限——文件长到 65 MB 后每 1.5 秒就有一次几百毫秒的主线程停顿（`Ineffective mark-compacts` 的那类抖动，也是「发消息偶尔卡一下」里属于插件的那部分）。现在：条目只追加、旧 `metrics.json` 首次启动时由 worker 原样搬成首行快照（65 MB 实测约 1 秒，全程不占主线程），之后每条样本一次几十字节的写入。
+
+线程分工一句话：**插件只有一个 worker（采样落盘）**。路由判定、并发闸门、SSE 帧处理、HTTP 接口全在宿主主线程上——它们是每个请求的关键路径，搬进线程只会多一层 IPC 延迟；而 `UV_THREADPOOL_SIZE` 只加速 libuv 的文件 / 加密 / 压缩等原生异步，不会让 JS 并行。
+
+想清空看板历史：删 `metrics.jsonl` 即可（`metrics.migrated` 标记还在，旧 `metrics.json` 不会被搬回来）；连标记一起删则下次启动重新从旧文件迁移。
+
 
 ### 一行 = 一条路由 + 一个模型
 
@@ -793,6 +928,9 @@ curl http://192.168.0.100:47021/v1/responses \
 | `failed.json` | 按使用日（默认北京时间 8:00 为界）记录的失败模型（含错误码与原因） |
 | `settings.json` | 界面设置：模型选择是否用弹窗（`dialogMode`）、看板排序、默认并发覆盖值、账号换号开关（`ofmAccountHandoff`）、凭据镜像开关与间隔覆盖值（`resignBridgeEnabled` / `resignBridgeIntervalSeconds`）、局域网转发开关与端口覆盖值（`lanEnabled` / `lanPort`；`null` = 跟随 config）。只记用户改过的值；没写过 `dialogMode` 时按出厂值（弹窗）运行 |
 | `model-concurrency.json` | 按模型记录的并发上限（`路由身份/模型` → 上限），对所有分组生效。同名不同插件的两条路由各有一份；用户按裸名配过的值仍被当作别名读到 |
+| `metrics.jsonl` | 看板采样日志：一行一条（首行是历史快照）。每条样本追加一行，由单独的写盘 worker 写入，不占主线程 |
+| `metrics.migrated` | 迁移标记：存在即表示旧 `metrics.json` 已搬进日志，不会被重复搬运 |
+| `metrics.json` | **旧格式**（整份 JSON、每次全量覆写）。迁移后不再写入，只作迁移源保留，确认不回退后可手动删除 |
 
 重试规则不在这里：它属于 `dsh-llm-error-retry`，存在 `$DSH_HOME/llm-error-retry/`（`rules.json` 保存界面改过的规则，`status.json` 是等待与最近事件）。两个插件的目录互不读写。
 
@@ -827,6 +965,15 @@ curl http://192.168.0.100:47021/v1/responses \
 | `codeartsResignBridge` | `true` | CodeArts 凭据镜像总开关（原 `dsh-codearts-resign-bridge` 的功能）。关掉后不再向 `credentials` 的 ref 写账号凭据，bili 的重签会重新退化成「匹配不到 → 403」 |
 | `codeartsResignBridgeIntervalSeconds` | `10` | 镜像同步间隔（秒，下限 10、上限 3600）。界面里改过的值存 `settings.json`，优先于这里 |
 | `codeartsResignBridgeFallbackRefs` | `["CODEARTS_ACCOUNT_FFEFCE9A", "CODEARTS_ACCOUNT_8B3F0C8E"]` | `jet-hub/state.json` 里的候选 ref 不够分给每个账号时，按顺序用这些 ref 补齐 |
+| `biliPool` | `false` | bili 多实例池总开关：在本插件自己的端口上起会话感知路由，用 `BILLION_CONTEXT_ATTACH` 让 bili 附着过来，把模型调用与工具/控制面一起摊到 N 个进程（见「与 billion-context 的配合 → bili 多实例池」）。打开即替换宿主原本那条压缩链路；没装 bili 时自动不启用 |
+| `biliPoolLanes` | `2` | 池内实例数（1..16） |
+| `biliPoolBasePort` | `18800` | 第一个 lane 的端口 |
+| `biliPoolLanePort` | `18793` | bili 自己那个实例的端口；路由把它当默认实例 |
+| `biliPoolRouterPort` | `18999` | 本插件路由的端口，`BILLION_CONTEXT_ATTACH` 指向它。改它要重启宿主 |
+| `biliPoolHomeMaxBytes` | `1048576` | 首次见到的会话，请求体超过它就留在默认实例 |
+| `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 目录、`pool.json`、`sticky.json` 的根 |
+| `biliPoolHealthMs` | `5000` | 上游健康探测间隔（毫秒） |
+| `biliPoolScript` | `$DSH_HOME/profiles/web/node_modules/billion-context/dist/index.js` | lane 执行的 bili 入口 |
 
 所有时间口径固定按**北京时间**计算，与宿主机时区、`TZ`、`LANG` 无关。路由闸门的时段（`gates[].windows[].from`/`to`）的小时与判定用到的星期（`gates[].weekdays`，0=周日…6=周六）都按北京时间解释。
 
@@ -846,7 +993,17 @@ curl http://192.168.0.100:47021/v1/responses \
 | `provider-prefix.mjs` | provider 前缀换算（纯函数，无副作用）：六个插件各一个前缀、`bareProvider` / `providerEquals` / `liveProviderIdOf` 用的身份与等价判断、免费渠道认领算法。背景见「六个免费渠道插件的 provider 前缀」 |
 | `lan-gateway.mjs` | 局域网转发网关（纯 Node `http`，不认识任何路由规则）：OpenAI 兼容的 `/v1/models`、`/v1/chat/completions` 与 `/v1/responses`（两种方言共用同一份候选循环）、SSE 与非流式两种回包、组内候选静默切换；`/healthz` 回传 `build` 字段，便于确认端口跑的是哪一版。路由解析、候选挑选与失败记账全部由 `host.mjs` 通过 `runtime` 注入 |
 | `codearts-resign-bridge.mjs` | CodeArts 凭据镜像（原独立插件 `dsh-codearts-resign-bridge` 的功能，已并进来）：读账号库与候选 ref，把每个可用账号写成 bili 认识的字段 |
+| `bili-pool-host.mjs` | bili 多实例池的宿主侧接线：起 lane、只把通过健康探测的实例发布给路由；探测失败要连续三次才摘除（进程没了立即摘）；路由缺席（没装 bili / 端口被占）时整套不启动并把原因报给 `/status`。对外只暴露 `status()` / `stop()` |
+| `bili-lanes.mjs` | lane 生命周期（纯 Node）：按 `BILI_SESSIONS_DIR` 起进程、探 `/__bili/sessions`、写 `pool.json`、按端口实况决定能不能杀旧 pid（端口空闲说明 pid 已被系统回收，绝不杀） |
+| `bili-router.mjs` | 分流点本体：会话感知的反向代理，绑在本插件自己的端口上并由 `BILLION_CONTEXT_ATTACH` 宣告给 bili。模型请求按会话粘性分流，工具/控制面跟着会话走，fork 跟随父会话，插件注册扇出到全部实例，老会话与超限体积留在默认实例；粘性只认领一次、不因健康抖动改写，另有跨实例归属扫描兜底；流式直通、连接未建立才回退、已发出绝不重放。含 `detectBiliInstall()`（纯文件系统探测，没装 bili 就整套不启用） |
+| `bili-pool.selfcheck.mjs` | 路由的离线自检（不随包发布）：起三个假实例（各自回答自己的端口与可配置的会话索引），验证粘性不改写、归属认领、索引读不全不分配、死 lane 退役后恢复分流、fork 跟随父会话与拒连回退、大 body 流式转发、停路由拒连等 42 项断言 |
+| `bili-pool.mjs` | 池的 CLI（`start` / `status` / `stop`），不开宿主也能起停与体检 |
+| `metrics-writer.mjs` | 采样落盘的线程句柄：起 worker、投递一行增量、线程起不来时退回同步写整份 |
+| `metrics-writer.worker.mjs` | worker 本体：首次启动把旧 `metrics.json` 原样搬成快照行（不解析、不重写，65 MB 实测约 1 秒且不占主线程），之后逐条 `appendFileSync`；带 `metrics.migrated` 标记，删掉日志即可真正清空历史 |
+| `metrics-writer.test.mjs` | 写盘线程的定点自检（不随包发布）：迁移、追加、幂等、坏旧文件、删日志不复原 |
 | `qoder-compress-shim.mjs` | qoder 压缩 shim：截 `prepareInfer`、收压缩后的明文、重建 `ask` 并重新加密发上游；含 `pack.js` 注入口的自动补回、运行时加密器的延迟认领 |
+| `qoder-route-kind.mjs` | qoder 家族路由的压缩形态判定（纯函数）：`native-loopback`（connect-qoder 明文 loopback，bili 原生压缩）/ `shim-patched` / `encrypted` / `unknown`，供 `qoderShimCovers` 与 `/status.compressionGuard.qoderRoutes` 使用 |
+| `qoder-image-budget.mjs` | connect-qoder 图片预算运行时补丁：给它的 resolved profile 补 `requestImageBudgetCount` / `maxImageBytes`，修「Image request maxImageBytes must be a positive integer.」，不改第三方包 |
 | `trae-compress-shim.mjs` | trae 压缩 shim：接管 TRAE adapter 的 `fetchImpl`，把 SOLO body 折成 OpenAI 送进 bili 压缩、再以原始 SOLO body 为底还原后直发上游，回程把 OpenAI SSE 重建为 SOLO 事件；失败一律退回原始行为 |
 | `doubao-compress-shim.mjs` | 豆包压缩 shim：接管豆包 adapter 的 `options.fetchImpl`，把拍平的单块正文还原成 OpenAI messages 送进 bili 压缩、再以原始豆包 body 为底回填后直发上游，回程用本地存的原文重建豆包 SSE；失败一律退回原始行为 |
 | `doubao-compress-shim.selfcheck.mjs` | 豆包压缩 shim 的离线自检：拍平/还原的往返、body 转换、帧折叠与增量流式折叠、OpenAI SSE 重建，以及三条 e2e 贯通用例（含「响应头必须在上游结束前到达」） |
@@ -875,6 +1032,8 @@ curl http://192.168.0.100:47021/v1/responses \
 - `pack.js` 有两份副本（`$DSH_HOME/plugins/` 下的开发副本与 `$DSH_HOME/profiles/<name>/node_modules/` 下宿主真正 import 的那份），尺寸与 mtime 会不同。插件对每一份都做检查，`hookRepair.copies` 逐份列出；只补 `plugins` 那份是不够的。
 - 局域网转发监听 `0.0.0.0`，凭据是必选的 Bearer 令牌（首次开启自动生成，页签里可复制与重置），跨站请求默认不返回任何 CORS 头。这挡住的是「随手打开一个网页就能调」与「同网段设备直接白嫖」，挡不住拿到令牌的人：不要把它映射到公网，要跨网访问请自己套一层反向代理与认证。令牌以明文存在 `lan-token.txt`（0600），本机同用户可读。
 - cordis 4.0.0-rc.12（dsh 0.2.2-rc.3）把 `ctx.root` 换成了 `ctx[Context.root]`。插件给仍未适配的仓库外插件恢复了一个只读别名（否则它们抛 `cannot get property "root" without inject`，门面 pending、免费渠道零 provider）；这是垫片不是修根因，门面自身用的是新写法。
+- connect-qoder 的 `cq-` 门面与 `isolate` 条目还没写进 `$DSH_HOME/cordis.patch.yml`，所以这台机器上它注册的是裸 `qoder` / `qoder-global`。这不影响压缩（明文 loopback 走 bili 原生压缩）和图片预算补丁（按裸名认领），但撞号风险仍在：与 `ofm-qoder` / `caa-qoder` 同时在线时，裸名解析优先级由 `FREE_CHANNELS` 顺序决定。补上 `cq-` 门面后 `QODER_IDENTITY_PROVIDERS` 已含裸名，守卫无需再改。
+- 图片预算补丁只在 qoder 家族的 adapter 上生效，且只补「有 `maxRequestImageBytes` 却缺 `requestImageBudgetCount` / `maxImageBytes`」的 profile；connect-qoder 上游哪天自己把这两个字段补齐（DSH 0.2.2 那种），补丁会检测到已合规并跳过，不会覆盖它给的更宽上限。
 - 局域网转发只开放**路由分组**，不开放单个模型或整个供应商目录；想让某个模型单独对外，给它单独建一个分组。
 - 关掉总开关或某组后，**已经建立的连接不受影响**（正在生成的那次请求照常结束），只拒绝新请求。
 
@@ -910,8 +1069,8 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
 - Failed models are recorded per day together with the error code and latest message, and can be inspected and cleared from the dialog.
 - The *LAN* tab publishes routing groups over an OpenAI-compatible API (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`) on `0.0.0.0` (default port 47021) for other programs on the same network. The `model` field is the route name: a per-group alias, the group name when no alias is set, or the group id. A total switch plus a per-group switch decide what is exposed — a closed group disappears from `/v1/models` and answers 404, and both switches start out off. Gateway calls run through the host's own `llm.stream`, so they share the concurrency gate, the speed samples and the daily failed-model table with dialog sessions; seats already busy show up in the dashboard as in-flight. On failure the gateway silently moves to the next candidate in the group, so the client only ever sees one complete answer; once output has been committed it does not restart (a restart would duplicate content) and instead ends the SSE stream with an `error` event, a group with no selectable candidate answers 503 `no_candidate`, and a group whose candidates were all tried answers 502 `upstream_error` carrying the last candidate's failure code (for example `QUOTA_EXCEEDED`). The same groups are also served as `POST /v1/responses`, so clients that only speak the Responses dialect work through the same candidate loop with the same silent failover; that dialect ends on `response.completed` (never `data: [DONE]`), sends a `response.failed` event if the upstream dies after output started, rejects `previous_response_id` with 400 because nothing is stored, and answers `GET /v1/responses/:id` with 404. In the chat dialect, streams end the way OpenAI clients expect: both the success and the error path close with `data: [DONE]`, streaming `tool_calls` use `index` 0..n-1 with the id and function name sent once on the first fragment, and the model's reasoning arrives as `delta.reasoning_content`.  A client's `system`/`developer` text is sent as the first **system message** — except on `qoder` / `qodercn`, where it is sent as the first **user message**: those adapters only forward `options.system` into a top-level `systemText` payload field that their upstream ignores (an instruction stated there measured 0/4 compliance while the same text in a conversation turn measured 4/4). The form is chosen per candidate, so a request that tries a qoder route and then fails over to another channel gets each one the form it reads; the list is config's `lanSystemAsUserProviders`, default `["qoder", "qodercn"]` in bare ids. Every request needs an access token: `Authorization: Bearer <token>` (also `x-api-key: <token>` or `?api_key=<token>`), and a missing or wrong token answers 401; `/healthz` (which returns only `ok` and `build`) and the CORS preflight are the exceptions. The token is 32 random bytes generated on first enable, stored in `$DSH_HOME/model-failover-manager/lan-token.txt` with mode 0600, and can be shown, copied, or reset in the tab; a reset invalidates the old token immediately and hot-swaps the running listener onto the same socket. Because the port listens on `0.0.0.0`, the token is what gates access — but no CORS header is sent by default, so a page opened in a browser can neither send the token nor read a response unless config's `lanCorsOrigin` explicitly names its origin. Command-line and desktop clients are unaffected. Do not port-forward this listener to the internet.
 - Doubao (Providers Hub's `doubao` channel) posts its conversation to `/chat/completion` (singular), which is not one of the endpoints billion-context rewrites, so the request goes DIRECT and is never compressed while bili also disables the host's own `compaction-basic` — a long session then fails upstream validation with `豆包：上游错误 710020202：common invalid param`. The body has no `messages` either: `buildDoubaoChatBody()` joins the whole history into one `content_block` (`block_type` 10000), so role boundaries only exist inside a string. With `doubaoShim` on, the adapter's `options.fetchImpl` is wrapped: the flat prompt is parsed back into OpenAI messages (scanning for `' user: '` / `' assistant: '` line prefixes), sent to loopback `/doubao/<rid>/chat/completions` so bili compresses it, and the compacted messages are then written back into the **original** Doubao body (only `text_block.text` changes) and posted upstream with the original headers. The reply does not travel back through bili — its return leg drops Doubao's `event:` lines — so the shim keeps the upstream text under the rid and the wrapper fetches it from `GET /doubao-leg/<rid>`; the adapter still sees the frames it knows. The leg handed to bili must be **streamed frame by frame**: bili's first-byte watchdog and the adapter's first-token timeout both measure how soon the first byte arrives, and buffering the whole generation before `writeHead` leaves them waiting the entire turn — measured here at 180 s of zero bytes per request, surfacing as `上游读流失败：aborted` fallbacks and a frozen UI. Any failure falls back to the original response, and upstream errors (including `710020202`) pass through untouched. Port `47031`, loopback only.
-- Qoder models encrypt their bodies with a WASM codec, so billion-context cannot compress them. When `qoderShim` is on, `prepareInfer` is intercepted: the request leaves as plaintext OpenAI JSON (a path bili compresses), comes back to a loopback shim with the compacted `messages`, and is re-encrypted there with the original codec before going upstream. Responses are unwrapped on the way back: qoder's `data:{"headers":…,"body":"…"}` envelope frames become bare OpenAI frames with the `\n\n` framing bili needs, timing-only heartbeats are dropped, envelope errors are flattened to `{code,message,type:'model_error'}`, and non-event-stream replies pass through untouched. Leaving the envelope intact is what made bili report "stream truncated" and discard its reply record. The encryptor that actually runs is the one inlined into `dsh-our-free-model`'s `pack.js`, not the standalone package, so the shim patches that copy through a hook line it repairs automatically when an upgrade drops it. The shim itself hot-swaps on plugin reload (port and prototype patch live in a process-level slot), and request ids stay valid for retries so a 409 resend still works.
-- Every date and hour is computed in Beijing time (`Asia/Shanghai`), independent of the host's timezone, `TZ` and `LANG`. The fail-over day boundary defaults to 08:00 and is configurable to any hour:minute through `failResetHour` / `failResetMinute`, or from the settings page and the failure tab of the model dialog (stored as `settings.failResetAt`); the account-handoff switch through `ofmAccountHandoff` (or `settings.json`), its exclusion list through `ofmHandoffExcludeProviders`, and credit-aware handoff through `ofmCreditSkip` / `ofmCreditProbeTimeoutMs` / `ofmCreditCacheMs`.
+- Qoder WASM channels (the dsh-providers-hub / dsh-our-free-model pack) encrypt their bodies with a WASM codec, so billion-context cannot compress them. When qoderShim is on, prepareInfer is intercepted: the request leaves as plaintext OpenAI JSON (a path bili compresses), comes back to a loopback shim with the compacted `messages`, and is re-encrypted there with the original codec before going upstream. Responses are unwrapped on the way back: qoder's `data:{"headers":…,"body":…}` envelope frames become bare OpenAI frames with the `\n\n` framing bili needs, timing-only heartbeats are dropped, envelope errors are flattened to `{code,message,type:'model_error'}`, and non-event-stream replies pass through untouched. Leaving the envelope intact is what made bili report "stream truncated" and discard its reply record. The encryptor that actually runs is the one inlined into `dsh-our-free-model`'s `pack.js`, not the standalone package, so the shim patches that copy through a hook line it repairs automatically when an upgrade drops it. The shim itself hot-swaps on plugin reload (port and prototype patch live in a process-level slot), and request ids stay valid for retries so a 409 resend still works.
+- `@dmh2002/dsh-connect-qoder`'s Qoder channel (bare ids `qoder` / `qoder-global`) is a different animal: a pi-ai adapter sending **plaintext** OpenAI to its own loopback shim (`http://127.0.0.1:<port>/v1/chat/completions`), so it needs no Qoder compress shim — bili's `isModelApiUrl` keys only on the `/chat/completions` path suffix, not the host, so bili compresses that loopback request and posts it straight back. `qoder-route-kind.mjs` classifies each Qoder route (`native-loopback` / `shim-patched` / `encrypted` / `unknown`); `qoderShimCovers` treats `native-loopback` as covered and never downgrades it, and `/status.compressionGuard.qoderRoutes` reports each route's `kind`. Separately, that plugin's resolved profile sets only the old `requestImageMaxBytes` and omits the `requestImageBudgetCount` that DSH 0.2.3 reads, so `maxImageBytes` computes to `NaN` and attaching an image fails with `Image request maxImageBytes must be a positive integer.` (nothing to do with compression). `qoder-image-budget.mjs` patches the live profile object in place (`requestImageBudgetCount = 14`, `maxImageBytes = 1 MiB`) without touching the third-party package, retrying adoption like the shim does; `/status.qoderImageBudget` shows what got patched.
 - Each model may cap its concurrency, and the cap applies to **every** routing group: one model reached through several groups talks to the same upstream accounts, so the limit is keyed by model (`model-concurrency.json`), not stored on the group entry. An empty cap follows `defaultConcurrency`; `0` means unlimited. `defaultConcurrency` in `cordis.patch.yml` is the factory value: the effective one is editable from the dashboard header and stored in `settings.json` (`null` means not overridden), so one edit applies to every model without its own cap and survives a restart. A gate on `llm/stream` takes a slot when a stream opens and releases it when the stream ends, errors, or is cancelled. Taking a slot is also the **count**: an uncapped model (`0`) is never judged full, but it is counted as in flight from the moment it enters — so the dashboard reports a real number for it too, written as `N (unlimited)` rather than `N/cap`. The cap and the count are two separate facts; unlimited means unlimited, not uncounted. A request that cannot get a slot does not queue: the gate skips the adapter entirely and fails it as `CAPACITY_TIMEOUT`, and routing switches the session to a free model in the group (candidate picking already skips full models). Only a group that is full end to end makes anything wait — for that model's slot, up to `concurrencyQueueTimeoutMs` (`0` waits forever); when a slot frees the session switches, and on timeout routing gives up for the turn (`all-capacity`).
 - Capacity failures never mark a model failed for the day — being busy says nothing about the model's health. They take a short cooldown (`capacityCooldownMs`, 30s by default) instead, during which candidate picking skips the model; it returns automatically. Sessions moved away are remembered and switched back once the original model is idle and `capacitySwitchRevertMs` has elapsed, so two models cannot bounce a session back and forth.
 - The dashboard shows first-token latency, output speed, token usage, live concurrency, and state
@@ -962,8 +1121,11 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   `inputTokens` (billed input = the three summed, see `packages/llm/llm/src/types.ts`), so summing
   only `inputTokens` drops the cache-hit portion entirely. A provider that never reports `usage` shows
   `—` rather than 0, which would read as "used nothing" instead of "not recorded". Samples persist to
-  `dataDir/metrics.json` in full (debounced 1.5s and flushed on unmount), so the dashboard survives
-  a restart; older samples without token fields count as no data rather than 0.
+  `dataDir/metrics.jsonl`, an append-only log (one JSON object per line, first line the snapshot of the
+  legacy file) written by a dedicated worker thread, so the dashboard survives a restart and the host's
+  single JS thread never re-serialises the whole history. The legacy full-rewrite `metrics.json` is
+  migrated once (bytes wrapped, not re-serialised) and then left untouched; delete `metrics.jsonl` to
+  clear the history. Older samples without token fields count as no data rather than 0.
 - The dashboard remembers its sort: clicking a header (ascending, descending, then the default order)
   writes it to `settings.json`, so a page reload, another browser, or a host restart all come back to
   the same column and direction. A stored value this build does not recognize falls back to the

@@ -23,6 +23,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from './host.mjs'
 import { collectShimRegistrations } from './qoder-compress-shim.mjs'
+// connect-qoder（明文 loopback）的路由形态判定与图片预算运行时补丁，见两个模块顶部
+import { qoderRouteKindOf, adapterBaseUrlOf, isLoopbackBaseUrl } from './qoder-route-kind.mjs'
+import {
+  collectQoderProfiles,
+  patchImageBudgetProfile,
+  allocatedImageBytes,
+  effectiveMaxImageBytes,
+  startQoderImageBudgetFix,
+} from './qoder-image-budget.mjs'
 // provider 前缀换算（六个插件各一个前缀 + 裸 id 共存），见 provider-prefix.mjs 顶部
 import {
   PROVIDER_PREFIXES,
@@ -321,6 +330,22 @@ applyTwice(ctx, { dataDir: dir, ofmAccountHandoff: true })
 
 // 插件在本进程只挂一次，所以直接取唯一那份监听器（下方 agent/error 的取法同理）。
 const errHandler = handlers.one('agent/request-error')
+
+/**
+ * 等 handler 把响应体写出来（有上限）。
+ *
+ * 重挂后的 /status、/metrics 是异步的：固定 sleep 在机器一忙时读不到 body，
+ * 后面再 `.groups.find(...)` 就直接崩成 TypeError，那样的红是假红。
+ *
+ * @param {{body: string}} res 假响应对象。
+ * @param {number} [timeoutMs] 上限。
+ * @returns {Promise<string>} 响应体（超时则为空串）。
+ */
+async function waitBody(res, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (res.body === '' && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+  return res.body
+}
 
 function call(method, url, body) {
   const req = new EventEmitter()
@@ -1643,11 +1668,35 @@ ok('⑰ 没采样过的模型 token 为 0 而不是 null（sum of nothing）',
   && emptyTokRow.tokenSamples === 0, JSON.stringify(emptyTokRow))
 
 // ⑱ 采样落盘：看板数据必须跨重启保留
-//     刷新是防抖的（1.5s），这里等它落盘后检查文件内容与「重启后能否读回」。
-await new Promise(r => setTimeout(r, 1800))
-const metricsPath = join(dir, 'metrics.json')
-ok('⑱ 采样写进了 dataDir/metrics.json', existsSync(metricsPath), metricsPath)
-const onDisk = existsSync(metricsPath) ? JSON.parse(readFileSync(metricsPath, 'utf8')) : null
+//     追加式日志（一行一条）+ 写盘线程，所以没有 1.5s 防抖：给线程几十毫秒即可。
+await new Promise(r => setTimeout(r, 400))
+const metricsPath = join(dir, 'metrics.jsonl')
+ok('⑱ 采样写进了 dataDir/metrics.jsonl', existsSync(metricsPath), metricsPath)
+/** 把日志还原成 `key -> 样本数组`：首行快照 + 其后逐条追加。 */
+const readLogRows = () => {
+  const out = {}
+  if (!existsSync(metricsPath)) return out
+  for (const line of readFileSync(metricsPath, 'utf8').split('\n')) {
+    if (line === '') continue
+    const row = JSON.parse(line)
+    if (row.snapshot === true) {
+      for (const [k, list] of Object.entries(row.samples ?? {})) (out[k] ??= []).push(...list)
+      continue
+    }
+    (out[row.k] ??= []).push(row.s)
+  }
+  return out
+}
+/**
+ * 把 `key -> 样本数组` 整份写成快照行（等价于旧版整份覆写）。
+ * 追加行随之丢弃——历史仍然只有这一份，不会翻倍。
+ * @param {Record<string, any[]>} rows 桶键 -> 样本数组。
+ * @returns {void}
+ */
+const writeLogRows = (rows) => {
+  writeFileSync(metricsPath, `${JSON.stringify({ v: 3, snapshot: true, samples: rows })}\n`, 'utf8')
+}
+const onDisk = readLogRows()
 ok('⑱ 落盘内容按 provider/model 分组，且带 token 字段',
   (onDisk?.['pc/mc']?.length ?? 0) >= 2
   && onDisk['pc/mc'].every(s => 'inTokens' in s && 'outTokens' in s)
@@ -1699,9 +1748,9 @@ ok('⑲ token 合计按全部样本累加（不是最近 200 条）',
   bulkRow?.inTokens === 10 * (beforeTokenSamples + BULK)
   && bulkRow?.outTokens === 8 * (beforeTokenSamples + BULK),
   JSON.stringify({ i: bulkRow?.inTokens, o: bulkRow?.outTokens, n: bulkRow?.samples }))
-await new Promise(r => setTimeout(r, 1800))
+await new Promise(r => setTimeout(r, 400))
 ok('⑲ 全量样本也照样落盘（重启后能读回同样条数）', (() => {
-  const saved = JSON.parse(readFileSync(metricsPath, 'utf8'))
+  const saved = readLogRows()
   return Array.isArray(saved?.['pc/mc']) && saved['pc/mc'].length >= beforeSamples + BULK
 })(), 'ok')
 
@@ -2024,7 +2073,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
     JSON.stringify({ p: afterProbeRow?.probeSamples }))
   await new Promise(r => setTimeout(r, 1800))
   ok('㊾ 测速样本落盘时带 probe 标记（老样本没有该字段 = 不是测速）', (() => {
-    const saved = JSON.parse(readFileSync(metricsPath, 'utf8'))
+    const saved = readLogRows()
     const list = saved['ofm-pk/mk1'] ?? []
     return list.filter(s => s.probe === true).length === 1
   })(), 'ok')
@@ -2054,7 +2103,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
   // (f) 历史样本桶**不跨路由合并**：两个插件各一条同名路由，各留各的样本、各出一行。
   //     旧版会把 caa-pmig/mig1 并进 ofm-pmig/mig1（那时记账键剥了前缀，两条共用一个桶），
   //     合并等于把一条链路的历史算到另一条头上——正是用户报的「两个模型数据没分开」。
-  const savedNow = JSON.parse(readFileSync(metricsPath, 'utf8'))
+  const savedNow = readLogRows()
   savedNow['ofm-pmig/mig1'] = [
     { ttftMs: 100, inTokens: 1, outTokens: 1, speedTps: 10, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 1 },
     { ttftMs: 200, inTokens: 2, outTokens: 2, speedTps: 20, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 2 },
@@ -2068,7 +2117,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
   savedNow['pmig/mig1'] = [
     { ttftMs: 400, inTokens: 4, outTokens: 4, speedTps: 40, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 4 },
   ]
-  writeFileSync(metricsPath, JSON.stringify(savedNow), 'utf8')
+  writeLogRows(savedNow)
   // 两条条目都建上：迁移用例的分组必须真的在 groups 里，否则 /metrics 根本不会列出这一行
   // （它只列分组里出现过的模型）。先建好，用完一起删。
   await api('POST', '/groups', { id: 'gmig', name: 'GMIG', models: [
@@ -2093,8 +2142,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
     req.method = 'GET'; req.url = '/api/model-failover/metrics'
     handler(req, res)
     req.emit('end')
-    await new Promise(r => setTimeout(r, 30))
-    return JSON.parse(res.body || '{}').rows ?? []
+    return JSON.parse((await waitBody(res)) || '{}').rows ?? []
   }
   const migRows = (await readMetricsWith(mountAgain())).filter(r => r.model === 'mig1')
   const migOf = (p) => migRows.find(r => r.provider === p)
@@ -2122,7 +2170,7 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
     { ttftMs: 100, inTokens: 1, outTokens: 1, speedTps: 10, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 1 },
     { ttftMs: 200, inTokens: 2, outTokens: 2, speedTps: 20, waitMs: 0, ok: true, errorCode: null, errorMessage: null, at: 2 },
   ]
-  writeFileSync(metricsPath, JSON.stringify(savedNow), 'utf8')
+  writeLogRows(savedNow)
   await api('POST', '/groups', { id: 'gmig2', name: 'GMIG2', models: [
     { provider: 'ofm-pq', model: 'mq1', priority: 1 },
     { provider: 'caa-pq', model: 'mq1', priority: 2 },
@@ -2932,6 +2980,167 @@ ok('㊵ 注册表缺失/不可枚举不抛错，只是全部记为缺失',
 ok('㊵ 注册表的值就是 adapter 本身（不带 .adapter 包装）时同样命中',
   JSON.stringify(collectShimRegistrations(new Map([['caa-qoder', { prepareInfer() {} }]])).adapters.map(a => a.id)) === '["caa-qoder"]',
   JSON.stringify(collectShimRegistrations(new Map([['caa-qoder', { prepareInfer() {} }]])).adapters.map(a => a.id)))
+
+// ── ㊶ connect-qoder（@dmh2002/dsh-connect-qoder）：路由形态 + 图片预算运行时补丁 ──
+// 这条渠道是**明文 loopback**（pi-ai 适配器把请求发到它自己进程内的
+// http://127.0.0.1:<port>/v1/chat/completions），bili 的 isModelApiUrl 只看路径后缀、
+// 不看主机名，所以它本来就有压缩 —— 不该被当成旁路降级（qoder-route-kind.mjs）。
+// 但它自建的 profile 缺 DSH 0.2.3 要读的 requestImageBudgetCount，导致
+// maxImageBytes 算成 NaN、贴图报「Image request maxImageBytes must be a positive
+// integer.」（qoder-image-budget.mjs）。这两件事都在这里钉住。
+{
+  // connect-qoder 的 REQUEST_IMAGE_BUDGETS：只有旧字段名 requestImageMaxBytes，
+  // 没有 requestImageBudgetCount —— 这正是 NaN 的来源。
+  const connectQoderProfile = () => ({
+    provider: 'qoder',
+    displayName: 'Qoder',
+    streamIdleTimeoutMs: 30000,
+    configuredMaxTokens: 32000,
+    modelErrors: new Map(),
+    maxRequestImageBytes: 20971520,
+    requestImagePixelBudget: 4194304,
+    requestImageMaxBytes: 1048576,
+    maxRequestImages: 50,
+    imageOffloadCountQuantum: 10,
+    piProvider: { id: 'qoder', models: [{ id: 'qmodel_latest', baseUrl: 'http://127.0.0.1:51234/v1' }] },
+  })
+  // 宿主 lib/index.js 的 resolveImageRequestBudget 逐字复刻 + attachment-local
+  // request-image.ts 的 checkedInteger 闸门（NaN 会穿过后面的 `maxImageBytes < 1`）。
+  const hostMaxImageBytes = (profile) => {
+    const allocated = Math.floor(profile.maxRequestImageBytes / profile.requestImageBudgetCount / 4) * 3
+    const maxImageBytes = Math.min(allocated, profile.maxImageBytes ?? 1048576)
+    if (!(Number.isSafeInteger(maxImageBytes) && maxImageBytes > 0)) {
+      throw new Error('Image request maxImageBytes must be a positive integer.')
+    }
+    return maxImageBytes
+  }
+  const before = connectQoderProfile()
+  let beforeErr = ''
+  try { hostMaxImageBytes(before) } catch (e) { beforeErr = e.message }
+  ok('㊶ connect-qoder 原始 profile 会触发用户报的那句 maxImageBytes 错误（复现根因）',
+    beforeErr === 'Image request maxImageBytes must be a positive integer.', beforeErr || '未抛错')
+
+  const profiles = new Map([['qoder', connectQoderProfile()]])
+  const adapter = { config: { profiles: () => profiles } }
+  const registry = new Map([['qoder', { provider: 'qoder', adapter }]])
+  const ctxQ = { get: (n) => (n === 'llm' ? { adapters: registry, listProviders: () => [{ id: 'qoder' }] } : undefined) }
+  const rows = collectQoderProfiles(ctxQ)
+  const patched = profiles.get('qoder')
+  ok('㊶ collectQoderProfiles 命中 connect-qoder 的 profile 并补齐两个字段',
+    rows.length === 1 && rows[0].changed === true
+    && patched.requestImageBudgetCount === 14 && patched.maxImageBytes === 1048576,
+    JSON.stringify(rows))
+  ok('㊶ 补丁后宿主判据给出正整数 1 MiB（贴图不再报错）',
+    hostMaxImageBytes(patched) === 1048576, String(hostMaxImageBytes(patched)))
+  ok('㊶ 14 是「均分份额仍高于 1 MiB」的除数（15 差一字节、20 更低），故 cap 落在 1 MiB',
+    allocatedImageBytes(patched) === 1123473
+    && effectiveMaxImageBytes(patched) === 1048576
+    && Math.floor(20971520 / 15 / 4) * 3 === 1048575,
+    JSON.stringify({ allocated: allocatedImageBytes(patched), eff: effectiveMaxImageBytes(patched) }))
+  ok('㊶ 补丁幂等：已合规的 profile 不再改动',
+    patchImageBudgetProfile(patched) === false)
+  ok('㊶ 只碰 qoder 家族：其它渠道的 profile 即使结构相同也不动',
+    (() => {
+      const other = connectQoderProfile(); other.provider = 'other'
+      const otherProfiles = new Map([['other', other]])
+      const out = collectQoderProfiles({ get: (n) => (n === 'llm' ? {
+        adapters: new Map([['other', { adapter: { config: { profiles: () => otherProfiles } } }]]),
+      } : undefined) })
+      return out.length === 0 && other.requestImageBudgetCount === undefined
+    })())
+
+  const kind = qoderRouteKindOf('qoder', registry, () => false)
+  ok('㊶ connect-qoder 路由判为 native-loopback（bili 原生压缩，不降级）',
+    kind.kind === 'native-loopback' && isLoopbackBaseUrl(kind.baseUrl),
+    JSON.stringify(kind))
+  ok('㊶ adapterBaseUrlOf 从 piProvider.models[].baseUrl 读到 loopback 地址',
+    adapterBaseUrlOf(adapter) === 'http://127.0.0.1:51234/v1', adapterBaseUrlOf(adapter))
+  // 多前缀共存：精确 id 优先，不能被同裸名的另一条路由抢走。
+  const registryMixed = new Map([
+    ['caa-qoder', { adapter: { config: { profiles: () => new Map([['qoder', { ...connectQoderProfile(), piProvider: undefined, baseUrl: 'https://api.example.com/v1' }]]) } } }],
+    ['qoder-global', { adapter: { config: { profiles: () => new Map([['qoder-global', connectQoderProfile()]]) } } }],
+  ])
+  const kindG = qoderRouteKindOf('qoder-global', registryMixed, () => false)
+  ok('㊶ 多前缀下按精确 id 命中 qoder-global（不被 caa-qoder 抢走）',
+    kindG.id === 'qoder-global' && kindG.kind === 'native-loopback', JSON.stringify(kindG))
+  // 老形态（channel-pack 加密器，无 baseUrl）不受影响：有 prepareInfer 仍按 shim 判。
+  const encRegistry = new Map([['qodercn', { adapter: { prepareInfer() {} } }]])
+  ok('㊶ 无 loopback baseUrl 的加密器仍判 encrypted / shim 接管后 shim-patched（不被误当 loopback）',
+    qoderRouteKindOf('qodercn', encRegistry, () => false).kind === 'encrypted'
+    && qoderRouteKindOf('qodercn', encRegistry, () => true).kind === 'shim-patched',
+    JSON.stringify({
+      enc: qoderRouteKindOf('qodercn', encRegistry, () => false).kind,
+      cov: qoderRouteKindOf('qodercn', encRegistry, () => true).kind,
+    }))
+  ok('㊶ 非 qoder 家族一律 unknown（不干扰其它渠道）',
+    qoderRouteKindOf('ca-codearts', registry, () => true).kind === 'unknown')
+
+  // 认领时机：connect-qoder 与本插件谁先 apply 没有保证。adapter 晚到（apply 时注册表
+  // 还是空的、或装的是另一份 profile 对象）时，必须靠 llm/adapters-updated 事件补上，
+  // 且不能依赖 1500ms 的定时器。这里用空注册表启动，再「晚注册」adapter，断言事件路径
+  // 立刻就修好了。
+  {
+    let liveRegistry = new Map()
+    const listeners = []
+    const lateCtx = {
+      get: (n) => (n === 'llm' ? { adapters: liveRegistry } : undefined),
+      on: (event, fn) => { if (event === 'llm/adapters-updated') listeners.push(fn); return () => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1) } },
+    }
+    const handle = startQoderImageBudgetFix({ ctx: lateCtx, intervalMs: 3600000, maxTicks: 1 })
+    ok('㊶ 补丁启动时注册表为空：无改动、但事件钩子已挂上',
+      handle.status().patchedProfiles === 0 && handle.status().eventHooked === true,
+      JSON.stringify(handle.status()))
+    const lateProfile = connectQoderProfile()
+    liveRegistry = new Map([['qoder', { adapter: { config: { profiles: () => new Map([['qoder', lateProfile]]) } } }]])
+    for (const fn of listeners) fn()
+    ok('㊶ adapter 晚注册时靠 llm/adapters-updated 立刻补齐（不靠定时器）',
+      lateProfile.requestImageBudgetCount === 14 && lateProfile.maxImageBytes === 1048576
+      && handle.status().patchedProfiles === 1,
+      JSON.stringify({ count: lateProfile.requestImageBudgetCount, max: lateProfile.maxImageBytes, st: handle.status() }))
+    const before = lateProfile.requestImageBudgetCount
+    for (const fn of listeners) fn()
+    ok('㊶ 事件重复触发不会重复计数（幂等：已合规不改动）',
+      handle.status().patchedProfiles === 1 && lateProfile.requestImageBudgetCount === before)
+    handle.stop()
+    ok('㊶ stop 摘掉事件钩子，之后注册表变化不再修补',
+      (() => {
+        const after = connectQoderProfile()
+        liveRegistry = new Map([['qoder', { adapter: { config: { profiles: () => new Map([['qoder', after]]) } } }]])
+        for (const fn of listeners.slice()) fn()
+        return after.requestImageBudgetCount === undefined && handle.status().patchedProfiles === 1
+      })())
+  }
+
+  // 宿主接线：/status.compressionGuard 要暴露每条 qoder 路由的形态（connect-qoder 显示
+  // native-loopback），并且 native-loopback 时该裸名算「已覆盖」而不是「待接管」。
+  const ctxPre = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+  let routeHandlerPre = null
+  ctxPre.get = (name) => (name === 'llm'
+    ? { adapters: registry, listProviders: () => [{ id: 'qoder' }] }
+    : baseGet(name))
+  ctxPre.on = (event, fn, options) => ctx.on(event, fn, options)
+  ctxPre.inject = (_n, cb) => cb({
+    webServer: { register(spec) { routeHandlerPre = spec.handler; return () => {} } },
+    effect() {}, interval() { return () => {} },
+  })
+  const BILI_KEY = '__BILI_DSH_COMPACTION_VERDICT__'
+  const prevVerdict = globalThis[BILI_KEY]
+  globalThis[BILI_KEY] = 'active'
+  applyTwice(ctxPre, { dataDir: dir, uncompressedProviders: ['qoder'] })
+  const resPre = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+  const reqPre = new EventEmitter()
+  reqPre.method = 'GET'; reqPre.url = '/api/model-failover/status'
+  routeHandlerPre(reqPre, resPre)
+  reqPre.emit('end')
+  await new Promise((r) => setTimeout(r, 30))
+  const guardPre = JSON.parse(resPre.body || '{}').compressionGuard ?? {}
+  ok('㊶ /status.compressionGuard 报出 qoder 路由形态 native-loopback 且不再算旁路',
+    (guardPre.qoderRoutes ?? []).some((r) => r.id === 'qoder' && r.kind === 'native-loopback')
+    && !(guardPre.shimPending ?? []).includes('qoder'),
+    JSON.stringify({ routes: guardPre.qoderRoutes, pending: guardPre.shimPending, covered: guardPre.shimCovered }))
+  if (prevVerdict === undefined) delete globalThis[BILI_KEY]
+  else globalThis[BILI_KEY] = prevVerdict
+}
 
 
 // 插件市场详情页渲染 locale meta.detail 指到的文档，图片按文档所在目录解析
@@ -4734,11 +4943,10 @@ ok('㊸ 自检用的临时分组已清掉',
     req.method = 'GET'; req.url = '/api/model-failover/status'
     handler(req, res)
     req.emit('end')
-    await new Promise(r => setTimeout(r, 30))
-    return JSON.parse(res.body || '{}')
+    return JSON.parse((await waitBody(res)) || '{}')
   })()
-  const concOf = (p) => statusAfterRestart.groups
-    .find(g => g.id === 'gmm-metric').models.find(m => m.provider === p)?.concurrency
+  const concOf = (p) => (statusAfterRestart.groups ?? [])
+    .find(g => g.id === 'gmm-metric')?.models?.find(m => m.provider === p)?.concurrency
   ok('㊽ 按裸名配的并发上限对同名两条路由同时生效（用户配的是「这个模型」）',
     concOf('caa-mm') === 7 && concOf('ofm-mm') === 7,
     JSON.stringify({ caa: concOf('caa-mm'), ofm: concOf('ofm-mm') }))
@@ -4877,8 +5085,7 @@ ok('㊸ 自检用的临时分组已清掉',
     req.method = 'GET'; req.url = '/api/model-failover/status'
     handler(req, res)
     req.emit('end')
-    await new Promise(r => setTimeout(r, 30))
-    return JSON.parse(res.body || '{}')
+    return JSON.parse((await waitBody(res)) || '{}')
   }
   const migHandler = remount()
   const afterMig = await readStatusWith(migHandler)
