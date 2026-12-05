@@ -705,6 +705,40 @@ window.__ModuleLoader__.load({
     /** 全量模型目录缓存：[{ provider, model, name, providerName }] */
     var catalogCache = null
     var catalogPending = null
+    /** 新版 dsh（≥0.2.3-alpha.4）把模型目录 RPC 从 remote.session.modelCatalog 迁到 remote.models.catalog。
+     *  这里用 ctx.inject 按需订阅 models 命名空间：旧宿主上没有 remote.models 时该子 fiber 一直停泊，
+     *  不阻塞插件自身加载，目录继续走 session.modelCatalog，两代宿主行为一致。 */
+    var modelsScope = null
+    var modelsRemote = null
+
+    function subscribeModelsRemote(ctx) {
+      try {
+        ctx.inject(['remote', 'remote.models'], function (scope) {
+          modelsScope = scope
+          try { modelsRemote = scope.remote.models } catch (error) { modelsRemote = null }
+        })
+      } catch (error) {
+        // 旧宿主没有 remote.models 命名空间（或 ctx 无 inject）：保持 session.modelCatalog 路径
+      }
+    }
+
+    /** 目录 RPC：优先新版 models 命名空间，回退旧版 session.modelCatalog；都不可用时返回 null。 */
+    function catalogRpc() {
+      var models = null
+      if (modelsScope) {
+        // 命名空间热重载后 scope 会换成新的；读失败（fiber 已卸载）就退回上次捕获的实例
+        try { models = modelsScope.remote.models } catch (error) { models = null }
+      }
+      if (!models) models = modelsRemote
+      if (models && typeof models.catalog === 'function') {
+        return function () { return models.catalog() }
+      }
+      var session = runtimeCtx && runtimeCtx.remote && runtimeCtx.remote.session
+      if (session && typeof session.modelCatalog === 'function') {
+        return function () { return session.modelCatalog() }
+      }
+      return null
+    }
 
     function loadStatus() {
       return fetch(API + '/status', { credentials: 'same-origin', cache: 'no-store' })
@@ -720,9 +754,9 @@ window.__ModuleLoader__.load({
     function loadCatalog() {
       if (catalogCache) return Promise.resolve(catalogCache)
       if (catalogPending) return catalogPending
-      var session = runtimeCtx && runtimeCtx.remote && runtimeCtx.remote.session
-      if (!session || typeof session.modelCatalog !== 'function') return Promise.resolve(null)
-      catalogPending = session.modelCatalog().then(function (res) {
+      var rpc = catalogRpc()
+      if (!rpc) return Promise.resolve(null)
+      catalogPending = rpc().then(function (res) {
         if (!res || !res.ok) return null
         var flat = []
         var groups = (res.value && res.value.groups) || []
@@ -4313,13 +4347,13 @@ window.__ModuleLoader__.load({
       var pool = (props.status && props.status.biliPool) || {}
       var eff = pool.effective || {}
       var overrides = pool.overrides || {}
-      var draftPair = React.useState({ lanes: '', basePort: '', lanePort: '', routerPort: '', homeMaxBytes: '', stateDir: '', healthMs: '' })
+      var draftPair = React.useState({ lanes: '', basePort: '', lanePort: '', routerPort: '', homeMaxBytes: '', stateDir: '', healthMs: '', pageCacheKib: '' })
       var draft = draftPair[0]; var setDraft = draftPair[1]
       var msgPair = React.useState(''); var msg = msgPair[0]; var setMsg = msgPair[1]
       var synced = React.useRef('')
       // 生效值变了（别处保存过、重启后换了值）就同步回显；用户正在输入时不被轮询打断。
       React.useEffect(function () {
-        var key = [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs].join('|')
+        var key = [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib].join('|')
         if (key === synced.current) return
         synced.current = key
         setDraft({
@@ -4330,8 +4364,9 @@ window.__ModuleLoader__.load({
           homeMaxBytes: String(eff.homeMaxBytes == null ? '' : eff.homeMaxBytes),
           stateDir: String(eff.stateDir == null ? '' : eff.stateDir),
           healthMs: String(eff.healthMs == null ? '' : eff.healthMs),
+          pageCacheKib: String(eff.pageCacheKib == null ? '' : eff.pageCacheKib),
         })
-      }, [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs])
+      }, [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib])
 
       function send(patch, note) {
         setMsg('')
@@ -4429,7 +4464,9 @@ window.__ModuleLoader__.load({
             e('span', { style: { fontSize: '11px', opacity: .6 } }, '首见上限(B)'),
             e('input', numInput('homeMaxBytes', 'homeMaxBytes', { style: Object.assign({}, S.prio, { width: '86px' }), type: 'number', min: 1, 'aria-label': '首见体积上限', title: '第一次见到的会话，请求体超过这个字节数就留在默认实例（默认 1 MiB）' })),
             e('span', { style: { fontSize: '11px', opacity: .6 } }, '探测间隔(ms)'),
-            e('input', numInput('healthMs', 'healthMs', { style: Object.assign({}, S.prio, { width: '58px' }), type: 'number', min: 1000, max: 60000, 'aria-label': 'bili 实例健康探测间隔', title: '只影响故障转移，不改写已粘好的会话分配' }))),
+            e('input', numInput('healthMs', 'healthMs', { style: Object.assign({}, S.prio, { width: '58px' }), type: 'number', min: 1000, max: 60000, 'aria-label': 'bili 实例健康探测间隔', title: '只影响故障转移，不改写已粘好的会话分配' })),
+            e('span', { style: { fontSize: '11px', opacity: .6 } }, '页缓存(KiB)'),
+            e('input', numInput('pageCacheKib', 'pageCacheKib', { style: Object.assign({}, S.prio, { width: '74px' }), type: 'number', min: 0, max: 1048576, 'aria-label': '每个实例 index.db 的 SQLite 页缓存', title: '0 = 不调整（SQLite 出厂 2 MB）。每个实例各占一份内存，改完要重建池才生效' }))),
           e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '4px', flexWrap: 'wrap' } },
             e('span', { style: { fontSize: '11px', opacity: .6 } }, '状态目录'),
             e('input', {
@@ -4450,7 +4487,7 @@ window.__ModuleLoader__.load({
               onClick: function () {
                 send({
                   enabled: null, lanes: null, basePort: null, lanePort: null, routerPort: null,
-                  homeMaxBytes: null, healthMs: null, stateDir: null,
+                  homeMaxBytes: null, healthMs: null, stateDir: null, pageCacheKib: null,
                 }, '已改为跟随 cordis.yml')
               },
             }, '跟随配置')),
@@ -4471,8 +4508,11 @@ window.__ModuleLoader__.load({
           eff.enabled && live && (router.stickyMap || []).length > 0 && e('div', { style: { marginTop: '6px' } },
             e('div', { style: { fontSize: '11px', opacity: .6 } }, '已分流的会话（点端口看那台的 bili 面板）'),
             (router.stickyMap || []).slice(0, 12).map(function (row) {
+              // 显示会话名；索引里还没有名字的（刚分流、归属扫描没读到）退回短 id，
+              // 完整 id 留在悬停提示里，需要复制时照样拿得到。
+              var name = row.title || row.id
               return e('div', { key: row.id, style: { fontSize: '11px', display: 'flex', gap: '6px', alignItems: 'center', marginTop: '2px' } },
-                e('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }, title: row.id }, row.id),
+                e('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }, title: row.title ? row.title + '\n' + row.id : row.id }, name),
                 e('a', {
                   href: 'http://127.0.0.1:' + row.port + '/__bili/',
                   target: '_blank', rel: 'noreferrer',
@@ -4698,6 +4738,7 @@ window.__ModuleLoader__.load({
     exports.inject = ['slots', 'modelDirectories', 'sessions', 'remote', 'remote.session']
     exports.apply = function (ctx) {
       runtimeCtx = ctx
+      subscribeModelsRemote(ctx)
       try {
         ctx.slots.inject('settings.section', function () {
           return ctx.slots.register(

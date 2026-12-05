@@ -24,7 +24,10 @@
  * @module model-failover-manager/bili-pool-host
  */
 
-import { createLaneSupervisor, planLanes } from './bili-lanes.mjs'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { createLaneSupervisor, planLanes, probeLane } from './bili-lanes.mjs'
 
 /**
  * Start the pool: bring up the lanes, then publish the healthy ones to the router.
@@ -43,6 +46,8 @@ import { createLaneSupervisor, planLanes } from './bili-lanes.mjs'
  * @param {string} params.options.stateDir State root for lanes and the sticky map.
  * @param {string} params.options.biliScript Absolute path to bili's `dist/index.js`.
  * @param {number} params.options.healthIntervalMs Upstream probe interval.
+ * @param {number} [params.options.pageCacheKib] SQLite page cache per instance's
+ *   `index.db`, in KiB. 0 leaves SQLite's own default in place.
  * @param {string} [params.options.reason] Why the router is absent.
  * @returns {Promise<object|null>} Handle with `status()` and `stop()`, or null when disabled.
  */
@@ -71,6 +76,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
   const supervisor = createLaneSupervisor({
     stateDir: options.stateDir,
     biliScript: options.biliScript,
+    pageCacheKib: options.pageCacheKib,
     log,
   })
   const plan = planLanes(options.lanes, options.basePort)
@@ -86,6 +92,40 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
   const failStreak = new Map()
 
   /**
+   * Health for every recorded lane, from a single index read per instance.
+   *
+   * The router's ownership scan already asks each instance for its session index,
+   * and bili answers that from synchronous storage work on its own event loop — a
+   * 344 MB instance takes about half a second. Probing on top of the scan made
+   * every instance serve that read twice per interval (three times once the
+   * settings page polls `/status`), so health now reuses the scan and only falls
+   * back to a direct probe for an instance the scan did not reach, or when the
+   * scan is older than one health interval.
+   *
+   * @returns {Promise<Array<object>>} One entry per recorded lane, with `health`.
+   */
+  const laneHealth = async () => {
+    const rows = await supervisor.status({ probe: false })
+    let scan = null
+    if (typeof router.scanNow === 'function') {
+      try {
+        scan = await router.scanNow()
+      } catch {
+        scan = null
+      }
+    }
+    const fresh = scan !== null && Date.now() - scan.at <= options.healthIntervalMs
+    return Promise.all(rows.map(async (lane) => {
+      if (lane.alive !== true) return lane
+      const scanned = fresh ? scan.ports[String(lane.port)] : undefined
+      if (scanned !== undefined) {
+        return { ...lane, health: { ok: scanned.ok, status: scanned.ok ? 200 : 0, ms: scanned.ms } }
+      }
+      return { ...lane, health: await probeLane(lane.port) }
+    }))
+  }
+
+  /**
    * Lane ports that may take traffic right now.
    *
    * A live process that misses one probe stays published: bili can be too busy
@@ -97,7 +137,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
    * @returns {Promise<number[]>} Publishable lane ports.
    */
   const probeLanes = async () => {
-    const rows = await supervisor.status()
+    const rows = await laneHealth()
     /** @type {number[]} */
     const next = []
     for (const lane of rows) {
@@ -117,6 +157,27 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
       if (streak < HEALTH_FAIL_TOLERANCE) next.push(lane.port)
     }
     return next
+  }
+
+  /**
+   * Stored bytes per lane port, so the router can steer new conversations at the
+   * lightest instance instead of trusting a hash to balance sizes.
+   *
+   * @returns {Record<number, number>} Lane port to `index.db` size in bytes.
+   */
+  const laneWeights = () => {
+    /** @type {Record<number, number>} */
+    const weights = {}
+    for (const lane of supervisor.readState().lanes) {
+      if (typeof lane?.port !== 'number') continue
+      try {
+        weights[lane.port] = statSync(join(supervisor.laneDir(lane.name), 'sessions', 'index.db')).size
+      } catch {
+        /* 还没有库（刚起或还没写入）就当它最轻 */
+        weights[lane.port] = 0
+      }
+    }
+    return weights
   }
 
   // 默认实例必须由本插件提供：一旦宣告了附着目标，bili 就明确拒绝再派生第二个实例
@@ -140,12 +201,17 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     }
   }
   log(`默认实例 ${options.lanePort} ${home.action}${home.pid === null ? '' : `（pid ${home.pid}）`}`)
+  // 复用的默认实例不是本插件拉起的，也就没有走过预加载：页缓存只覆盖 lane。
+  // 它是背着最大那个库的实例，不说清楚就会以为"池里所有实例都调过了"。
+  if (options.pageCacheKib > 0 && home.pid === null) {
+    logger.warn(`[model-failover] 默认实例 ${options.lanePort} 是先前就在运行的进程，页缓存 ${options.pageCacheKib} KiB 对它不生效（只对 lane 生效）；要让它也生效需重启该实例`)
+  }
 
   const lanes = await supervisor.ensureLanes(plan)
   healthyPorts = await probeLanes()
 
   // 一个 lane 都没有也照常运行：路由把一切交给 bili 自己的实例，压缩行为与池出现前一致。
-  router.setLanes(healthyPorts)
+  router.setLanes(healthyPorts, laneWeights())
   state.attached = healthyPorts.length > 0
   state.startedAt = new Date().toISOString()
   if (healthyPorts.length === 0) {
@@ -159,7 +225,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     void (async () => {
       try {
         healthyPorts = await probeLanes()
-        router.setLanes(healthyPorts)
+        router.setLanes(healthyPorts, laneWeights())
       } catch {
         /* 探测失败保持上一次的可用集合，别因为一次抖动停掉分流 */
       }
@@ -174,9 +240,10 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     reason: state.reason,
     startedAt: state.startedAt,
     lanePort: options.lanePort,
+    pageCacheKib: supervisor.pageCacheKib,
     home,
     healthy: healthyPorts,
-    lanes: await supervisor.status(),
+    lanes: await laneHealth(),
   })
 
   const stop = async () => {

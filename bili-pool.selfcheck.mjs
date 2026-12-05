@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { detectBiliInstall, isControlPath, isModelPath, startBiliRouter } from './bili-router.mjs'
+import { createLaneSupervisor } from './bili-lanes.mjs'
 
 let passed = 0
 const failures = []
@@ -327,7 +328,39 @@ laneB.state.indexStatus = 200
 const backAgain = await call(router.port, modelCall('s-fresh'))
 check('索引恢复后新会话又能分配', backAgain.json?.label === 'laneA' || backAgain.json?.label === 'laneB', JSON.stringify(backAgain.json))
 
-// 17) 升级类请求原样接到默认实例（不能被 HTTP 转发拆开）
+// 17) 会话名：设置页列名字而不是 id，完整 id 留在悬停提示里
+const titlesBefore = { a: laneA.state.sessions, b: laneB.state.sessions }
+laneA.state.sessions = [{ id: 'session-titled', requests: 7, title: '修复 bili 并发' }]
+laneB.state.sessions = [{ id: 'bare-titled', requests: 9, title: '索引用无前缀 id' }]
+await call(router.port, modelCall('session-titled'))
+await call(router.port, modelCall('session-bare-titled'))
+const titledRows = router.status().stickyMap
+check('粘性表带会话名', titledRows.find((row) => row.id === 'session-titled')?.title === '修复 bili 并发',
+  JSON.stringify(titledRows.find((row) => row.id === 'session-titled')))
+check('索引用无前缀 id 时也取得到名字', titledRows.find((row) => row.id === 'session-bare-titled')?.title === '索引用无前缀 id',
+  JSON.stringify(titledRows.find((row) => row.id === 'session-bare-titled')))
+check('索引里没有的会话退回空名字（界面显示 id）', titledRows.find((row) => row.id === 's-new')?.title === '',
+  JSON.stringify(titledRows.find((row) => row.id === 's-new')))
+laneA.state.sessions = titlesBefore.a
+laneB.state.sessions = titlesBefore.b
+
+// 17b) 按库大小均衡：哈希只均衡会话条数，库体积得看权重
+router.setLanes([laneA.port, laneB.port], { [laneA.port]: 300 * 1024 * 1024, [laneB.port]: 10 * 1024 * 1024 })
+const lighter = await call(router.port, modelCall('s-weight-1'))
+check('新会话分到库最小的那台', lighter.json?.port === laneB.port, JSON.stringify(lighter.json))
+router.setLanes([laneA.port, laneB.port], { [laneA.port]: 1024, [laneB.port]: 900 * 1024 * 1024 })
+const lighterFlipped = await call(router.port, modelCall('s-weight-2'))
+check('库大小反过来时分到另一台', lighterFlipped.json?.port === laneA.port, JSON.stringify(lighterFlipped.json))
+router.setLanes([laneA.port, laneB.port], {})
+const unweighted = await call(router.port, modelCall('s-weight-3'))
+check('没有权重时退回哈希分配', unweighted.json?.label === 'laneA' || unweighted.json?.label === 'laneB', JSON.stringify(unweighted.json))
+const scan = await router.scanNow()
+check('scanNow 给出每台实例的索引读取结果',
+  scan.ports[String(laneA.port)]?.ok === true && scan.ports[String(laneB.port)]?.ok === true
+    && typeof scan.ports[String(laneA.port)]?.ms === 'number',
+  JSON.stringify(scan))
+
+// 18) 升级类请求原样接到默认实例（不能被 HTTP 转发拆开）
 const upgraded = await new Promise((resolve, reject) => {
   const req = httpRequest({
     host: '127.0.0.1', port: router.port, path: '/ws',
@@ -412,6 +445,39 @@ try {
   refused = true
 }
 check('停路由后端口拒连', refused === true)
+
+// 23) 默认实例"活着但很忙"时不许另起一个
+//     真机 11:59 撞过：默认实例正折长会话，回 /__bili/sessions 超过 2s 探测超时，
+//     ensureHome 判成"没起"→ spawn 第二个 → bili 拒绝派生、端口也被占，子进程绑定失败退出；
+//     而探测循环看到端口仍有人答话，就把那个老进程当成自己起的，action 记成 started、
+//     页缓存实际上对默认实例完全没生效。这里用一个慢应答的假实例复现这个形状：
+//     它 3s 后才回话（超过单次探测超时），预期仍是 kept，且绝不 spawn。
+const slowPort = await new Promise((resolve) => {
+  const server = createServer((req, res) => {
+    // 拖过单次探测超时，模拟默认实例正在压大库
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ sessions: [] }))
+    }, 3000)
+  })
+  server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+})
+const stateDir3 = mkdtempSync(join(tmpdir(), 'bili-home-check-'))
+// 指向一个立刻退出的脚本：只要它被 spawn，说明"忙"被误判成了"没起"
+const dummyScript = join(stateDir3, 'dummy-bili.mjs')
+writeFileSync(dummyScript, 'process.exit(1)\n', 'utf8')
+const supervisor3 = createLaneSupervisor({
+  stateDir: stateDir3,
+  biliScript: dummyScript,
+  startTimeoutMs: 3000,
+  pageCacheKib: 24576,
+})
+const slowHome = await supervisor3.ensureHome(slowPort.port)
+check('默认实例只是慢、没死时判为 kept（不另起一个）',
+  slowHome.ok === true && slowHome.action === 'kept' && slowHome.pid === null,
+  JSON.stringify(slowHome))
+await new Promise((resolve) => slowPort.server.close(resolve))
+rmSync(stateDir3, { recursive: true, force: true })
 
 await home.close()
 await laneA.close()

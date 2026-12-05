@@ -27,6 +27,28 @@ import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'no
 import { connect } from 'node:net'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+/**
+ * Preload that raises SQLite's page cache on bili's own `index.db` connections.
+ * Loaded with `node --import` only when `pageCacheKib` is positive.
+ */
+const TUNE_MODULE = fileURLToPath(new URL('./bili-sqlite-tune.mjs', import.meta.url))
+
+/** Environment variable `bili-sqlite-tune.mjs` reads the requested cache size from. */
+const TUNE_ENV_KEY = 'OFM_BILI_PAGE_CACHE_KIB'
+
+/**
+ * How hard `ensureHome` tries to reach the default instance before spawning one.
+ *
+ * The default instance carries the largest database, and while it folds a long
+ * conversation it can miss the plain probe timeout. Spawning on that miss is
+ * wasted work at best (bili refuses a second instance on the same port) and a
+ * false "started" at worst.
+ */
+const HOME_PROBE_RETRIES = 3
+const HOME_PROBE_RETRY_MS = 1200
+const HOME_PROBE_TIMEOUT_MS = 5000
 
 /**
  * Default state root: everything this pool owns lives under one directory, and it
@@ -136,12 +158,27 @@ function sleep(ms) {
  * @param {string} options.biliScript Absolute path to bili's `dist/index.js`.
  * @param {string} [options.nodeBin] Node executable (defaults to the current one).
  * @param {number} [options.startTimeoutMs] How long a spawn may take to answer.
+ * @param {number} [options.pageCacheKib] SQLite page cache for each instance's
+ *   `index.db`, in KiB. 0 (the default) leaves SQLite's own 2 MB default alone.
  * @param {(line: string) => void} [options.log] Diagnostic sink.
  * @returns {object} Supervisor handle.
  */
 export function createLaneSupervisor(options) {
   const stateDir = resolve(options.stateDir || DEFAULT_STATE_DIR)
   const nodeBin = options.nodeBin || process.execPath
+  const pageCacheKib = Number.isInteger(options.pageCacheKib) && options.pageCacheKib > 0
+    ? options.pageCacheKib
+    : 0
+  // `--import` as an argv element rather than NODE_OPTIONS: NODE_OPTIONS splits on
+  // whitespace, so an installation path containing a space would break the preload.
+  const tuneArgv = pageCacheKib > 0 ? ['--import', pathToFileURL(TUNE_MODULE).href] : []
+
+  /**
+   * Environment overlay for a tuned spawn; an empty object when tuning is off.
+   *
+   * @returns {Record<string, string>} Variables to merge into the child environment.
+   */
+  const tuneEnv = () => (pageCacheKib > 0 ? { [TUNE_ENV_KEY]: String(pageCacheKib) } : {})
   // bili 冷启动不便宜：真机实测 5 个实例并行时，有的要 40–60s 才回 /status（它要迁移/打开
   // 自己的库）。超时太短会把"慢但活着"的实例记成 failed，虽然池启动后会重新探测，
   // 但清单里写 failed 会让人误判。90s 覆盖实测的最慢一次。
@@ -180,12 +217,12 @@ export function createLaneSupervisor(options) {
     const err = openSync(join(dir, 'bili.err.log'), 'a')
     const child = spawn(
       nodeBin,
-      [options.biliScript, 'start', '--host', '127.0.0.1', '--port', String(lane.port)],
+      [...tuneArgv, options.biliScript, 'start', '--host', '127.0.0.1', '--port', String(lane.port)],
       {
         detached: true,
         windowsHide: true,
         stdio: ['ignore', out, err],
-        env: { ...process.env, BILI_SESSIONS_DIR: sessions },
+        env: { ...process.env, BILI_SESSIONS_DIR: sessions, ...tuneEnv() },
       },
     )
     child.unref()
@@ -293,31 +330,57 @@ export function createLaneSupervisor(options) {
    * The instance is deliberately left running when the pool stops: it is exactly
    * the proxy bili would have spawned itself, and bili adopts it again.
    *
+   * An instance already answering on the port is kept, never replaced: it holds
+   * the user's compression state, and killing it would tear down whatever fold it
+   * is in the middle of. `action` distinguishes the two kept cases — `kept` when
+   * it answered a plain probe, `kept-peer` when a spawn this call made lost the
+   * bind to it and exited — and both report `pid: null`, because the pool does not
+   * own that process (so a preload the pool would have passed cannot be in effect
+   * there).
+   *
    * @param {number} port bili's zone port.
    * @returns {Promise<{ok: boolean, port: number, pid: number|null, action: string, probe?: object, error?: string}>} Outcome.
    */
   const ensureHome = async (port) => {
-    const existing = await probeLane(port)
+    // 先按"活着但可能很忙"来探：默认实例背着最大的库，正在折一个长会话时回
+    // /__bili/sessions 会超过单次探测超时。直接判成"没起"就会去 spawn 第二个实例，
+    // 而 bili 明确拒绝派生第二个、端口也已被占，那个子进程必然绑定失败退出——
+    // 结果就是拉起的进程死了、端口上答话的仍是老进程，而循环看到端口有响应就
+    // 当成自己起的，日志、pool.json 和页缓存是否生效全部失真（真机 11:59 就这么撞过）。
+    let existing = await probeLane(port)
+    for (let attempt = 0; !existing.ok && attempt < HOME_PROBE_RETRIES; attempt += 1) {
+      await sleep(HOME_PROBE_RETRY_MS)
+      existing = await probeLane(port, HOME_PROBE_TIMEOUT_MS)
+    }
     if (existing.ok) return { ok: true, port, pid: null, action: 'kept', probe: existing }
     const dir = join(stateDir, 'home')
     mkdirSync(dir, { recursive: true })
     const out = openSync(join(dir, 'bili.out.log'), 'a')
     const err = openSync(join(dir, 'bili.err.log'), 'a')
-    const env = { ...process.env }
+    const env = { ...process.env, ...tuneEnv() }
     delete env.BILI_SESSIONS_DIR
     const child = spawn(
       nodeBin,
-      [options.biliScript, 'start', '--host', '127.0.0.1', '--port', String(port)],
+      [...tuneArgv, options.biliScript, 'start', '--host', '127.0.0.1', '--port', String(port)],
       { detached: true, windowsHide: true, stdio: ['ignore', out, err], env },
     )
     child.unref()
+    // 端口上有响应不等于"我的子进程起来了"：只有子进程还活着时，那个响应才可能是它。
+    let childExited = false
+    child.on('exit', () => { childExited = true })
     const deadline = Date.now() + startTimeoutMs
     while (Date.now() < deadline) {
-      if (!isAlive(child.pid)) {
+      if (childExited || !isAlive(child.pid)) {
+        // 子进程死了但端口还答话：端口属于另一个（更早就在跑的）实例。
+        const peer = await probeLane(port)
+        if (peer.ok) {
+          log(`默认实例 ${port} 已由先前就在运行的进程提供（pid ${child.pid} 绑定失败后退出）；该进程不经过本插件的预加载`)
+          return { ok: true, port, pid: null, action: 'kept-peer', probe: peer }
+        }
         return { ok: false, port, pid: child.pid, action: 'failed', error: 'process exited during startup' }
       }
       const probe = await probeLane(port)
-      if (probe.ok) return { ok: true, port, pid: child.pid, action: 'started', probe }
+      if (probe.ok && !childExited) return { ok: true, port, pid: child.pid, action: 'started', probe }
       await sleep(400)
     }
     return { ok: false, port, pid: child.pid, action: 'failed', error: `no /status within ${startTimeoutMs}ms` }
@@ -329,15 +392,25 @@ export function createLaneSupervisor(options) {
    * Probes run in parallel: with 5 lanes a sequential probe would add half a second
    * to every `/status` call, and the settings page polls it every 5 seconds.
    *
+   * @param {object} [statusOptions] Options.
+   * @param {boolean} [statusOptions.probe] Whether to ask each instance for its
+   *   session index. Pass false when the caller already has a fresh read (the
+   *   router's ownership scan) and only needs process liveness; `health` is then
+   *   null for live lanes. Defaults to true.
    * @returns {Promise<Array<object>>} One entry per recorded lane.
    */
-  const status = async () => {
+  const status = async (statusOptions = {}) => {
+    const probe = statusOptions.probe !== false
     const state = readState()
     return Promise.all(
       state.lanes.map(async (lane) => {
         const alive = isAlive(lane.pid)
-        const probe = alive ? await probeLane(lane.port) : { ok: false, status: 0, ms: 0 }
-        return { ...lane, alive, health: probe }
+        // probe: false 只回答"进程还在不在"，把存活与应答分开：调用方若已有
+        // 一份本轮索引读取结果（路由的归属扫描），就不该再让每台实例读第二次。
+        const health = alive
+          ? (probe ? await probeLane(lane.port) : null)
+          : { ok: false, status: 0, ms: 0 }
+        return { ...lane, alive, health }
       }),
     )
   }
@@ -362,5 +435,5 @@ export function createLaneSupervisor(options) {
     return stopped
   }
 
-  return { stateDir, laneDir, ensureLanes, ensureHome, status, stopAll, readState, writeState }
+  return { stateDir, laneDir, pageCacheKib, ensureLanes, ensureHome, status, stopAll, readState, writeState }
 }

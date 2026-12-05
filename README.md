@@ -637,9 +637,10 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 | `biliPoolHomeMaxBytes` | `1048576` | 首次见到的会话，请求体超过它（或体积未知）就留在默认实例 |
 | `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 目录、池清单 `pool.json`、粘性表 `sticky.json` 的根。与 bili 自己的 `sessions.dir` 同根不同文件（lane 在子目录里）。默认跟着 `DSH_HOME` 走，换机器不用改；要放到别的盘就在设置页改（写进 `settings.json`，`bili-pool.mjs` 也会读这个值） |
 | `biliPoolHealthMs` | `5000` | 上游健康探测间隔（毫秒，≥1000）。探测只影响"哪些 lane 能接流量"，不改已经粘好的分配 |
+| `biliPoolPageCacheKib` | `0` | 每个实例 `index.db` 的 SQLite 页缓存（KiB，0..1048576）。**0 = 不调整**，沿用 SQLite 出厂的 2 MB。见下面「页缓存」一节 |
 | `biliPoolScript` | `$DSH_HOME/profiles/web/node_modules/billion-context/dist/index.js` | lane 实际执行的 bili 入口 |
 
-这一组也能在 **设置 → 模型故障转移 → 「bili 多实例池（压缩并发）」** 里改：开关、实例数、基准端口、默认实例端口、路由端口、首见上限、状态目录、探测间隔，外加「重启池」和「跟随配置」。界面上的值存 `settings.json`（`null` = 跟随上面这张表），改动由宿主**停旧起新**完成——实例数、端口、状态目录任何一项变化都要换掉整棵进程树，重建是唯一能保证新参数全量生效、旧 lane 不残留的顺序。对应的接口是 `POST /api/model-failover/bili-pool`，请求体 `{ enabled, lanes, basePort, lanePort, routerPort, homeMaxBytes, healthMs, stateDir, restart }`，返回重建后的 `/status.biliPool`。
+这一组也能在 **设置 → 模型故障转移 → 「bili 多实例池（压缩并发）」** 里改：开关、实例数、基准端口、默认实例端口、路由端口、首见上限、状态目录、探测间隔、页缓存，外加「重启池」和「跟随配置」。界面上的值存 `settings.json`（`null` = 跟随上面这张表），改动由宿主**停旧起新**完成——实例数、端口、状态目录任何一项变化都要换掉整棵进程树，重建是唯一能保证新参数全量生效、旧 lane 不残留的顺序。对应的接口是 `POST /api/model-failover/bili-pool`，请求体 `{ enabled, lanes, basePort, lanePort, routerPort, homeMaxBytes, healthMs, pageCacheKib, stateDir, restart }`，返回重建后的 `/status.biliPool`。
 
 **怎么确认它在工作**：`GET /status` 的 `biliPool` 段给出 `attached`、`bili`（安装检测结果）、`router`（`listening` / `port` / `byPort` 各实例实际分流计数 / `modelRouted` / `modelHome` / `keptIndexed` / `keptNoIndex` / `degradedHome` / `adoptedOwner` / `forkRouted` / `forkHome` / `controlLane` / `fallbackHome` / `sticky` / `indexComplete` / `errors`），以及每个 lane 的 `alive`/`health`。`attached: false` 时 `reason` 会说清是路由没绑上、bili 没装、还是 lane 全都没通过探测。
 
@@ -663,7 +664,33 @@ node bili-pool.mjs stop
 node bili-pool.selfcheck.mjs
 ```
 
-lane 进程继承宿主的环境变量，所以 bili 自己的旋钮照旧有效。真正和"卡顿"直接相关的两个：`BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES`（给 WAL 设上限，避免它涨到几百 MB 后每次保存都在做检查点）与 `BILI_PERSIST_DEBOUNCE_MS`（把一次保存拆成多次写入的频率压下来）。这两个不需要改代码，写在启动脚本的 `set` 里即可被所有 lane 继承。
+lane 进程继承宿主的环境变量，所以 bili 自己的旋钮照旧有效。
+
+**页缓存（`biliPoolPageCacheKib`）**
+
+SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接。bili 在自己的进程里 `require("node:sqlite")` 开连接，`storage.*` 里也没有页缓存这一项，所以从外面另开一条连接去设，对 bili 那条连接毫无作用。
+
+本插件的做法是：spawn lane 时加一个 `node --import bili-sqlite-tune.mjs` 预加载，在 bili 入口执行之前把 `node:sqlite` 的 `DatabaseSync` 包一层，连接打开后立刻对名为 `index.db` 的库执行 `PRAGMA cache_size = -<KiB>`。它不改 `node_modules` 里的任何文件，bili 升级不会被覆盖，也不碰 bili 的 `codeFingerprint`；进程里其它 `DatabaseSync`（内存缓存库、只读探测）保持 SQLite 默认值。
+
+- **默认 0 = 不调整**，沿用 SQLite 出厂的 2 MB。
+- 生效与否看 lane 的 `bili.err.log`：成功会有一行 `[ofm-sqlite-tune] index.db 页缓存已设为 -<KiB> KiB，temp_store=MEMORY`；`node:sqlite` 不可用、导出不可写、PRAGMA 被拒都会各打一行原因，然后**照原样运行**——失败不会让 lane 起不来。
+- 同一个预加载还会设 `PRAGMA temp_store = MEMORY`：bili 按 token 窗口做排序/分组，默认的临时存储是文件，中等规模的排序会落盘。放内存里没有额外成本，用不到也不占地方。
+- 每个实例各占一份内存：6 个实例 × 64 MB ≈ 384 MB。改完要重建池（或重启宿主）才生效。
+- **只对池自己拉起的实例生效。** 页缓存靠 spawn 时的 `--import` 注入，所以先前就在运行的默认实例（池复用它、`action` 为 `kept`/`kept-peer`、`pid: null`）不会带上它——而那台通常背着最大的库（实测 344 MB，一次索引读近 1 s）。遇到这种情形宿主日志会有一条 warning 点名"页缓存对该实例不生效"；要覆盖它得重启那个实例本身。重建池只会重建 lane，不会替换这个已被复用的默认实例。
+- 实测口径见下：收益集中在"翻很多页但不搬大 BLOB"的查询上，bili 真正的大读（把整段会话的 content 字节搬进 JS）**基本不受影响**，因为那部分时间花在建 37 MB 的 Buffer 上。默认值保持 0 就是这个原因。
+
+**不要设 `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES`。** 早先的文档建议过它给 WAL 设上限，bili 自己的配置说明已经把默认值 0（不截断）写成了有意设计：设成正数会让引擎在每次 checkpoint 完成后截断 WAL，把文件从共享会话目录里的活 peer 连接脚下抽走，正是它记录过的 #7156 损坏形（起因是 5 个 daemon 共享目录 + kill-9 换代）。本插件的池恰好是这个形状——多个实例共享状态根、lane 会被退役和重启。WAL 停在几十 MB 是稳态高水位，帧照样每次 checkpoint 收敛进 `index.db`，不影响正确性。
+
+**池自己的两处开销控制**
+
+1. **健康检查不再重复读索引。** 路由的归属扫描本来就要向每个实例要一次 `/__bili/sessions`，而 bili 是在自己的事件循环里用同步存储调用回答它的——实测默认实例（344 MB）一次要 0.5–1 s，lane 一次 0.1 s 左右。原先池的健康探测、设置页每 5 秒的 `/status`、以及有流量时的归属扫描各读一遍，等于每个实例每 5 秒被读三次。现在健康与 `/status` 都复用路由那一次扫描（`router.scanNow()`），只有扫描没覆盖到或已超过一个探测间隔的实例才单独探测。默认实例因此从每 5 秒最多 ~2.9 s 的索引读降到 ~1 s。
+2. **新会话按库体积分配，不按哈希。** 哈希只能均衡会话条数：实测默认实例 344 MB、lane-3 140 MB、lane-2 94 MB、lane-0 只有 37 MB，一条长会话的体积抵得上二十条短的。池每次探测时 `stat` 各 lane 的 `index.db` 并把字节数发布给路由，新会话优先落到最轻的那台；权重缺失时退回原来的哈希。已粘住的会话不受影响——粘性一经认领就不会改写。
+
+**没有做的两项（有意）**
+
+- **不开 `mmap_size`。** 它确实能跳过页拷贝、读多场景收益明显，但有真实事故记录：SQLite 3.7.0 引入、3.51.3 才修复的 WAL-reset race，在多连接同时写/checkpoint 同一个文件时会被 mmap 放大成结构性损坏。池里每个实例的库都有并发读写与 checkpoint，不值得拿会话数据去换。
+- **不调 `wal_autocheckpoint`、不对 bili 的库跑 `PRAGMA optimize`。** 前者会放大 WAL、拖慢读；后者要对正在运行的库做写操作（写 `sqlite_stat1`），需要你明确拍板才该动，不该由插件悄悄做。
+
 
 ## 安装
 

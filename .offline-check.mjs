@@ -5113,6 +5113,102 @@ ok('㊸ 自检用的临时分组已清掉',
   writeFileSync(failedPath, '[]', 'utf8')
 }
 
+// ── Ⓐ 并发已满的模型不参与路由：换就直接换到占得到槽位的那个 ──────────────
+//
+// 用户报的现场：「并发满的模型还会被路由，然后报错再路由其他的」。根因有两层：
+//   1. 挑选时读占用的键与闸门记账的键不是同一个——闸门按**注册表 id**（ofm-qoder）
+//      记账，分组条目写的却是裸名（qoder），直接用 failKey(裸名) 读到的是一个永远为 0
+//      的桶，满模型在挑选时看起来是空的；
+//   2. 就算读对了，「整组都满」时也会把满的那个当兜底换过去，换过去立刻再报一次并发满。
+// 这一段把两条都钉住：裸名条目背后的路由被占满时，失败路由与新一轮健康检查都必须
+// 绕开它；一个空闲的都没有时才等槽位，而不是切到满模型上再报一次错。
+{
+  llmStub = { listProviders: () => [{ id: 'ofm-full' }] }  // 裸名 full → 实际路由 ofm-full
+  await api('POST', '/groups', { id: 'gslot', name: 'GSLOT', models: [
+    { provider: 'cur', model: 'm0', priority: 1 },    // 当前模型，由它失败来触发路由
+    { provider: 'full', model: 'm1', priority: 2 },   // 裸名条目，实际路由是 ofm-full
+    { provider: 'free', model: 'm2', priority: 3 },   // 空闲
+  ] })
+  await api('POST', '/model-concurrency', { provider: 'full', model: 'm1', concurrency: 1 })
+  await api('POST', '/model-concurrency', { provider: 'free', model: 'm2', concurrency: 1 })
+  const rowOf = async (model) => (await api('GET', '/status')).body.groups
+    .find(g => g.id === 'gslot')?.models?.find(m => m.model === model)
+  const holdFull = Promise.withResolvers()
+  const iterFull = await streamHandler({ provider: 'ofm-full', model: 'm1', messages: [] }, () => fakeStream(holdFull.promise))
+  const drainFull = (async () => { for await (const _c of iterFull) { /* 占住 1/1 */ } })()
+  await new Promise(r => setTimeout(r, 40))
+  ok('Ⓐ 先把裸名条目背后的那条路由占满（1/1）', (await rowOf('m1'))?.inflight === 1,
+    JSON.stringify(await rowOf('m1')))
+
+  // (1) 失败路由：组内优先级更高的 m1 满着，必须直接换到空闲的 m2
+  const a = makeAgent('slot-1', {}, 'm0')
+  agents.push(a)
+  await api('POST', '/session-group', { sessionId: 'slot-1', groupId: 'gslot', mode: 'route' })
+  a.status = 'running'
+  const startedAt = Date.now()
+  await errHandler({ agent: a, turn: 1, provider: 'cur', failure: { code: 'TIMEOUT', message: '首字超时' } },
+    () => Promise.resolve(undefined))
+  const elapsedMs = Date.now() - startedAt
+  a.status = 'idle'
+  const log = await lastLogFor('slot-1')
+  ok('Ⓐ 失败后直接换到占得到槽位的模型（不选并发已满的那个）',
+    log?.outcome === 'switched' && switchOf('slot-1') === 'm2',
+    JSON.stringify({ outcome: log?.outcome, model: switchOf('slot-1') }))
+  ok('Ⓐ 没有在满模型上白报一次错、也没有白等', elapsedMs < 1000, `elapsedMs=${elapsedMs}`)
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: a, status: 'idle' })
+  await Promise.resolve()
+
+  // (2) 新一轮健康检查：当前模型此刻占不到槽位 → 开轮就直接换走，不等闸门判失败
+  const b = makeAgent('slot-new', {}, 'm1')
+  agents.push(b)
+  await api('POST', '/session-group', { sessionId: 'slot-new', groupId: 'gslot', mode: 'route' })
+  b.model.select({ provider: 'ofm-full', model: 'm1' })  // 让 current() 报出注册表 id（绑组时可能已挑过一次）
+  b.status = 'running'
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: b, status: 'running' })
+  await new Promise(r => setTimeout(r, 60))
+  ok('Ⓐ 新一轮开始时当前模型并发已满 → 直接换到有空闲槽位的模型',
+    switchOf('slot-new') === 'm2', `→ ${switchOf('slot-new')}`)
+  b.status = 'idle'
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: b, status: 'idle' })
+  await Promise.resolve()
+
+  // (3) 一个空闲的都没有：等槽位，而不是切到满模型上再报一次错
+  const holdFree = Promise.withResolvers()
+  const iterFree = await streamHandler({ provider: 'free', model: 'm2', messages: [] }, () => fakeStream(holdFree.promise))
+  const drainFree = (async () => { for await (const _c of iterFree) { /* 占住 1/1 */ } })()
+  await new Promise(r => setTimeout(r, 40))
+  const c = makeAgent('slot-wait', {}, 'm0')
+  agents.push(c)
+  await api('POST', '/session-group', { sessionId: 'slot-wait', groupId: 'gslot', mode: 'route' })
+  c.status = 'running'
+  const waiting = errHandler({ agent: c, turn: 1, provider: 'cur', failure: { code: 'TIMEOUT', message: '首字超时' } },
+    () => Promise.resolve(undefined))
+  await new Promise(r => setTimeout(r, 80))
+  const waitRows = (await api('GET', '/metrics')).body.rows
+    .filter(r => (r.provider === 'ofm-full' || r.provider === 'full' || r.provider === 'free') && (r.model === 'm1' || r.model === 'm2'))
+  const waitingRows = waitRows
+  ok('Ⓐ 组内一个空闲的都没有时不切到满模型上，转成等槽位',
+    waitingRows.reduce((sum, r) => sum + (r.queued ?? 0), 0) >= 1 && switchOf('slot-wait') === null,
+    JSON.stringify({ rows: waitingRows.map(r => ({ p: r.provider, m: r.model, i: r.inflight, q: r.queued })), model: switchOf('slot-wait') }))
+  holdFree.resolve()
+  holdFull.resolve()
+  await waiting
+  await Promise.all([drainFull, drainFree])
+  c.status = 'idle'
+  ok('Ⓐ 等到槽位就切过去（不是判死、也不是切到满模型上）',
+    (await lastLogFor('slot-wait'))?.outcome === 'switched' && switchOf('slot-wait') !== null,
+    JSON.stringify({ outcome: (await lastLogFor('slot-wait'))?.outcome, model: switchOf('slot-wait') }))
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: c, status: 'idle' })
+  await Promise.resolve()
+
+  await api('POST', '/model-concurrency', { provider: 'full', model: 'm1', concurrency: null })
+  await api('POST', '/model-concurrency', { provider: 'free', model: 'm2', concurrency: null })
+  await api('POST', '/capacity/reset', {})
+  await api('POST', '/failed/reset', {})
+  await api('DELETE', '/groups/gslot')
+  llmStub = undefined
+}
+
 const failed = checks.filter(c => !c.pass).length
 console.log(`\n${checks.length - failed}/${checks.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

@@ -171,7 +171,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v153' // 池路由：粘性只认领一次不因健康抖动改写 + 跨实例归属扫描认领已分裂会话 + fork 跟随父会话（子代理继承链不再被拆开）+ 索引读不全不新分配
+const HOST_VERSION = 'v154' // 池：页缓存预加载、健康与 /status 复用一次归属扫描、新会话按库体积分配；路由：满槽位的模型不再被选中一次（占用按闸门口径核对），整组都满才等槽位
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -879,6 +879,10 @@ export function apply(ctx, config = {}) {
   //
   // 出厂**关闭**：它会替换掉宿主已经自带的那条压缩链路，属于换实现而不是加开关，
   // 必须由用户显式打开，并接受「首次对话丢掉旧前缀缓存、整段重发」的代价。
+  //
+  // 页缓存上限给 1 GiB：每个实例各开一份，6 个实例就是 6 份，再大就不是「调优」而是
+  // 抢内存了。真要更大该先确认机器内存，而不是放宽这个界。
+  const MAX_PAGE_CACHE_KIB = 1_048_576
   const biliPoolRaw = config.biliPool
   const biliPoolEnabled = typeof biliPoolRaw === 'boolean' ? biliPoolRaw : false
   if (biliPoolRaw !== undefined && typeof biliPoolRaw !== 'boolean') {
@@ -929,6 +933,15 @@ export function apply(ctx, config = {}) {
   const biliPoolScript = typeof config.biliPoolScript === 'string' && config.biliPoolScript.trim()
     ? config.biliPoolScript.trim()
     : join(process.env['DSH_HOME'] || join(homedir(), '.dsh'), 'profiles', 'web', 'node_modules', 'billion-context', 'dist', 'index.js')
+  // 每个实例 index.db 的 SQLite 页缓存（KiB）。0 = 不动，沿用 SQLite 出厂的 2 MB。
+  // bili 没有这个配置项，只能由本插件在 spawn lane 时用 --import 预加载补丁设到它自己的连接上。
+  const biliPoolPageCacheKibRaw = config.biliPoolPageCacheKib
+  const biliPoolPageCacheKib = Number.isInteger(biliPoolPageCacheKibRaw) && biliPoolPageCacheKibRaw >= 0 && biliPoolPageCacheKibRaw <= MAX_PAGE_CACHE_KIB
+    ? biliPoolPageCacheKibRaw
+    : 0
+  if (biliPoolPageCacheKibRaw !== undefined && biliPoolPageCacheKib !== biliPoolPageCacheKibRaw) {
+    ctx.logger.warn(`[model-failover] config.biliPoolPageCacheKib=${JSON.stringify(biliPoolPageCacheKibRaw)} 非法（需 0..${MAX_PAGE_CACHE_KIB} 整数），回退 0（不调整）`)
+  }
 
   // CodeArts 凭据镜像（见 codearts-resign-bridge.mjs）：dsh-codearts 的 AK/SK 随刷新轮换，
   // 而 billion-context 改写请求体后必须用「入站 AK 对应的那份」凭据重签，否则 403
@@ -1275,6 +1288,7 @@ export function apply(ctx, config = {}) {
     // 与局域网网关同一套语义：设置页改过就以存下的值为准，改完立刻重建池、不必重启宿主。
     biliPool: null, biliPoolLanes: null, biliPoolBasePort: null, biliPoolLanePort: null,
     biliPoolStateDir: null, biliPoolHealthMs: null, biliPoolRouterPort: null, biliPoolHomeMaxBytes: null,
+    biliPoolPageCacheKib: null,
     // 账号换号开关：null = 跟随 config 的出厂值（默认关闭），改过就以存下的值为准。
     ofmAccountHandoff: null,
     ofmSwitchOnTurnEnd: null,
@@ -1307,7 +1321,7 @@ export function apply(ctx, config = {}) {
    * 每次启停/读状态都重新算一遍，所以设置页里改完立刻生效，不必重启宿主。
    * 非法值一律当成「没覆盖」而不是报错：池的旋钮不该让插件起不来。
    *
-   * @returns {{enabled: boolean, lanes: number, basePort: number, lanePort: number, routerPort: number, homeMaxBytes: number, healthMs: number, stateDir: string, script: string}}
+   * @returns {{enabled: boolean, lanes: number, basePort: number, lanePort: number, routerPort: number, homeMaxBytes: number, healthMs: number, stateDir: string, script: string, pageCacheKib: number}}
    *   生效的池参数。
    */
   function biliPoolEffective() {
@@ -1322,6 +1336,7 @@ export function apply(ctx, config = {}) {
       routerPort: pickInt(settings.biliPoolRouterPort, biliPoolRouterPort, 1, 65535),
       homeMaxBytes: pickInt(settings.biliPoolHomeMaxBytes, biliPoolHomeMaxBytes, 1, Number.MAX_SAFE_INTEGER),
       healthMs: pickInt(settings.biliPoolHealthMs, biliPoolHealthMs, 1000, 60000),
+      pageCacheKib: pickInt(settings.biliPoolPageCacheKib, biliPoolPageCacheKib, 0, MAX_PAGE_CACHE_KIB),
       stateDir: typeof settings.biliPoolStateDir === 'string' && settings.biliPoolStateDir.trim()
         ? settings.biliPoolStateDir.trim()
         : biliPoolStateDir,
@@ -1695,22 +1710,39 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 该模型此刻有没有空槽位（不排队就占得到）。
+   * 该模型此刻有没有空槽位（不排队就占得到），**不补收**漏掉的占位。
+   *
+   * 读占用必须走 `routeKeyOf(inflightByModel, …)`：闸门是按**注册表 id**（ofm-qoder 这种）
+   * 记的账，分组条目写的却是裸名（qoder）。直接用 `failKey(裸名)` 读的是一个永远为 0 的桶，
+   * 于是「并发已满的模型」在挑选时看起来是空的——这正是「满的模型还被路由一次、报错再换」
+   * 的来源。`hasFreeSlot` 与 `pickCandidate` 必须共用这一口径。
    *
    * 「并发冷却中」也算没有：冷却记录说的是「它刚刚满了」，路由不该把一个刚报满的模型
    * 当空闲模型用。
    *
-   * @param {string} provider - provider id。
+   * @param {string} provider - provider id（任意写法）。
+   * @param {string} model - model id。
+   * @param {string} [exceptSessionId] - 不计入的会话：它自己那一格不算「被占」。
+   * @returns {boolean} 现在就能占到槽位则为 true。
+   */
+  function hasFreeSlotNow(provider, model, exceptSessionId) {
+    if (capacityCooldownOf(provider, model) !== null) return false
+    const limit = concurrencyLimitOf(provider, model)
+    if (limit <= 0) return true
+    return occupiedOf(routeKeyOf(inflightByModel, provider, model), exceptSessionId) < limit
+  }
+
+  /**
+   * 同 {@link hasFreeSlotNow}，但先补收一次漏掉的占位（会话异常退出留下的那种）。
+   *
+   * @param {string} provider - provider id（任意写法）。
    * @param {string} model - model id。
    * @param {string} [exceptSessionId] - 不计入的会话：它自己那一格不算「被占」。
    * @returns {boolean} 现在就能占到槽位则为 true。
    */
   function hasFreeSlot(provider, model, exceptSessionId) {
     reapStaleHolds()
-    if (capacityCooldownOf(provider, model) !== null) return false
-    const limit = concurrencyLimitOf(provider, model)
-    if (limit <= 0) return true
-    return occupiedOf(routeKeyOf(inflightByModel, provider, model), exceptSessionId) < limit
+    return hasFreeSlotNow(provider, model, exceptSessionId)
   }
 
   /**
@@ -2849,44 +2881,58 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 从候选条目里挑一个可路由的：优先压缩代理看得见的 provider，都不可压缩时才退回。
+   * 扫一遍候选条目，拆成「现在占得到槽位」与「此刻排不上」两份。
    *
-   * 为什么不直接把这类 provider 判成「不可路由」：分组可能只配了它们，那等于把用户
-   * 锁在无模型可用的状态。降级 + 兜底更安全——全组都不可压缩时仍会选中它们，
-   * 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
+   * 为什么必须拆开而不是只回一个候选：失败路由要的是**直接换到一个真能用的模型**，
+   * 换到排不上的模型只会让这一轮再报一次并发满、再被路由一次；只有「一个空闲的都没有」
+   * 时才该退到等槽位，而那需要知道「还有谁只是暂时排不上」。
+   *
+   * 占用口径统一走 {@link hasFreeSlotNow}（`routeKeyOf(inflightByModel, …)` + 冷却 + 上限），
+   * 与闸门、看板同一套键——分组条目写裸名、闸门按注册表 id 记账，两边必须对得上。
    *
    * @param {Array<{provider: string, model: string, effort?: string}>} models - 已排好序的候选条目。
    * @param {string} [sessionId] - 正在挑选的会话：它自己占着的那一格不算「已被占」，
    *   否则一个 `limit: 1` 的模型会因为「这个会话自己在用」而被自己排除掉。
+   * @returns {{free: {provider: string, model: string, effort?: string}|null, busy: {provider: string, model: string, effort?: string}|null}}
+   *   free = 现在就能用的最佳候选（优先压缩代理看得见的 provider）；busy = 第一个此刻排不上的候选。
+   */
+  function scanCandidates(models, sessionId) {
+    // 挑选前先补收漏掉的占位：会话异常退出、没走过 idle 边沿时，它那一格若不复核就永远「满」。
+    reapStaleHolds()
+    let free = null
+    // 占得到槽位、但压缩代理看不见的 provider：只在没有更好的候选时用。直接把它们判成
+    // 「不可路由」会把只配了这类 provider 的分组锁死在无模型可用；降级 + 兜底更安全，
+    // 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
+    let freeGap = null
+    // 此刻排不上的候选（并发已满 / 并发冷却中）：它不像失败/禁用那样「不可用」，只是要等，
+    // 所以单独留一份，交给调用方决定是等槽位还是不用。
+    let busy = null
+    for (const m of models) {
+      if (!routable(m)) continue
+      if (!hasFreeSlotNow(m.provider, m.model, sessionId)) {
+        if (busy === null) busy = candidateOf(m)
+        continue
+      }
+      if (!compressionGapOf(m.provider)) { free = candidateOf(m); break }
+      if (freeGap === null) freeGap = candidateOf(m)
+    }
+    return { free: free ?? freeGap, busy }
+  }
+
+  /**
+   * 从候选条目里挑一个：优先现在就能用的；一个都没有时才退回「此刻排不上」的那个。
+   *
+   * 为什么不直接把排不上的判成「不可路由」：分组可能整组都满，那等于把用户锁在
+   * 无模型可用的状态。失败路由不走这条兜底（它用 {@link pickNextScan} 直接要 free），
+   * 兜底只留给「新建会话接管 / 局域网转发 / 界面预览」这类没有失败可报的场景。
+   *
+   * @param {Array<{provider: string, model: string, effort?: string}>} models - 已排好序的候选条目。
+   * @param {string} [sessionId] - 正在挑选的会话：它自己占着的那一格不算「已被占」。
    * @returns {{provider: string, model: string, effort?: string}|null} 选中的候选。
    */
   function pickCandidate(models, sessionId) {
-    // 挑选前先补收漏掉的占位：会话异常退出、没走过 idle 边沿时，它那一格若不复核就永远「满」。
-    reapStaleHolds()
-    let fallback = null
-    // 并发已满的候选只在没有任何空闲候选时才用：它不像失败/禁用那样「不可用」，
-    // 只是要排队，所以留作兜底而不是直接排除（否则全组都满时会误报无可用模型）。
-    let busyFallback = null
-    for (const m of models) {
-      if (!routable(m)) continue
-      // 与闸门同一口径的键：分组条目虽然是裸 id，统一走 failKey 才不会在换了前缀
-      // 写法（或历史遗留的带前缀条目）之后读到另一个计数桶。
-      const key = failKey(m.provider, m.model)
-      // 并发冷却期内的模型直接跳过：它刚刚打满过，换到组内其它模型正是用户要的
-      // 「触发到并发时临时切换」。冷却到期后自动回到候选，不需要人工恢复。
-      if (capacityCooldownOf(m.provider, m.model) !== null) {
-        if (busyFallback === null) busyFallback = candidateOf(m)
-        continue
-      }
-      const limit = concurrencyLimitOf(m.provider, m.model)
-      if (limit > 0 && occupiedOf(key, sessionId) >= limit) {
-        if (busyFallback === null) busyFallback = candidateOf(m)
-        continue
-      }
-      if (!compressionGapOf(m.provider)) return candidateOf(m)
-      if (!fallback) fallback = candidateOf(m)
-    }
-    return fallback ?? busyFallback
+    const { free, busy } = scanCandidates(models, sessionId)
+    return free ?? busy
   }
 
   /**
@@ -2983,6 +3029,11 @@ export function apply(ctx, config = {}) {
     return pickCandidate(sortedModels(groupId), sessionId)
   }
 
+  /** 组内第一个**现在占得到槽位**的模型；整组都排不上时返回 null（调用方自己决定等不等） */
+  function firstFreeInGroup(groupId, sessionId) {
+    return scanCandidates(sortedModels(groupId), sessionId).free
+  }
+
   /** 组内该 provider/model 的条目；不在组内或组不存在时返回 null */
   function groupMember(groupId, provider, model) {
     if (!provider || !model) return null
@@ -3019,9 +3070,17 @@ export function apply(ctx, config = {}) {
     return null
   }
 
-  /** 组内除 exclude 外的下一个可路由模型（按优先级顺序；优先压缩代理看得见的） */
-  function nextInGroup(groupId, exclude, alsoSkip, sessionId) {
-    return pickCandidate(sortedModels(groupId).filter((m) => {
+  /**
+   * 组内除 exclude 外的候选扫描结果（按优先级顺序；优先压缩代理看得见的）。
+   *
+   * @param {string} groupId - 分组 id。
+   * @param {{provider: string, model: string}} exclude - 刚失败的那个模型。
+   * @param {Set<string>|undefined} alsoSkip - 本轮已因「请求被拒」跳过的路由键。
+   * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
+   * @returns {{free: object|null, busy: object|null}} 见 scanCandidates。
+   */
+  function nextInGroupScan(groupId, exclude, alsoSkip, sessionId) {
+    return scanCandidates(sortedModels(groupId).filter((m) => {
       // providerEquals：exclude 可能是注册表 id（ofm-qoder），分组里是裸 'qoder'
       if (providerEquals(m.provider, exclude.provider) && m.model === exclude.model) return false
       // alsoSkip：本轮已因「请求被拒」跳过的模型（它们没被标记当日失败，只能靠这里排除）
@@ -3031,8 +3090,29 @@ export function apply(ctx, config = {}) {
     }), sessionId)
   }
 
+  /** 组内除 exclude 外的下一个可路由模型（按优先级顺序；优先压缩代理看得见的） */
+  function nextInGroup(groupId, exclude, alsoSkip, sessionId) {
+    const { free, busy } = nextInGroupScan(groupId, exclude, alsoSkip, sessionId)
+    return free ?? busy
+  }
+
   /**
-   * 失败后选下一个模型：绑定了分组就在组内选，否则按「同组、优先级不高于当前」兜底。
+   * 失败后选下一个模型的扫描结果：绑定了分组就在组内选，否则按「同组、优先级不高于当前」兜底。
+   *
+   * @param {{id: string}|undefined} group - 会话绑定的启用分组；undefined 表示未绑定。
+   * @param {{provider: string, model: string}} exclude - 刚失败的那个模型。
+   * @param {Set<string>|undefined} alsoSkip - 本轮已因请求被拒跳过的 `provider/model`。
+   * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
+   * @returns {{free: object|null, busy: object|null}} 现在就能用的目标 / 只是此刻排不上的目标。
+   */
+  function pickNextScan(group, exclude, alsoSkip, sessionId) {
+    if (group !== undefined) return nextInGroupScan(group.id, exclude, alsoSkip, sessionId)
+    return findFailoverScan(exclude.provider, exclude.model, sessionId, alsoSkip)
+  }
+
+  /**
+   * 同 pickNextScan，但在「一个空闲的都没有」时退回那个只是排不上的候选。
+   * 失败路由不用它——换到排不上的模型只会让这一轮再报一次并发满。
    *
    * @param {{id: string}|undefined} group - 会话绑定的启用分组；undefined 表示未绑定。
    * @param {{provider: string, model: string}} exclude - 刚失败的那个模型。
@@ -3041,14 +3121,12 @@ export function apply(ctx, config = {}) {
    * @returns {{provider: string, model: string, effort?: string}|null} 选中的目标。
    */
   function pickNext(group, exclude, alsoSkip, sessionId) {
-    if (group !== undefined) return nextInGroup(group.id, exclude, alsoSkip, sessionId)
-    const fallback = findFailover(exclude.provider, exclude.model, sessionId)
-    if (fallback === null || alsoSkip === undefined) return fallback
-    return alsoSkip.has(routeKeyOf(alsoSkip, fallback.provider, fallback.model)) ? null : fallback
+    const { free, busy } = pickNextScan(group, exclude, alsoSkip, sessionId)
+    return free ?? busy
   }
 
   /**
-   * 无会话绑定时，从当前模型所属分组里找可路由的替代模型。
+   * 无会话绑定时，从当前模型所属分组里找替代模型的扫描结果。
    *
    * 两轮扫描，都是为了「报错就一定要有去处」：
    *  1. 先找**优先级不差于当前模型**的候选（`priority` 数字越小越优先）；
@@ -3058,27 +3136,50 @@ export function apply(ctx, config = {}) {
    * 同一个模型可能同时属于多个分组，所以第一轮不因「某个分组挑不出候选」就收手：
    * 「第一处命中即返回」的旧行为让排在前面那个分组成了隐形上限。
    *
+   * free 一旦命中就立刻返回；busy 记第一个遇到的，供调用方在「整组都排不上」时等槽位。
+   *
    * @param {string} currentProvider - 当前模型 provider。
    * @param {string} currentModel - 当前模型 id。
    * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
+   * @param {Set<string>} [alsoSkip] - 本轮已因请求被拒跳过的路由键（与组内挑选同一口径）。
+   * @returns {{free: object|null, busy: object|null}} 见 scanCandidates。
    */
-  function findFailover(currentProvider, currentModel, sessionId) {
+  function findFailoverScan(currentProvider, currentModel, sessionId, alsoSkip) {
     // 三处比较都用 providerEquals：当前模型可能来自注册表（ofm-qoder），分组里是裸 id
     const isSelf = (cand) => providerEquals(cand.provider, currentProvider) && cand.model === currentModel
     const holdsCurrent = (group) => group.models.some(m => providerEquals(m.provider, currentProvider) && m.model === currentModel)
+    // 也在这里过滤：只在结果上做一次后置判断，会把「第一个候选恰好被拒」当成整组都没候选。
+    const skipped = (cand) => alsoSkip !== undefined && alsoSkip.has(routeKeyOf(alsoSkip, cand.provider, cand.model))
+    let busy = null
     for (const group of groups) {
       if (!group.enabled || !holdsCurrent(group)) continue
       const self = group.models.find(m => providerEquals(m.provider, currentProvider) && m.model === currentModel)
       const limit = self?.priority ?? 99
-      const preferred = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand) && (cand.priority ?? 99) <= limit), sessionId)
-      if (preferred) return preferred
+      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand) && (cand.priority ?? 99) <= limit), sessionId)
+      if (scan.free) return { free: scan.free, busy: null }
+      if (busy === null) busy = scan.busy
     }
     for (const group of groups) {
       if (!group.enabled || !holdsCurrent(group)) continue
-      const relaxed = pickCandidate(sortedModels(group.id).filter((cand) => !isSelf(cand)), sessionId)
-      if (relaxed) return relaxed
+      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand)), sessionId)
+      if (scan.free) return { free: scan.free, busy: null }
+      if (busy === null) busy = scan.busy
     }
-    return null
+    return { free: null, busy }
+  }
+
+  /**
+   * 同 findFailoverScan，但在「一个空闲的都没有」时退回那个只是排不上的候选。
+   *
+   * @param {string} currentProvider - 当前模型 provider。
+   * @param {string} currentModel - 当前模型 id。
+   * @param {string} [sessionId] - 正在挑选的会话，它自己占的那一格不算「已满」。
+   * @param {Set<string>} [alsoSkip] - 本轮已因请求被拒跳过的路由键。
+   * @returns {{provider: string, model: string, effort?: string}|null} 选中的目标。
+   */
+  function findFailover(currentProvider, currentModel, sessionId, alsoSkip) {
+    const { free, busy } = findFailoverScan(currentProvider, currentModel, sessionId, alsoSkip)
+    return free ?? busy
   }
 
   function getAllModels() {
@@ -3192,6 +3293,10 @@ export function apply(ctx, config = {}) {
    * 重启后 overrides 是空的，靠这条在会话创建时补上接管，
    * 免得用户重启后要等到下一次请求才看到分组生效。
    *
+   * 只接管到**现在占得到槽位**的模型：接管到一个此刻排不上的模型，等于让这个会话的
+   * 第一轮当场报一次并发满再被路由走——「满的模型还被路由一次」正是要消除的。整组都
+   * 排不上时干脆不接管，让会话留在宿主给它的模型上（闸门与失败路由照常接手）。
+   *
    * 子代理不接管：它的模型选项由宿主在创建时从父会话的 requestHeader 继承而来
    * （packages/subagent/subagent/src/child-agent.ts 的 resolveChildAgentOptions），
    * 这里再挑一次会把它从父会话当前实际生效的模型上拽走。
@@ -3203,8 +3308,11 @@ export function apply(ctx, config = {}) {
     if (overrides.has(String(session.id))) return
     const agent = findAgent(ctx, session.id)
     if (!agent?.session) return
-    const pick = firstAvailableInGroup(own.groupId, String(session.id))
-    if (!pick) return
+    const pick = firstFreeInGroup(own.groupId, String(session.id))
+    if (!pick) {
+      ctx.logger.info(`[model-failover] 会话 ${session.id} 暂不接管：分组 ${own.groupId} 内此刻没有空闲槽位（保持宿主给的模型）`)
+      return
+    }
     await applyActiveModel(agent, pick)
   }
 
@@ -3404,10 +3512,15 @@ export function apply(ctx, config = {}) {
   /**
    * 新一輪开始时对该会话做一次路由健康检查；只在当前模型不可用时切换。
    *
-   * 两种情况：
+   * 三种情况：
    *  1. 常规健康检查——当前模型被标记当日失败 / 出了时段 / 过了截止日 → 换组内下一个；
-   *  2. 并发回切——上次是因为并发满被临时换走的，等原模型空闲且过了保护期就换回去。
+   *  2. 并发已满——当前模型此刻占不到槽位 → 直接换到组内一个占得到槽位的模型，
+   *     而不是留在原地等闸门把这一轮判成并发失败再路由（那正是用户看到的
+   *     「满的模型还被路由一次、报错再换」）；
+   *  3. 并发回切——上次是因为并发满被临时换走的，等原模型空闲且过了保护期就换回去。
    *     「临时切换」必须真的临时：没有这一步，用户会因为一次瞬时并发永远停在备用模型上。
+   *
+   * 换的目标同样只在**占得到槽位**的候选里挑；整组都满时保持原样，由失败路由去等槽位。
    *
    * @param {any} agent - 即将进入 pre-step 的 Agent。
    */
@@ -3418,13 +3531,16 @@ export function apply(ctx, config = {}) {
     const group = groups.find(g => g.id === binding.binding.groupId && g.enabled)
     if (!group) return
     const cur = currentModelOf(agent, id)
+    // 槽位用不补收的读法：这一轮刚开始，会话自己那一格由 exceptSessionId 排除，
+    // 而补收（reapStaleHolds）在这里读 agent.status 有可能把刚起来的这一轮误判成空闲。
+    const slotBusy = cur !== null && !hasFreeSlotNow(cur.provider, cur.model, id)
     if (cur) {
       const member = groupMember(group.id, cur.provider, cur.model)
       // 并发冷却中的模型不算「可用」：这正是「触发到并发时临时切换到组内其它模型」。
       const capacityBlocked = capacityCooldownOf(cur.provider, cur.model) !== null
       // 临时失败（bili 限流闸门）同样不算可用：它会到点自动放行，那时才切回来。
       const temporarilyFailed = temporaryFailureOf(cur.provider, cur.model) !== null
-      const usable = !capacityBlocked && !temporarilyFailed
+      const usable = !capacityBlocked && !temporarilyFailed && !slotBusy
         && (member ? routable(member) : !isFailed(cur.provider, cur.model))
       if (usable) {
         await revertCapacitySwitchIfDue(agent, id, group, cur)
@@ -3434,13 +3550,15 @@ export function apply(ctx, config = {}) {
       // 读不到当前模型（理论上只在异常路径）：路由模式交给分组，兜底模式不插手
       return
     }
-    const pick = firstAvailableInGroup(group.id, id)
+    const pick = firstFreeInGroup(group.id, id)
     if (!pick) return
     const ok = await applyActiveModel(agent, pick)
     if (!ok) return
-    const why = cur && capacityCooldownOf(cur.provider, cur.model) !== null
-      ? `${cur.provider}/${cur.model} 并发已满（临时冷却中）`
-      : `${cur.provider}/${cur.model} 此刻不可用`
+    const why = cur && slotBusy
+      ? `${cur.provider}/${cur.model} 并发已满（此刻占不到槽位）`
+      : cur && capacityCooldownOf(cur.provider, cur.model) !== null
+        ? `${cur.provider}/${cur.model} 并发已满（临时冷却中）`
+        : `${cur.provider}/${cur.model} 此刻不可用`
     ctx.logger.info(`[model-failover] 会话 ${id} 新一轮检查：${cur ? why : '当前模型未知'} → ${pick.provider}/${pick.model}`)
   }
 
@@ -4786,26 +4904,33 @@ export function apply(ctx, config = {}) {
     const inherited = effectiveBinding(agent.session)
     const binding = inherited?.binding
     const group = binding ? groups.find(g => g.id === binding.groupId && g.enabled) : undefined
-    const target = pickNext(group, { provider, model }, rejectedNow, id)
+    // 只在**现在占得到槽位**的候选里换：换到一个此刻排不上的模型只会让这一轮再报一次
+    // 并发满、再被路由一次（正是「并发满了还路由一次、报错再换」）。整组都排不上时
+    // scan.busy 留着那个「只是暂时满」的候选，由下面等它的槽位。
+    const scan = pickNextScan(group, { provider, model }, rejectedNow, id)
+    let target = scan.free
     if (!target) {
-      const why = binding
-        ? (group ? '分组内无其它可路由模型（全部当日失败/不在时段/已过期/本轮已因请求被拒跳过/退化类冷却中）' : '绑定的分组已停用或不存在')
-        : '该会话未绑定分组，且该模型不在任何启用分组内'
-      ctx.logger.info(`[model-failover] ${provider}/${model} 失败后不切换：${why}`)
-      noteFailure(agent, provider, failure, 'no-target', { model, detail: why, uncompressed: compressionGap !== null })
-      return 'no-target'
-    }
-    // 连兜底候选都占不到槽位：换过去也是同一个满池，只会在两个模型之间来回抖。
-    // 此时没有可换的目标，唯一能推进的动作是**等槽位释放**——等到就照常切过去续跑，
-    // 等不到（超过 concurrencyQueueTimeoutMs）才把这一轮判失败。
-    //
-    // 这不等同于「排队」：模型自己满时闸门是立刻失败的（见 acquireSlot），只有
-    // 「整组都满」这一条路才会等，因为那一刻除了等没有别的选择。
-    if (capacityFailure && !hasFreeSlot(target.provider, target.model, id)) {
-      const key = failKey(target.provider, target.model)
+      if (!scan.busy) {
+        const why = binding
+          ? (group ? '分组内无其它可路由模型（全部当日失败/不在时段/已过期/本轮已因请求被拒跳过/退化类冷却中）' : '绑定的分组已停用或不存在')
+          : '该会话未绑定分组，且该模型不在任何启用分组内'
+        ctx.logger.info(`[model-failover] ${provider}/${model} 失败后不切换：${why}`)
+        noteFailure(agent, provider, failure, 'no-target', { model, detail: why, uncompressed: compressionGap !== null })
+        return 'no-target'
+      }
+      // 组内此刻一个空槽都没有：换过去也是同一个满池，只会在两个模型之间来回抖。
+      // 此时没有可换的目标，唯一能推进的动作是**等槽位释放**——等到就照常切过去续跑，
+      // 等不到（超过 concurrencyQueueTimeoutMs）才把这一轮判失败。
+      //
+      // 这不等同于「排队」：模型自己满时闸门是立刻失败的（见 acquireSlot），只有
+      // 「整组都满」这一条路才会等，因为那一刻除了等没有别的选择。
+      target = scan.busy
+      // 键必须与闸门同一口径（注册表 id 记账、分组条目可能是裸名），否则等的是一个
+      // 永远为 0 的桶：立刻「等到」空位，然后切到一个仍然满着的模型上。
+      const key = routeKeyOf(inflightByModel, target.provider, target.model)
       const limit = concurrencyLimitOf(target.provider, target.model)
       const budget = concurrencyQueueTimeoutMs > 0 ? `${Math.round(concurrencyQueueTimeoutMs / 1000)}s` : '不限'
-      ctx.logger.warn(`[model-failover] ${provider}/${model} 并发已满，组内 ${target.provider}/${target.model} 也满，等槽位释放（最多 ${budget}）`)
+      ctx.logger.warn(`[model-failover] ${provider}/${model} 失败，组内没有空闲槽位，等 ${target.provider}/${target.model} 释放（最多 ${budget}）`)
       const freed = await awaitSlotFree(key, limit, concurrencyQueueTimeoutMs, id)
       if (disposed || !freed) {
         const why = freed ? '插件已卸载，放弃这次切换' : `组内模型全部并发已满，等 ${budget} 仍没有槽位`
@@ -4814,8 +4939,9 @@ export function apply(ctx, config = {}) {
         return 'all-capacity'
       }
       // 刚等到空位说明这个模型已经不满了，它当时记下的冷却对现在已过时；留着会让
-      // 下一轮 rerouteForNewTurn 立刻又把它换走，等于白等。
-      capacityCooldowns.delete(key)
+      // 下一轮 rerouteForNewTurn 立刻又把它换走，等于白等。按 providerEquals 清，
+      // 裸名与注册表 id 两种写法都要清掉。
+      clearKeysOf(capacityCooldowns, target.provider, target.model)
     }
     if (inherited?.inherited) {
       ctx.logger.info(`[model-failover] 子代理 ${id} 按继承的分组 ${binding.groupId}（来自 ${inherited.viaSessionId}）切换`)
@@ -6166,6 +6292,10 @@ export function apply(ctx, config = {}) {
           if (!takeInt('biliPoolHealthMs', 1000, 60000, '健康探测间隔')) return
           changed = true
         }
+        if ('pageCacheKib' in body) {
+          if (!takeInt('biliPoolPageCacheKib', 0, MAX_PAGE_CACHE_KIB, '页缓存 KiB')) return
+          changed = true
+        }
         if ('stateDir' in body) {
           const raw = body.stateDir
           if (raw === null || (typeof raw === 'string' && raw.trim() === '')) settings.biliPoolStateDir = null
@@ -6284,13 +6414,15 @@ export function apply(ctx, config = {}) {
         if (body.asDefault !== false && !subagent) { defaultBinding = { groupId: body.groupId, mode }; saveDefault() }
         let picked = null
         if (mode === 'route') {
-          // 分组路由：立即把会话模型切到组内最高优先级的可用模型
-          picked = firstAvailableInGroup(body.groupId)
+          // 分组路由：立即把会话模型切到组内最高优先级的**现在占得到槽位**的模型。
+          // 切到一个此刻排不上的模型等于让下一轮当场报一次并发满再被路由走；整组都排不上
+          // 时不切，保持会话原来的模型（闸门与失败路由照常接手）。
+          picked = firstFreeInGroup(body.groupId, String(body.sessionId))
           const agent = findAgent(ctx, body.sessionId)
           if (picked && agent?.session) await applyActiveModel(agent, picked)
           // overrides 存路由身份（保留前缀，与 /status 的分组条目同形）
           else if (picked) overrides.set(String(body.sessionId), { ...picked, provider: canonicalProvider(picked.provider) })
-          else ctx.logger.warn(`[model-failover] 分组 ${body.groupId} 内无可用模型（全部当日失败）`)
+          else ctx.logger.warn(`[model-failover] 分组 ${body.groupId} 内此刻没有可用的模型（全部当日失败/不在时段/已禁用，或并发已满），暂不切换`)
         } else {
           // 故障兜底：不接管当前模型，交由用户手选
           overrides.delete(String(body.sessionId))
@@ -6964,6 +7096,9 @@ export function apply(ctx, config = {}) {
         homePort: eff.lanePort,
         stateDir: eff.stateDir,
         homeMaxBytes: eff.homeMaxBytes,
+        // 设置页要显示会话名，而名字来自归属扫描；设置页只读状态、不发流量，
+        // 所以让 status() 在扫描过期时自己补一次。
+        refreshOnStatus: true,
         log: (line) => ctx.logger.info(`[model-failover] bili 路由：${line}`),
         onBindError: (error) => {
           // 端口没拿到就必须立刻撤回宣告：让 bili 附着到一个不存在的 origin 会把模型流量打死，
@@ -7017,6 +7152,7 @@ export function apply(ctx, config = {}) {
           stateDir: eff.stateDir,
           biliScript: biliDetected?.script ?? eff.script,
           healthIntervalMs: eff.healthMs,
+          pageCacheKib: eff.pageCacheKib,
         },
       })
       biliPoolStartError = null
@@ -7078,6 +7214,7 @@ export function apply(ctx, config = {}) {
         homeMaxBytes: biliPoolHomeMaxBytes,
         stateDir: biliPoolStateDir,
         healthMs: biliPoolHealthMs,
+        pageCacheKib: biliPoolPageCacheKib,
       },
       overrides: {
         enabled: settings.biliPool !== null,
@@ -7088,6 +7225,7 @@ export function apply(ctx, config = {}) {
         homeMaxBytes: settings.biliPoolHomeMaxBytes !== null,
         stateDir: settings.biliPoolStateDir !== null,
         healthMs: settings.biliPoolHealthMs !== null,
+        pageCacheKib: settings.biliPoolPageCacheKib !== null,
       },
       lanePort: eff.lanePort,
       routerPort: eff.routerPort,

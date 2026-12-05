@@ -150,6 +150,19 @@ function cleanId(value) {
 }
 
 /**
+ * Strip the `session-` prefix so both id spellings resolve to one entry.
+ *
+ * bili's index reports some conversations with the prefix and some without, while
+ * the id a request carries keeps whatever its host used.
+ *
+ * @param {string} id Conversation id.
+ * @returns {string} Id without the prefix.
+ */
+function bareId(id) {
+  return id.startsWith('session-') ? id.slice('session-'.length) : id
+}
+
+/**
  * Find the bili entry script, or report that bili is not installed.
  *
  * A missing bili must leave the rest of this plugin untouched, so detection is a
@@ -207,6 +220,9 @@ export function detectBiliInstall(configured, ambient = {}) {
  * @param {string} [options.stateDir] Where the sticky map is persisted.
  * @param {number} [options.homeMaxBytes] Largest first-sight model body allowed onto a lane.
  * @param {number} [options.indexTtlMs] How long an ownership scan stays fresh.
+ * @param {boolean} [options.refreshOnStatus] Let `status()` start a background
+ *   ownership scan when the last one is stale. The settings page reads status
+ *   without sending traffic, and conversation titles come from that scan.
  * @param {(line: string) => void} [options.log] Diagnostic sink.
  * @param {(error: Error) => void} [options.onBindError] Called when the port cannot be held.
  * @returns {{port: number, listening: boolean, setLanes: (ports: number[]) => void, status: () => object, stop: () => void}} Router handle.
@@ -217,6 +233,7 @@ export function startBiliRouter({
   stateDir,
   homeMaxBytes = DEFAULT_HOME_MAX_BYTES,
   indexTtlMs = INDEX_TTL_MS,
+  refreshOnStatus = false,
   log = () => {},
   onBindError = () => {},
 }) {
@@ -246,6 +263,13 @@ export function startBiliRouter({
   }
   /** @type {number[]} */
   let lanes = []
+  /**
+   * Bytes of stored state per lane port, published by the pool host.
+   *
+   * Empty until the host supplies it; assignment then falls back to hashing.
+   * @type {Map<number, number>}
+   */
+  let laneWeights = new Map()
   let listening = false
   let stopped = false
   /** Port actually bound; only differs from the request when 0 was asked for. */
@@ -317,14 +341,29 @@ export function startBiliRouter({
   /**
    * Assign a lane to a conversation this router has never seen.
    *
-   * The slot is derived from a fixed slot count rather than the number of live
-   * lanes, so publishing fewer lanes cannot reshuffle which slot an id hashes to.
+   * With per-lane weights published, the lightest lane wins: what has to stay
+   * balanced is stored bytes, not conversation count — one long conversation can
+   * outweigh twenty short ones, and a pure hash happily stacks the long ones on
+   * one instance. Ties, and the no-weights case, fall back to a fixed slot count
+   * rather than the live lane count, so publishing fewer lanes cannot reshuffle
+   * which slot an id hashes to.
    *
    * @param {string} id Conversation id.
    * @returns {number} Chosen lane port.
    */
   const assign = (id) => {
-    const chosen = lanes[hashKey(id) % SLOT_COUNT % lanes.length]
+    const slot = hashKey(id) % SLOT_COUNT
+    let chosen = lanes[slot % lanes.length]
+    if (laneWeights.size > 0) {
+      let bestWeight = Number.POSITIVE_INFINITY
+      for (let offset = 0; offset < lanes.length; offset += 1) {
+        const port = lanes[(slot + offset) % lanes.length]
+        const weight = laneWeights.get(port)
+        if (weight === undefined || weight >= bestWeight) continue
+        bestWeight = weight
+        chosen = port
+      }
+    }
     sticky.set(id, chosen)
     if (sticky.size > STICKY_MAX) {
       const oldest = sticky.keys().next()
@@ -369,6 +408,14 @@ export function startBiliRouter({
 
   /** @type {Map<string, {port: number, requests: number}>} */
   let ownerMap = new Map()
+  /** Conversation titles from the last scan, keyed by both id spellings. */
+  let titleMap = new Map()
+  /**
+   * Per-port outcome of the last scan, so health checks can reuse it instead of
+   * asking every instance for its session index a second time.
+   * @type {Map<number, {ok: boolean, ms: number}>}
+   */
+  let scanPorts = new Map()
   let ownerAt = 0
   let ownerOk = false
   let ownerComplete = false
@@ -420,27 +467,44 @@ export function startBiliRouter({
     ownerInFlight = (async () => {
       try {
         const rows = await Promise.all(targets.map(async (target) => {
+          const startedAt = Date.now()
           try {
             const res = await readJson(target, INDEX_PATH, INDEX_TIMEOUT_MS)
-            if (res.status < 200 || res.status >= 300) return { target, ok: false, sessions: [] }
+            if (res.status < 200 || res.status >= 300) {
+              return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
+            }
             const parsed = JSON.parse(res.body.toString('utf8'))
-            return { target, ok: true, sessions: Array.isArray(parsed?.sessions) ? parsed.sessions : [] }
+            return {
+              target,
+              ok: true,
+              sessions: Array.isArray(parsed?.sessions) ? parsed.sessions : [],
+              ms: Date.now() - startedAt,
+            }
           } catch {
-            return { target, ok: false, sessions: [] }
+            return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
           }
         }))
         const readable = rows.filter((row) => row.ok)
         if (readable.length === 0) {
           ownerOk = false
           ownerComplete = false
+          scanPorts = new Map(rows.map((row) => [row.target, { ok: false, ms: row.ms }]))
           return false
         }
         /** @type {Map<string, {port: number, requests: number}>} */
         const next = new Map()
+        /** @type {Map<string, string>} */
+        const nextTitles = new Map()
         for (const row of readable) {
           for (const session of row.sessions) {
             const id = cleanId(session?.id)
             if (id === '') continue
+            const title = typeof session?.title === 'string' ? session.title.trim() : ''
+            if (title !== '') {
+              nextTitles.set(id, title)
+              const bare = bareId(id)
+              if (bare !== id) nextTitles.set(bare, title)
+            }
             const requests = Number.isFinite(Number(session?.requests)) ? Number(session.requests) : 0
             const current = next.get(id)
             // 已经分裂过的会话认请求数最多的那台：那台才是在跑的状态。
@@ -466,6 +530,8 @@ export function startBiliRouter({
           log(`归属扫描：lane ${row.target} 连续 ${RETIRE_AFTER} 次读不到索引且已不在发布列表里，移出扫描目标（每 ${Math.round(RETIRED_PROBE_MS / 1000)} 秒试探一次，回来就重新纳入）`)
         }
         ownerMap = next
+        titleMap = nextTitles
+        scanPorts = new Map(rows.map((row) => [row.target, { ok: row.ok, ms: row.ms }]))
         ownerAt = Date.now()
         ownerOk = true
         // 判定「读全了没有」要看**退出扫描之后**还剩几台读不到：本次扫描里刚退役掉的那台
@@ -1005,46 +1071,88 @@ export function startBiliRouter({
      * decides which instances may take traffic right now.
      *
      * @param {number[]} ports Healthy lane ports.
+     * @param {Record<number, number>} [weights] Stored bytes per lane port, used to
+     *   spread new conversations towards the lightest instance. Omit to keep the
+     *   previous weights; pass an empty object to drop them.
      * @returns {void}
      */
-    setLanes(ports) {
+    setLanes(ports, weights) {
       lanes = ports.filter((value) => Number.isInteger(value) && value > 0)
       for (const value of lanes) seenLanes.add(value)
+      if (weights === undefined) return
+      const next = new Map()
+      for (const value of lanes) {
+        const weight = weights[value] ?? weights[String(value)]
+        if (typeof weight === 'number' && Number.isFinite(weight) && weight >= 0) next.set(value, weight)
+      }
+      laneWeights = next
+    },
+    /**
+     * Per-instance index read results, refreshed when older than the index TTL.
+     *
+     * The pool's health check calls this instead of probing each instance itself:
+     * the scan already pays for one index read per instance, and bili answers it
+     * from synchronous storage work, so a second read per health tick is pure
+     * contention.
+     *
+     * @returns {Promise<{at: number, ports: Record<string, {ok: boolean, ms: number}>}>} Scan result.
+     */
+    scanNow: async () => {
+      if (!(ownerOk && indexTtlMs > 0 && Date.now() - ownerAt <= indexTtlMs)) await refreshOwners()
+      /** @type {Record<string, {ok: boolean, ms: number}>} */
+      const ports = {}
+      for (const [port, result] of scanPorts) ports[String(port)] = { ok: result.ok, ms: result.ms }
+      return { at: ownerAt, ports }
     },
     /** @returns {object} Live router status. */
-    status: () => ({
-      listening,
-      port: boundPort,
-      homePort,
-      homeMaxBytes,
-      lanes: [...lanes],
-      requests: stats.requests,
-      modelRouted: stats.modelRouted,
-      modelHome: stats.modelHome,
-      keptIndexed: stats.keptIndexed,
-      keptBig: stats.keptBig,
-      keptUnknownSize: stats.keptUnknownSize,
-      keptNoIndex: stats.keptNoIndex,
-      degradedHome: stats.degradedHome,
-      adoptedOwner: stats.adoptedOwner,
-      forkRouted: stats.forkRouted,
-      forkHome: stats.forkHome,
-      controlLane: stats.controlLane,
-      controlHome: stats.controlHome,
-      fanout: stats.fanout,
-      fallbackHome: stats.fallbackHome,
-      unmatched: stats.unmatched,
-      errors: stats.errors,
-      lastError: stats.lastError,
-      byPort: { ...stats.byPort },
-      sticky: sticky.size,
-      stickyMap: [...sticky.entries()].slice(0, 50).map(([id, lane]) => ({ id, port: lane })),
-      indexOk: ownerOk,
-      indexComplete: ownerComplete,
-      indexedSessions: ownerMap.size,
-      retiredLanes: [...retired.keys()],
-      startedAt: stats.startedAt,
-    }),
+    status: () => {
+      // 会话名来自归属扫描，而扫描平时只在有请求要判归属时才跑。设置页只读状态、不发流量，
+      // 所以这里在扫描过期时后台补一次，下一次轮询就能显示名字；不阻塞本次返回。
+      if (refreshOnStatus && indexTtlMs > 0 && !(ownerOk && Date.now() - ownerAt <= indexTtlMs)) {
+        void refreshOwners()
+      }
+      return {
+        listening,
+        port: boundPort,
+        homePort,
+        homeMaxBytes,
+        lanes: [...lanes],
+        requests: stats.requests,
+        modelRouted: stats.modelRouted,
+        modelHome: stats.modelHome,
+        keptIndexed: stats.keptIndexed,
+        keptBig: stats.keptBig,
+        keptUnknownSize: stats.keptUnknownSize,
+        keptNoIndex: stats.keptNoIndex,
+        degradedHome: stats.degradedHome,
+        adoptedOwner: stats.adoptedOwner,
+        forkRouted: stats.forkRouted,
+        forkHome: stats.forkHome,
+        controlLane: stats.controlLane,
+        controlHome: stats.controlHome,
+        fanout: stats.fanout,
+        fallbackHome: stats.fallbackHome,
+        unmatched: stats.unmatched,
+        errors: stats.errors,
+        lastError: stats.lastError,
+        byPort: { ...stats.byPort },
+        sticky: sticky.size,
+        scan: {
+          at: ownerAt,
+          ports: Object.fromEntries([...scanPorts].map(([port, result]) => [String(port), { ok: result.ok, ms: result.ms }])),
+        },
+        stickyMap: [...sticky.entries()].slice(0, 50).map(([id, lane]) => ({
+          id,
+          port: lane,
+          title: titleMap.get(id) ?? titleMap.get(bareId(id)) ?? '',
+        })),
+        indexOk: ownerOk,
+        indexComplete: ownerComplete,
+        indexedSessions: ownerMap.size,
+        retiredLanes: [...retired.keys()],
+        startedAt: stats.startedAt,
+      }
+    },
     /** @returns {void} */
     stop() {
       if (stopped) return
