@@ -422,12 +422,17 @@ window.__ModuleLoader__.load({
       },
       /** 副行里的「供应商/模型」：唯一可伸缩的一段，太长就省略，把位置让给闸门标签 */
       mMetaId: { minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-      /** 时间闸门标签：不跟着缩，行再挤也整枚看得见（拼进长串时常常只剩省略号） */
+      /**
+       * 时间闸门标签：占身份列宽的 80%，独占副行的第二行。
+       * 宽度给足 + 允许换行，多组闸门的摘要（「仅 9–17 · 周一…周五、禁用 0–23 · 周日」）
+       * 才能整句读完；不再用 nowrap/省略号，那会把后半截吃掉。
+       */
       mGate: {
-        flex: '0 0 auto', display: 'inline-flex', alignItems: 'center',
-        padding: '0 4px', borderRadius: '3px', fontSize: '10px', lineHeight: '14px',
-        border: '0.5px solid var(--dsw-alias-border-l3)', whiteSpace: 'nowrap',
-        maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+        flex: '0 0 auto', width: '80%', maxWidth: '100%', boxSizing: 'border-box',
+        display: 'inline-flex', alignItems: 'flex-start', gap: '2px',
+        padding: '1px 5px', borderRadius: '3px', fontSize: '10px', lineHeight: '1.4',
+        border: '0.5px solid var(--dsw-alias-border-l3)',
+        whiteSpace: 'normal', wordBreak: 'break-word',
       },
       /** 摘要里含黑名单组（禁用某时段）时点亮警示色：它与白名单后果相反 */
       mGateDeny: {
