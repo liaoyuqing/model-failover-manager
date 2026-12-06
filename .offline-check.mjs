@@ -4594,9 +4594,10 @@ ok('㊸ 自检用的临时分组已清掉',
   ok('㊿ 闸门独占模型行第二行、宽 80%、全灰无边框，并且能点开闸门配置',
     clientText.includes("' · 时段 ' + gate") === false
     && clientText.includes("flex: '1 1 100%', width: '100%', maxWidth: '100%', boxSizing: 'border-box'")
-    // 摘要本身仍限 80% 宽，行尾留给状态标签（已禁用）
+    // 摘要本身仍限 80% 宽，行尾留给状态标签（当日失败 / 已禁用）
     && clientText.includes("flex: '0 1 80%', maxWidth: '80%'")
     && clientText.includes('mGateTag')
+    && clientText.includes("f && e('span', { style: Object.assign({}, S.pill, S.pillWarn, S.mGateTag) }, '\u5f53\u65e5\u5931\u8d25')")
     && clientText.includes("off && e('span', { style: Object.assign({}, S.pill, S.mGateTag) }, '\u5df2\u7981\u7528')")
     && clientText.includes('// 时间闸门独占本行的第二行')
     && clientText.includes("color: 'var(--dsw-alias-label-tertiary)', background: 'transparent'")

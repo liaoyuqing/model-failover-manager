@@ -2528,7 +2528,6 @@ window.__ModuleLoader__.load({
                         e('span', { style: S.mMetaId, title: vendorOf(m) + '/' + m.model },
                           vendorOf(m) + '/' + m.model + (m.effort ? ' · ' + m.effort : '')))),
                     e('div', { style: S.mFlags },
-                      f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
                       cooling && e('span', {
                         style: Object.assign({}, S.pill, S.pillWarn),
                         title: cd.reason || '并发已满，等冷却结束自动恢复',
@@ -2661,8 +2660,9 @@ window.__ModuleLoader__.load({
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
                       }, gate || '全天候'),
-                      // 禁用状态挪到闸门行尾靠右：与「当日失败 / 并发满」这些运行时状态分开——
-                      // 那些是暂时的、会自己恢复；已禁用是持久配置，压暗整行后仍要能一眼看到。
+                      // 「当日失败 / 已禁用」挪到闸门行尾靠右：整行压暗后仍要能一眼看到；
+                      // 冷却 / 限流的倒计时留在中间状态区（带剩余秒数，跟指标挨着更顺）。
+                      f && e('span', { style: Object.assign({}, S.pill, S.pillWarn, S.mGateTag) }, '当日失败'),
                       off && e('span', { style: Object.assign({}, S.pill, S.mGateTag) }, '已禁用')))
                 })))
           }))
