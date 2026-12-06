@@ -423,21 +423,27 @@ window.__ModuleLoader__.load({
       /** 副行里的「供应商/模型」：唯一可伸缩的一段，太长就省略，把位置让给闸门标签 */
       mMetaId: { minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       /**
-       * 时间闸门标签：整行里独占第二行，宽 80%（按整行算，不是按左侧身份列），
-       * 摘要长时在标签内换行，不再 nowrap/省略号截断。
-       * 80% 的 flex-basis 让它挤不下时必定换到下一行，不会再跟名称抢位置。
+       * 时间闸门行：整行里独占第二行，宽 80%（按整行算，不是按左侧身份列）。
+       * 行首一枚 ⏱ 图标（与「编辑」弹窗里那个按钮同一个字形），后面是可点的摘要。
+       * 全灰、无边框、无底色：摘要里已经写着「仅 …」「禁用 …」，再上色比名称还抢眼。
        */
-      mGate: {
+      mGateRow: {
         flex: '0 0 80%', width: '80%', maxWidth: '100%', boxSizing: 'border-box',
-        display: 'inline-flex', alignItems: 'flex-start', gap: '2px',
-        padding: '1px 5px', borderRadius: '3px', fontSize: '10px', lineHeight: '1.4',
-        border: '0.5px solid var(--dsw-alias-border-l3)',
-        whiteSpace: 'normal', wordBreak: 'break-word',
+        display: 'flex', alignItems: 'flex-start', gap: '4px', minWidth: 0,
       },
-      /** 摘要里含黑名单组（禁用某时段）时点亮警示色：它与白名单后果相反 */
-      mGateDeny: {
-        color: 'var(--dsw-alias-state-warn-primary)',
-        borderColor: 'var(--dsw-alias-state-warn-primary)',
+      /** 行首的闸门图标：与编辑弹窗里的 ⏱ 按钮同尺寸同字形，点它开配置页 */
+      mGateIcon: {
+        flex: '0 0 auto', padding: '0 3px', fontSize: '11px', lineHeight: '15px',
+        cursor: 'pointer', color: 'var(--dsw-alias-label-tertiary)',
+        background: 'transparent', border: 'none', borderRadius: '3px',
+        fontFamily: 'inherit',
+      },
+      /** 闸门摘要本体：可点、可换行，文字压灰一档 */
+      mGate: {
+        flex: '1 1 auto', minWidth: 0, padding: '0 2px', fontSize: '10px', lineHeight: '1.5',
+        color: 'var(--dsw-alias-label-tertiary)', background: 'transparent',
+        border: 'none', borderRadius: '3px', cursor: 'pointer', textAlign: 'left',
+        fontFamily: 'inherit', whiteSpace: 'normal', wordBreak: 'break-word',
       },
       mFlags: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' },
       mFields: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
@@ -1225,14 +1231,6 @@ window.__ModuleLoader__.load({
         var body = (g.mode === 'deny' ? '禁用 ' : '仅 ') + wins + (scope ? ' · ' + scope : '')
         return (g.enabled === false ? '停用：' : '') + body
       }).join('、')
-    }
-
-    /**
-     * 摘要里是否含生效中的黑名单组（「禁用某时段」）。
-     * 只用来挑标签配色：黑名单的后果与白名单相反，同色会看错。
-     */
-    function gateHasDeny(entry) {
-      return gatesOf(entry).some(function (g) { return g.enabled !== false && g.mode === 'deny' })
     }
 
     /**
@@ -2620,11 +2618,38 @@ window.__ModuleLoader__.load({
                         title: '移出本分组：删掉这条（其它分组与禁用状态不受影响），要加回来去「模型」页签',
                         onClick: function (ev) { ev.stopPropagation(); removeGroupModel(g, m.provider, m.model) },
                       }, '✕')),
-                    // 时间闸门独占本行的第二行，宽 80%（按整行算）：摘要长时换行，不省略
-                    gate && e('span', {
-                      style: Object.assign({}, S.mGate, gateHasDeny(m) ? S.mGateDeny : {}),
-                      title: '时间闸门：' + gate,
-                    }, gate))
+                    // 时间闸门独占本行的第二行，宽 80%（按整行算）：摘要长时换行，不省略。
+                    // 行首是 ⏱ 图标（与编辑弹窗里的那个按钮同一个字形），图标和摘要都能点：
+                    // 打开「编辑分组」并直接弹出这个模型的时间闸门配置页。
+                    // 没配闸门也留这一行，否则「给这个模型加时段」在页签上就没有入口。
+                    e('div', { style: S.mGateRow },
+                      e('button', {
+                        type: 'button',
+                        style: S.mGateIcon,
+                        'aria-label': '设置时间闸门',
+                        title: (gate ? '时间闸门：' + gate : '还没有时间闸门（全天候参与）') + '\n点击设置这个模型的时段与星期',
+                        onClick: function () {
+                          setEditing({
+                            action: 'edit', id: g.id, name: g.name, mode: g.mode,
+                            models: (g.models || []).slice(), focusGate: k,
+                          })
+                        },
+                        onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
+                        onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
+                      }, '\u23f1'),
+                      e('button', {
+                        type: 'button',
+                        style: S.mGate,
+                        title: gate ? '时间闸门：' + gate + '\n点击修改' : '全天候参与，点击设置时段与星期',
+                        onClick: function () {
+                          setEditing({
+                            action: 'edit', id: g.id, name: g.name, mode: g.mode,
+                            models: (g.models || []).slice(), focusGate: k,
+                          })
+                        },
+                        onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
+                        onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
+                      }, gate || '全天候')))
                 })))
           }))
       }
@@ -4164,6 +4189,33 @@ window.__ModuleLoader__.load({
        */
       var concPair = React.useState({}); var concDraft = concPair[0]; var setConcDraft = concPair[1]
 
+      /**
+       * 打开时定位到某个模型的时间闸门配置页。
+       *
+       * 页签里点模型行的那块闸门摘要，会带着 focusGate=provider/model 打开本弹窗；
+       * 这里在挂载后按 key 找到它在 models 里的下标，直接把闸门弹框弹出来。
+       * 只跑一次（[] 依赖）：之后用户自己开关弹框不该被这个初值再顶开。
+       */
+      React.useEffect(function () {
+        var want = props.editing && props.editing.focusGate
+        if (typeof want !== 'string' || want === '') return
+        var at = -1
+        for (var i = 0; i < models.length; i++) {
+          if (keyOf(models[i].provider, models[i].model) === want) { at = i; break }
+        }
+        if (at < 0) return
+        var pageOfEntry = 0
+        for (var p = 0; p < pages.length; p++) {
+          for (var q = 0; q < pages[p].length; q++) {
+            var grp = pages[p][q]
+            if (Array.isArray(grp.items) && grp.items.some(function (it) { return it.index === at })) pageOfEntry = p
+            else if (grp.index === at) pageOfEntry = p
+          }
+        }
+        setPage(pageOfEntry)
+        setScheduleFor({ index: at, key: want })
+      }, [])
+
       /** 提交分组编辑器里的并发上限（按模型、对所有分组统一生效） */
       function commitGroupConcurrency(provider, model, raw) {
         var k = keyOf(provider, model)
@@ -4324,24 +4376,35 @@ window.__ModuleLoader__.load({
                 onBlur: function () { groupConcBlur(rowKey) },
               }),
               e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(conc.inflight, conc.effective)))),
+          // 闸门入口已经是下一行行首的 ⏱（与摘要同一行），这里不再重复放一个
           e('div', { style: S.mActions },
-            e('button', {
-              style: Object.assign({}, S.mBtn, S.mIcon),
-              title: gate ? '时段闸门：' + gate + '（点击修改）' : '设置该模型参与路由的时段与星期（当前全天候）',
-              onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
-            }, '⏱'),
             e('button', {
               style: Object.assign({}, S.mBtn, S.mBtnDanger),
               title: '从本分组移除该模型（不影响其它分组）',
               onClick: function () {
                 props.onPatch({ models: models.filter(function (_, j) { return j !== index }) })
               },
-            }, '移除'))),
-          // 时间闸门独占本行第二行，宽 80%（按整行算）：摘要长时在标签里换行，不省略
-          gate && e('span', {
-            style: Object.assign({}, S.mGate, gateHasDeny(entry) ? S.mGateDeny : {}),
-            title: '时间闸门：' + gate,
-          }, gate))
+            }, '移除')),
+          // 时间闸门独占本行第二行，宽 80%（按整行算）：摘要长时在标签里换行，不省略。
+          // 行首同样是一枚 ⏱ 图标，点图标或摘要都直接弹出闸门配置页。
+          e('div', { style: S.mGateRow },
+            e('button', {
+              type: 'button',
+              style: S.mGateIcon,
+              'aria-label': '设置时间闸门',
+              title: (gate ? '时间闸门：' + gate : '还没有时间闸门（全天候参与）') + '\n点击设置这个模型的时段与星期',
+              onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
+              onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
+              onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
+            }, '\u23f1'),
+            e('button', {
+              type: 'button',
+              style: S.mGate,
+              title: gate ? '时间闸门：' + gate + '\n点击修改' : '全天候参与，点击设置时段与星期',
+              onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
+              onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
+              onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
+            }, gate || '全天候')))
       }
 
       /**
