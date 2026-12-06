@@ -416,9 +416,23 @@ window.__ModuleLoader__.load({
         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
       },
       mMeta: {
-        fontSize: '10.5px', color: 'var(--dsw-alias-label-tertiary)',
-        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+        display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap',
+        minWidth: 0, fontSize: '10.5px', color: 'var(--dsw-alias-label-tertiary)',
         fontVariantNumeric: 'tabular-nums',
+      },
+      /** 副行里的「供应商/模型」：唯一可伸缩的一段，太长就省略，把位置让给闸门标签 */
+      mMetaId: { minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      /** 时间闸门标签：不跟着缩，行再挤也整枚看得见（拼进长串时常常只剩省略号） */
+      mGate: {
+        flex: '0 0 auto', display: 'inline-flex', alignItems: 'center',
+        padding: '0 4px', borderRadius: '3px', fontSize: '10px', lineHeight: '14px',
+        border: '0.5px solid var(--dsw-alias-border-l3)', whiteSpace: 'nowrap',
+        maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+      },
+      /** 摘要里含黑名单组（禁用某时段）时点亮警示色：它与白名单后果相反 */
+      mGateDeny: {
+        color: 'var(--dsw-alias-state-warn-primary)',
+        borderColor: 'var(--dsw-alias-state-warn-primary)',
       },
       mFlags: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' },
       mFields: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
@@ -436,10 +450,15 @@ window.__ModuleLoader__.load({
       },
       mBtnDanger: { color: 'var(--dsw-alias-state-error-primary)', borderColor: 'transparent' },
       mIcon: { padding: '0 4px', fontSize: '11px', lineHeight: '15px' },
+      /** 有闸门时把 ⏱ 点亮：窄到连标签都省略了，也能一眼看出这个模型有时段限制 */
+      mIconOn: {
+        color: 'var(--dsw-alias-state-business-primary)',
+        borderColor: 'var(--dsw-alias-state-business-primary)',
+      },
       mIconOff: { opacity: .25, cursor: 'default' },
       /* ---- 路由分组编辑弹窗 ---- */
       modalWide: {
-        width: 'min(94vw, 720px)', maxHeight: '86vh', overflow: 'auto',
+        width: 'min(94vw, 880px)', maxHeight: '86vh', overflow: 'auto',
         borderRadius: 'var(--dsw-radius-md)', padding: '16px 20px 14px',
         background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
         boxShadow: 'var(--dsw-elevation-prominent)',
@@ -1206,6 +1225,14 @@ window.__ModuleLoader__.load({
         var body = (g.mode === 'deny' ? '禁用 ' : '仅 ') + wins + (scope ? ' · ' + scope : '')
         return (g.enabled === false ? '停用：' : '') + body
       }).join('、')
+    }
+
+    /**
+     * 摘要里是否含生效中的黑名单组（「禁用某时段」）。
+     * 只用来挑标签配色：黑名单的后果与白名单相反，同色会看错。
+     */
+    function gateHasDeny(entry) {
+      return gatesOf(entry).some(function (g) { return g.enabled !== false && g.mode === 'deny' })
     }
 
     /**
@@ -2479,9 +2506,12 @@ window.__ModuleLoader__.load({
                     e('div', { style: S.mIdent, title: m.provider + '/' + m.model },
                       e('span', { style: S.mName }, nameOf(m)),
                       e('span', { style: S.mMeta },
-                        vendorOf(m) + '/' + m.model
-                        + (m.effort ? ' · ' + m.effort : '')
-                        + (gate ? ' · 时段 ' + gate : ''))),
+                        e('span', { style: S.mMetaId, title: vendorOf(m) + '/' + m.model },
+                          vendorOf(m) + '/' + m.model + (m.effort ? ' · ' + m.effort : '')),
+                        gate && e('span', {
+                          style: Object.assign({}, S.mGate, gateHasDeny(m) ? S.mGateDeny : {}),
+                          title: '时间闸门：' + gate,
+                        }, '⏱ ' + gate))),
                     e('div', { style: S.mFlags },
                       f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
                       off && e('span', { style: S.pill }, '已禁用'),
@@ -4245,7 +4275,12 @@ window.__ModuleLoader__.load({
           e('div', { style: S.mIdent, title: entry.provider + '/' + entry.model },
             e('span', { style: S.mName }, (info && info.name) ? info.name : entry.model),
             e('span', { style: S.mMeta },
-              entry.provider + '/' + entry.model + (gate ? ' · 时段 ' + gate : ''))),
+              e('span', { style: S.mMetaId, title: entry.provider + '/' + entry.model },
+                entry.provider + '/' + entry.model),
+              gate && e('span', {
+                style: Object.assign({}, S.mGate, gateHasDeny(entry) ? S.mGateDeny : {}),
+                title: '时间闸门：' + gate,
+              }, '⏱ ' + gate))),
           e('div', { style: S.mFields },
             e('label', { style: S.mField, title: '优先级：数字越小越先' },
               e('span', { style: S.mFieldLabel }, '优先级'),
@@ -4295,7 +4330,7 @@ window.__ModuleLoader__.load({
               e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(conc.inflight, conc.effective)))),
           e('div', { style: S.mActions },
             e('button', {
-              style: Object.assign({}, S.mBtn, S.mIcon),
+              style: Object.assign({}, S.mBtn, S.mIcon, gate ? S.mIconOn : {}),
               title: gate ? '时段闸门：' + gate + '（点击修改）' : '设置该模型参与路由的时段与星期（当前全天候）',
               onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
             }, '⏱'),

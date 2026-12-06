@@ -4591,6 +4591,12 @@ ok('㊸ 自检用的临时分组已清掉',
     && clientText.includes("(g.mode === 'deny' ? '禁用 ' : '仅 ')")
     && clientText.includes('days.length > 0 && days.length < 7')
     && clientText.includes('var gate = timeGateSummary(entry)'))
+  ok('㊿ 闸门在模型行里是独立标签：窄的编辑弹窗也整枚显示，不跟着长串被省略号吃掉',
+    clientText.includes('function gateHasDeny(entry)')
+    && clientText.includes('gateHasDeny(entry) ? S.mGateDeny : {}')
+    && clientText.includes('gateHasDeny(m) ? S.mGateDeny : {}')
+    && clientText.includes("}, '⏱ ' + gate))")
+    && !clientText.includes("' · 时段 ' + gate"))
   ok('㊿ 弹框写回时清掉旧字段 from/to/until（否则新旧两套字段会同时存在）',
     clientText.includes('until: undefined,'))
   ok('㊿ 设置页有「失败时换账号」开关，读 /status.ofmAccountHandoff 并写回 settings',
