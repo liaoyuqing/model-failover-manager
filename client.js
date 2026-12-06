@@ -423,12 +423,13 @@ window.__ModuleLoader__.load({
       /** 副行里的「供应商/模型」：唯一可伸缩的一段，太长就省略，把位置让给闸门标签 */
       mMetaId: { minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       /**
-       * 时间闸门行：整行里独占第二行，宽 80%（按整行算，不是按左侧身份列）。
-       * 行首一枚 ⏱ 图标（与「编辑」弹窗里那个按钮同一个字形），后面是可点的摘要。
-       * 全灰、无边框、无底色：摘要里已经写着「仅 …」「禁用 …」，再上色比名称还抢眼。
+       * 时间闸门行：独占本行第二行，**整行宽**——行尾要放得下状态标签（已禁用）。
+       * 行首一枚 ⏱ 图标（与「编辑」弹窗里那个按钮同一个字形），后面是可点的摘要（最宽 80%），
+       * 行尾靠右留给状态标签。全灰、无边框、无底色：摘要里已写着「仅 …」「禁用 …」，
+       * 再上色比模型名还抢眼。
        */
       mGateRow: {
-        flex: '0 0 80%', width: '80%', maxWidth: '100%', boxSizing: 'border-box',
+        flex: '1 1 100%', width: '100%', maxWidth: '100%', boxSizing: 'border-box',
         display: 'flex', alignItems: 'flex-start', gap: '4px', minWidth: 0,
       },
       /** 行首的闸门图标：与编辑弹窗里的 ⏱ 按钮同尺寸同字形，点它开配置页 */
@@ -438,13 +439,16 @@ window.__ModuleLoader__.load({
         background: 'transparent', border: 'none', borderRadius: '3px',
         fontFamily: 'inherit',
       },
-      /** 闸门摘要本体：可点、可换行，文字压灰一档 */
+      /** 闸门摘要本体：可点、可换行，文字压灰一档；宽度上限仍是整行的 80% */
       mGate: {
-        flex: '1 1 auto', minWidth: 0, padding: '0 2px', fontSize: '10px', lineHeight: '1.5',
+        flex: '0 1 80%', maxWidth: '80%', minWidth: 0, padding: '0 2px',
+        fontSize: '10px', lineHeight: '1.5',
         color: 'var(--dsw-alias-label-tertiary)', background: 'transparent',
         border: 'none', borderRadius: '3px', cursor: 'pointer', textAlign: 'left',
         fontFamily: 'inherit', whiteSpace: 'normal', wordBreak: 'break-word',
       },
+      /** 闸门行尾的状态标签：靠右贴边（marginLeft auto），与摘要同一行 */
+      mGateTag: { flex: '0 0 auto', marginLeft: 'auto', alignSelf: 'flex-start' },
       mFlags: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' },
       mFields: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
       mField: { display: 'inline-flex', alignItems: 'center', gap: '3px', cursor: 'default' },
@@ -1189,6 +1193,13 @@ window.__ModuleLoader__.load({
       return new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
       }).format(new Date(Date.now() - n * 86_400_000))
+    }
+
+    /** 北京时间「本月」的首日 YYYY-MM-DD（供快捷区间用，与 Host 的日期口径一致） */
+    function beijingMonthStart() {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
+      }).format(new Date()) + '-01'
     }
 
     /** 星期标签：0=周日 … 6=周六，与 Host 的 beijingWeekday 同口径 */
@@ -2518,7 +2529,6 @@ window.__ModuleLoader__.load({
                           vendorOf(m) + '/' + m.model + (m.effort ? ' · ' + m.effort : '')))),
                     e('div', { style: S.mFlags },
                       f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
-                      off && e('span', { style: S.pill }, '已禁用'),
                       cooling && e('span', {
                         style: Object.assign({}, S.pill, S.pillWarn),
                         title: cd.reason || '并发已满，等冷却结束自动恢复',
@@ -2628,7 +2638,8 @@ window.__ModuleLoader__.load({
                         title: '移出本分组：删掉这条（其它分组与禁用状态不受影响），要加回来去「模型」页签',
                         onClick: function (ev) { ev.stopPropagation(); removeGroupModel(g, m.provider, m.model) },
                       }, '✕')),
-                    // 时间闸门独占本行的第二行，宽 80%（按整行算）：摘要长时换行，不省略。
+                    // 时间闸门独占本行的第二行，整行宽：摘要最宽 80% 且长时换行、不省略，
+                    // 行尾靠右留给状态标签（已禁用）——它持久存在，压暗整行后也要看得见。
                     // 行首是 ⏱ 图标（与编辑弹窗里的那个按钮同一个字形），图标和摘要都能点：
                     // **直接弹出这个模型的闸门配置页**，不再先打开「编辑分组」再套一层。
                     // 没配闸门也留这一行，否则「给这个模型加时段」在页签上就没有入口。
@@ -2649,7 +2660,10 @@ window.__ModuleLoader__.load({
                         onClick: function () { setGateTarget({ groupId: g.id, draft: m }) },
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
-                      }, gate || '全天候')))
+                      }, gate || '全天候'),
+                      // 禁用状态挪到闸门行尾靠右：与「当日失败 / 并发满」这些运行时状态分开——
+                      // 那些是暂时的、会自己恢复；已禁用是持久配置，压暗整行后仍要能一眼看到。
+                      off && e('span', { style: Object.assign({}, S.pill, S.mGateTag) }, '已禁用')))
                 })))
           }))
       }
@@ -3378,6 +3392,11 @@ window.__ModuleLoader__.load({
               title: '最近 7 天（北京时间）',
               onClick: function () { setRange({ since: beijingDaysAgo(6), until: beijingToday() }) },
             }, '近 7 天'),
+            e('button', {
+              style: Object.assign({}, S.btn, { padding: '1px 8px' }),
+              title: '本月（北京时间，从月初到今天）',
+              onClick: function () { setRange({ since: beijingMonthStart(), until: beijingToday() }) },
+            }, '本月'),
             (range.since || range.until) && e('button', {
               style: Object.assign({}, S.btn, { padding: '1px 8px' }),
               title: '清除日期筛选，统计全部保留的样本',
