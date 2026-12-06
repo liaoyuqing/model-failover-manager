@@ -450,11 +450,6 @@ window.__ModuleLoader__.load({
       },
       mBtnDanger: { color: 'var(--dsw-alias-state-error-primary)', borderColor: 'transparent' },
       mIcon: { padding: '0 4px', fontSize: '11px', lineHeight: '15px' },
-      /** 有闸门时把 ⏱ 点亮：窄到连标签都省略了，也能一眼看出这个模型有时段限制 */
-      mIconOn: {
-        color: 'var(--dsw-alias-state-business-primary)',
-        borderColor: 'var(--dsw-alias-state-business-primary)',
-      },
       mIconOff: { opacity: .25, cursor: 'default' },
       /* ---- 路由分组编辑弹窗 ---- */
       modalWide: {
@@ -2511,7 +2506,7 @@ window.__ModuleLoader__.load({
                         gate && e('span', {
                           style: Object.assign({}, S.mGate, gateHasDeny(m) ? S.mGateDeny : {}),
                           title: '时间闸门：' + gate,
-                        }, '⏱ ' + gate))),
+                        }, gate))),
                     e('div', { style: S.mFlags },
                       f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
                       off && e('span', { style: S.pill }, '已禁用'),
@@ -4280,7 +4275,7 @@ window.__ModuleLoader__.load({
               gate && e('span', {
                 style: Object.assign({}, S.mGate, gateHasDeny(entry) ? S.mGateDeny : {}),
                 title: '时间闸门：' + gate,
-              }, '⏱ ' + gate))),
+              }, gate))),
           e('div', { style: S.mFields },
             e('label', { style: S.mField, title: '优先级：数字越小越先' },
               e('span', { style: S.mFieldLabel }, '优先级'),
@@ -4330,7 +4325,7 @@ window.__ModuleLoader__.load({
               e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(conc.inflight, conc.effective)))),
           e('div', { style: S.mActions },
             e('button', {
-              style: Object.assign({}, S.mBtn, S.mIcon, gate ? S.mIconOn : {}),
+              style: Object.assign({}, S.mBtn, S.mIcon),
               title: gate ? '时段闸门：' + gate + '（点击修改）' : '设置该模型参与路由的时段与星期（当前全天候）',
               onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
             }, '⏱'),

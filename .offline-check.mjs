@@ -4595,8 +4595,9 @@ ok('㊸ 自检用的临时分组已清掉',
     clientText.includes('function gateHasDeny(entry)')
     && clientText.includes('gateHasDeny(entry) ? S.mGateDeny : {}')
     && clientText.includes('gateHasDeny(m) ? S.mGateDeny : {}')
-    && clientText.includes("}, '⏱ ' + gate))")
-    && !clientText.includes("' · 时段 ' + gate"))
+    && clientText.includes("}, gate))")
+    && !clientText.includes("' · 时段 ' + gate")
+    && !clientText.includes('S.mIconOn'))
   ok('㊿ 弹框写回时清掉旧字段 from/to/until（否则新旧两套字段会同时存在）',
     clientText.includes('until: undefined,'))
   ok('㊿ 设置页有「失败时换账号」开关，读 /status.ofmAccountHandoff 并写回 settings',
