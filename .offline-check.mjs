@@ -3216,8 +3216,9 @@ ok('㉟ 分组页签每个模型带 ↑ ↓ ✕，分别调顺序与移出本分
 
 ok('㉟ 首/末位没有可去方向时按钮压暗并禁用，而不是点了没反应',
   clientText.includes('disabled: idx === 0')
-  && clientText.includes('disabled: idx === sorted.length - 1')
-  && clientText.includes('idx === 0 ? { opacity: .25, cursor: \'default\' }'))
+  && clientText.includes('disabled: idx === list.length - 1')
+  && clientText.includes('idx === 0 ? S.mIconOff : {}')
+  && clientText.includes("mIconOff: { opacity: .25, cursor: 'default' }"))
 
 ok('㉟ 调顺序只交换相邻两条的 priority（不整体重排，没动过的优先级保持原样）',
   clientText.includes('var a = Object.assign({}, sorted[index])')
@@ -4308,7 +4309,7 @@ ok('㊸ 自检用的临时分组已清掉',
     clientText.includes("chipFailed: {\n        opacity: .45,")
     && clientText.includes("color: 'var(--dsw-alias-label-tertiary)',")
     && clientText.includes("textDecoration: 'line-through'")
-    && clientText.includes("chipDisabled: {\n        opacity: .55,\n        borderStyle: 'dashed'"))
+    && clientText.includes("mRowOff: { opacity: .62, borderStyle: 'dashed' }"))
 
   await api('DELETE', '/groups/' + encodeURIComponent(toggleId))
 }
@@ -4589,7 +4590,7 @@ ok('㊸ 自检用的临时分组已清掉',
     clientText.includes('function timeGateSummary(entry)')
     && clientText.includes("(g.mode === 'deny' ? '禁用 ' : '仅 ')")
     && clientText.includes('days.length > 0 && days.length < 7')
-    && clientText.includes('var summary = timeGateSummary(entry)'))
+    && clientText.includes('var gate = timeGateSummary(entry)'))
   ok('㊿ 弹框写回时清掉旧字段 from/to/until（否则新旧两套字段会同时存在）',
     clientText.includes('until: undefined,'))
   ok('㊿ 设置页有「失败时换账号」开关，读 /status.ofmAccountHandoff 并写回 settings',
@@ -5208,6 +5209,160 @@ ok('㊸ 自检用的临时分组已清掉',
   await api('DELETE', '/groups/gslot')
   llmStub = undefined
 }
+
+
+// ── 选 同优先级模式与权重（同层内怎么选，跨层仍按 priority）──────────────────
+// 模式只在同 priority 的层内生效；并发上限是按模型的全局配置，分组条目只回传生效值。
+
+// (1) 建组：mode 与 weight 落库，并随 /status 回传
+const wGroup = (await api('POST', '/groups', {
+  name: 'zz-weight-mode',
+  mode: 'roundrobin',
+  models: [
+    { provider: 'pw', model: 'a', priority: 1, weight: 3 },
+    { provider: 'pw', model: 'b', priority: 1, weight: 1 },
+    { provider: 'pw', model: 'c', priority: 1, weight: 1 },
+    { provider: 'pw', model: 'd', priority: 2, weight: 5 },
+  ],
+})).body
+const wId = wGroup.group.id
+const wStatus = (await api('GET', '/status')).body.groups.find(g => g.id === wId)
+ok('选 建组带 mode 与 weight 都能落库并回传',
+  wStatus?.mode === 'roundrobin'
+  && JSON.stringify(wStatus.models.map(m => m.weight)) === '[3,1,1,5]',
+  JSON.stringify({ mode: wStatus?.mode, weights: wStatus?.models?.map(m => m.weight) }))
+// 非法 weight（0 / 负数 / 小数）规整为 1；非法 mode 不落库（/status 回 null）
+const badW = (await api('POST', '/groups', {
+  name: 'zz-weight-bad', mode: 'nope',
+  models: [
+    { provider: 'pw', model: 'x', priority: 1, weight: 0 },
+    { provider: 'pw', model: 'y', priority: 1, weight: -3 },
+    { provider: 'pw', model: 'z', priority: 1, weight: 2.5 },
+  ],
+})).body
+const badWStatus = (await api('GET', '/status')).body.groups.find(g => g.id === badW.group.id)
+ok('选 非法 weight（0/负数/小数）全部规整为 1',
+  JSON.stringify(badWStatus.models.map(m => m.weight)) === '[1,1,1]',
+  JSON.stringify(badWStatus.models.map(m => m.weight)))
+ok('选 非法 mode 不落库，/status 回传 null（运行时按顺序）',
+  badWStatus.mode === null, JSON.stringify(badWStatus.mode))
+
+// (2) 同层挑选：POST /session-group(route) 立即挑一个「现在占得到槽位」的候选，
+//     走的正是 scanCandidates 这条首轮路由路径。
+//     顺序模式：同层永远取登记序第一个
+const seqGroup = (await api('POST', '/groups', {
+  name: 'zz-seq-mode', mode: 'sequence',
+  models: [
+    { provider: 'pw', model: 's1', priority: 1 },
+    { provider: 'pw', model: 's2', priority: 1 },
+    { provider: 'pw', model: 's3', priority: 1 },
+  ],
+})).body.group
+const seqPick = (sid) => api('POST', '/session-group', { sessionId: sid, groupId: seqGroup.id, mode: 'route' }).then(r => r.body.model?.model)
+ok('选 顺序模式：同层每次取登记序第一个',
+  (await seqPick('w-seq-1')) === 's1' && (await seqPick('w-seq-2')) === 's1'
+  && (await seqPick('w-seq-3')) === 's1' && (await seqPick('w-seq-4')) === 's1')
+
+//     轮询模式：游标按登记序前进，挑完推到下一位，取完回到开头
+const rrGroup = (await api('POST', '/groups', {
+  name: 'zz-rr-mode', mode: 'roundrobin',
+  models: [
+    { provider: 'pw', model: 'r1', priority: 1 },
+    { provider: 'pw', model: 'r2', priority: 1 },
+    { provider: 'pw', model: 'r3', priority: 1 },
+  ],
+})).body.group
+const rrPick = (sid) => api('POST', '/session-group', { sessionId: sid, groupId: rrGroup.id, mode: 'route' }).then(r => r.body.model?.model)
+const rrSeq = [await rrPick('w-rr-1'), await rrPick('w-rr-2'), await rrPick('w-rr-3'), await rrPick('w-rr-4')]
+ok('选 轮询模式：同层按登记序轮转 r1→r2→r3→r1',
+  JSON.stringify(rrSeq) === '["r1","r2","r3","r1"]', JSON.stringify(rrSeq))
+
+//     加权模式：Math.random 决定份额。固定随机值逐点验证归属。
+//     权重 a=3,b=1,c=1（合计 5）：random∈[0,.6)→a，[.6,.8)→b，[.8,1)→c
+const realRandom = Math.random
+const wtGroup = (await api('POST', '/groups', {
+  name: 'zz-wt-mode', mode: 'weighted',
+  models: [
+    { provider: 'pw', model: 'a', priority: 1, weight: 3 },
+    { provider: 'pw', model: 'b', priority: 1, weight: 1 },
+    { provider: 'pw', model: 'c', priority: 1, weight: 1 },
+  ],
+})).body.group
+const wtPick = (sid, r) => { Math.random = () => r; return api('POST', '/session-group', { sessionId: sid, groupId: wtGroup.id, mode: 'route' }).then(x => x.body.model?.model) }
+const wtSeen = [await wtPick('w-wt-1', 0), await wtPick('w-wt-2', 0.59), await wtPick('w-wt-3', 0.6),
+  await wtPick('w-wt-4', 0.79), await wtPick('w-wt-5', 0.8), await wtPick('w-wt-6', 0.99)]
+Math.random = realRandom
+ok('选 加权模式：随机值按权重份额归属（3:1:1）',
+  JSON.stringify(wtSeen) === '["a","a","b","b","c","c"]', JSON.stringify(wtSeen))
+
+// (3) 跨层仍然按 priority：模式不破坏层间次序
+const tierGroup = (await api('POST', '/groups', {
+  name: 'zz-tier-mode', mode: 'roundrobin',
+  models: [
+    { provider: 'pw', model: 't2', priority: 2 },
+    { provider: 'pw', model: 't1', priority: 1 },
+    { provider: 'pw', model: 't2b', priority: 2 },
+  ],
+})).body.group
+const tierPick = (sid) => api('POST', '/session-group', { sessionId: sid, groupId: tierGroup.id, mode: 'route' }).then(r => r.body.model?.model)
+ok('选 跨层仍按 priority：priority 更小的层先被选，模式不破坏层间次序',
+  (await tierPick('w-tier-1')) === 't1' && (await tierPick('w-tier-2')) === 't1'
+  && (await tierPick('w-tier-3')) === 't1' && (await tierPick('w-tier-4')) === 't1')
+
+// (4) PUT /groups 保存权重与模式；并发上限不随分组条目走
+const putResp = await api('PUT', '/groups', {
+  id: wId,
+  models: wStatus.models.map(m => (m.model === 'a' ? { ...m, weight: 7 } : m)),
+  mode: 'weighted',
+})
+const putW = putResp.body.group
+ok('选 PUT 保存权重与模式：回体即新值',
+  putW.models.find(m => m.model === 'a').weight === 7 && putW.mode === 'weighted',
+  JSON.stringify({ mode: putW.mode, w: putW.models.find(m => m.model === 'a').weight }))
+// 分组条目不存并发：在条目上塞 concurrency 也会被 normalizeModels 丢掉
+const concPut = (await api('PUT', '/groups', {
+  id: wId,
+  models: [
+    { provider: 'pw', model: 'a', priority: 1, weight: 3, concurrency: 9 },
+    { provider: 'pw', model: 'b', priority: 1, weight: 1 },
+  ],
+})).body.group
+ok('选 分组条目不保存并发（并发是按模型的全局配置）',
+  concPut.models.every(m => m.concurrency === undefined), JSON.stringify(concPut.models))
+// 并发按模型设置后，分组条目的 concurrency 字段是生效值，不是条目字段
+await api('POST', '/model-concurrency', { provider: 'pw', model: 'a', concurrency: 2 })
+const wAfterConc = (await api('GET', '/status')).body.groups.find(g => g.id === wId)
+ok('选 分组条目回传按模型配置的生效并发与权重',
+  wAfterConc.models.find(m => m.model === 'a').concurrency === 2
+  && wAfterConc.models.find(m => m.model === 'a').weight === 3,
+  JSON.stringify({ concurrency: wAfterConc.models.find(m => m.model === 'a').concurrency, weight: wAfterConc.models.find(m => m.model === 'a').weight }))
+await api('POST', '/model-concurrency', { provider: 'pw', model: 'a', concurrency: null })
+
+// 页签上就地改选择模式：只发 mode，Host 的 PUT 不得因此清空模型清单
+const modeOnly = (await api('PUT', '/groups', { id: wId, mode: 'roundrobin' })).body.group
+ok('选 只改模式不清空模型清单（PUT 缺省 models 时不动条目）',
+  modeOnly.mode === 'roundrobin' && modeOnly.models.length === 2
+  && modeOnly.models.every(m => m.weight !== undefined),
+  JSON.stringify({ mode: modeOnly.mode, models: modeOnly.models.map(m => m.model + ':' + m.weight) }))
+// 再改回加权：模式与权重都还在（权重不随模式切换丢失）
+const backToWeighted = (await api('PUT', '/groups', { id: wId, mode: 'weighted' })).body.group
+ok('选 模式切走再切回，权重原样保留',
+  backToWeighted.mode === 'weighted' && backToWeighted.models.find(m => m.model === 'a').weight === 3,
+  JSON.stringify(backToWeighted.models.map(m => m.model + ':' + m.weight)))
+// 界面接线：分组页眉是一个能直接改模式的下拉，而不是只读标签
+ok('选 分组页眉可直接改选择模式（不必开编辑弹窗）',
+  clientText.includes("'正在改「' + g.name + '」的选择模式…'")
+  && clientText.includes("apiSend(API + '/groups', 'PUT', { id: g.id, mode: mode })")
+  && clientText.includes("e('option', { key: 'roundrobin', value: 'roundrobin' }, '轮询')")
+  && clientText.includes('style: S.groupModeSel')
+  && !clientText.includes('S.pill, S.pillMode) }, modeLabel(g.mode)'))
+
+// 收尾：清掉本段的临时分组
+for (const id of [wId, badW.group.id, seqGroup.id, rrGroup.id, wtGroup.id, tierGroup.id]) {
+  await api('DELETE', '/groups/' + encodeURIComponent(id))
+}
+ok('选 本段临时分组已清掉',
+  (await api('GET', '/status')).body.groups.every(g => !['zz-weight-mode','zz-weight-bad','zz-seq-mode','zz-rr-mode','zz-wt-mode','zz-tier-mode'].includes(g.name)))
 
 const failed = checks.filter(c => !c.pass).length
 console.log(`\n${checks.length - failed}/${checks.length} 通过`)

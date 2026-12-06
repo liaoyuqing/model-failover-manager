@@ -171,7 +171,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v154' // 池：页缓存预加载、健康与 /status 复用一次归属扫描、新会话按库体积分配；路由：满槽位的模型不再被选中一次（占用按闸门口径核对），整组都满才等槽位
+const HOST_VERSION = 'v155' // 路由分组：同优先级选择模式（顺序/轮询/加权，缺省顺序=老行为）与权重；条目 weight 字段、/status 回传 mode；只发 mode 的 PUT 不动模型清单
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -2890,34 +2890,151 @@ export function apply(ctx, config = {}) {
    * 占用口径统一走 {@link hasFreeSlotNow}（`routeKeyOf(inflightByModel, …)` + 冷却 + 上限），
    * 与闸门、看板同一套键——分组条目写裸名、闸门按注册表 id 记账，两边必须对得上。
    *
+   * 挑选分两步：先按 priority 分**层**（数字越小越先），层内再按分组的模式
+   * （{@link groupModeOf}）挑——顺序 / 轮询 / 加权。模式只影响同层内部，
+   * 跨层仍然按 priority 走，这样「主模型先试、备用兜底」的次序不会因为换了模式而消失。
+   *
    * @param {Array<{provider: string, model: string, effort?: string}>} models - 已排好序的候选条目。
    * @param {string} [sessionId] - 正在挑选的会话：它自己占着的那一格不算「已被占」，
    *   否则一个 `limit: 1` 的模型会因为「这个会话自己在用」而被自己排除掉。
    * @returns {{free: {provider: string, model: string, effort?: string}|null, busy: {provider: string, model: string, effort?: string}|null}}
    *   free = 现在就能用的最佳候选（优先压缩代理看得见的 provider）；busy = 第一个此刻排不上的候选。
    */
-  function scanCandidates(models, sessionId) {
+  function scanCandidates(models, sessionId, opts) {
+    const groupId = opts && opts.groupId
+    const mode = groupModeOf(groupId)
     // 挑选前先补收漏掉的占位：会话异常退出、没走过 idle 边沿时，它那一格若不复核就永远「满」。
     reapStaleHolds()
-    let free = null
-    // 占得到槽位、但压缩代理看不见的 provider：只在没有更好的候选时用。直接把它们判成
-    // 「不可路由」会把只配了这类 provider 的分组锁死在无模型可用；降级 + 兜底更安全，
-    // 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
-    let freeGap = null
-    // 此刻排不上的候选（并发已满 / 并发冷却中）：它不像失败/禁用那样「不可用」，只是要等，
-    // 所以单独留一份，交给调用方决定是等槽位还是不用。
     let busy = null
+    // 按 priority 分**层**：层的先后由 priority 决定，层内再按分组的模式挑
+    // （顺序 / 轮询 / 加权）。模式只影响同层内部，跨层仍按 priority 走，
+    // 这样「主模型先试、备用兜底」的次序不会因为换了模式而消失。
+    const tiers = []
+    let cur = null
     for (const m of models) {
       if (!routable(m)) continue
-      if (!hasFreeSlotNow(m.provider, m.model, sessionId)) {
-        if (busy === null) busy = candidateOf(m)
-        continue
-      }
-      if (!compressionGapOf(m.provider)) { free = candidateOf(m); break }
-      if (freeGap === null) freeGap = candidateOf(m)
+      const p = m.priority ?? 99
+      if (cur === null || cur.priority !== p) { cur = { priority: p, members: [] }; tiers.push(cur) }
+      cur.members.push(m)
     }
-    return { free: free ?? freeGap, busy }
+    // 每层先按「此刻占得到槽位」分开；busy 记整个列表里第一个排不上的候选。
+    const layered = tiers.map(function (tier) {
+      const slotFree = []
+      for (const m of tier.members) {
+        if (!hasFreeSlotNow(m.provider, m.model, sessionId)) {
+          if (busy === null) busy = candidateOf(m)
+          continue
+        }
+        slotFree.push(m)
+      }
+      // 占得到槽位、但压缩代理看不见的 provider：只在没有更好的候选时用。直接把它们判成
+      // 「不可路由」会把只配了这类 provider 的分组锁死在无模型可用；降级 + 兜底更安全，
+      // 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
+      return {
+        nonGap: slotFree.filter(m => !compressionGapOf(m.provider)),
+        gap: slotFree.filter(m => compressionGapOf(m.provider)),
+      }
+    })
+    // 轮询游标按分组的**登记序号**（_i）记：被 exclude / 本轮跳过过滤后的子集，
+    // 依然按同一个序号循环，不会因为筛选一变动就指错人。
+    const cursor = (mode === 'roundrobin' && groupId) ? (rrCursor.get(groupId) ?? 0) : null
+    // 先在「压缩代理看得见」的候选里按模式挑（与旧逻辑同一条优先序）；
+    // 整组都没有时，才退到 gap 里的同层候选。
+    let picked = null
+    for (const layer of layered) {
+      if (layer.nonGap.length === 0) continue
+      const p = tierPick(layer.nonGap, mode, cursor)
+      if (p && p.candidate) { picked = p; break }
+    }
+    if (!picked) {
+      for (const layer of layered) {
+        if (layer.gap.length === 0) continue
+        const p = tierPick(layer.gap, mode, cursor)
+        if (p && p.candidate) { picked = p; break }
+      }
+    }
+    if (picked && mode === 'roundrobin' && groupId && picked.cursor !== null) {
+      rrCursor.set(groupId, picked.cursor)
+    }
+    // busy 在 free 命中时不会被用（调用方只取 free），所以这里对整个列表取第一个
+    // 排不上的候选，与「整组都满」时的读法一致。
+    return { free: picked ? candidateOf(picked.candidate) : null, busy }
   }
+
+  /**
+   * 一条候选的路由权重：正整数才认，其余（不设 / 非法）按 1，即等权。
+   *
+   * @param {object} m - 分组里的模型条目。
+   * @returns {number} 权重，最小为 1。
+   */
+  function weightOf(m) {
+    const w = Number(m && m.weight)
+    return Number.isInteger(w) && w > 0 ? w : 1
+  }
+
+  /**
+   * 同层（同 priority）里按分组模式挑一个候选。
+   *
+   *  - 顺序 sequence：登记顺序里最靠前的可用者（升级前的行为，也是缺省）；
+   *  - 轮询 roundrobin：从游标起循环挑一个可用的，挑完把游标推到下一位；
+   *  - 加权 weighted：该层可用者按权重加权随机，没设权重的按 1。
+   *
+   * @param {Array} slotFree - 这一层里此刻占得到槽位的候选。
+   * @param {string} mode - 分组的选择模式。
+   * @param {number|null} cursor - 轮询游标（该分组登记顺序里的下标）。
+   * @returns {{candidate: object|null, cursor: number|null}}
+   */
+  function tierPick(slotFree, mode, cursor) {
+    const n = slotFree.length
+    if (n === 0) return { candidate: null, cursor: null }
+    if (mode === 'weighted') return { candidate: pickWeighted(slotFree), cursor: null }
+    if (mode === 'roundrobin') {
+      const ordered = slotFree.slice().sort((a, b) => (a._i ?? 0) - (b._i ?? 0))
+      const start = Number.isInteger(cursor) && cursor >= 0 ? cursor : 0
+      let at = -1
+      for (let k = 0; k < ordered.length; k++) {
+        if ((ordered[k]._i ?? 0) >= start) { at = k; break }
+      }
+      if (at === -1) at = 0
+      const pick = ordered[at]
+      // 游标推到下一条；它可能落在别的层，由下一次的 >= 判断兜住。
+      return { candidate: pick, cursor: (pick._i ?? 0) + 1 }
+    }
+    return { candidate: slotFree[0], cursor: null }
+  }
+
+  /** 同层加权随机：权重缺省 / 非法按 1；合计为 0 时退回登记顺序的第一个。 */
+  function pickWeighted(slotFree) {
+    let total = 0
+    for (const m of slotFree) total += weightOf(m)
+    if (total <= 0) return slotFree[0]
+    let r = Math.random() * total
+    for (const m of slotFree) {
+      r -= weightOf(m)
+      if (r < 0) return m
+    }
+    return slotFree[slotFree.length - 1]
+  }
+
+  /**
+   * 分组的同优先级选择模式：只认三种，缺省与非法都按「顺序」。
+   *
+   * @param {string} [groupId] - 分组 id。
+   * @returns {'sequence'|'roundrobin'|'weighted'}
+   */
+  function groupModeOf(groupId) {
+    const g = groups.find(x => x.id === groupId)
+    const m = g && g.mode
+    return (m === 'roundrobin' || m === 'weighted') ? m : 'sequence'
+  }
+
+  /**
+   * 分组的轮询游标：groupId -> 下一条要试的登记序号。只对 roundrobin 模式有意义。
+   *
+   * 不落盘：它是当前会话轮流分配的现场状态，重启后从头轮起即可，
+   * 记下来反而会让老分组继续绕着一个过期的序号打转。
+   */
+  const rrCursor = new Map()
 
   /**
    * 从候选条目里挑一个：优先现在就能用的；一个都没有时才退回「此刻排不上」的那个。
@@ -2930,8 +3047,8 @@ export function apply(ctx, config = {}) {
    * @param {string} [sessionId] - 正在挑选的会话：它自己占着的那一格不算「已被占」。
    * @returns {{provider: string, model: string, effort?: string}|null} 选中的候选。
    */
-  function pickCandidate(models, sessionId) {
-    const { free, busy } = scanCandidates(models, sessionId)
+  function pickCandidate(models, sessionId, opts) {
+    const { free, busy } = scanCandidates(models, sessionId, opts)
     return free ?? busy
   }
 
@@ -3026,12 +3143,12 @@ export function apply(ctx, config = {}) {
 
   /** 组内第一个可路由模型（未失败、在窗内、未过期；优先压缩代理看得见的） */
   function firstAvailableInGroup(groupId, sessionId) {
-    return pickCandidate(sortedModels(groupId), sessionId)
+    return pickCandidate(sortedModels(groupId), sessionId, { groupId })
   }
 
   /** 组内第一个**现在占得到槽位**的模型；整组都排不上时返回 null（调用方自己决定等不等） */
   function firstFreeInGroup(groupId, sessionId) {
-    return scanCandidates(sortedModels(groupId), sessionId).free
+    return scanCandidates(sortedModels(groupId), sessionId, { groupId }).free
   }
 
   /** 组内该 provider/model 的条目；不在组内或组不存在时返回 null */
@@ -3087,7 +3204,7 @@ export function apply(ctx, config = {}) {
       // alsoSkip 里存的是本轮因「请求被拒」跳过的路由键；条目写成裸名时要能对上那条路由。
       if (alsoSkip !== undefined && alsoSkip.has(routeKeyOf(alsoSkip, m.provider, m.model))) return false
       return true
-    }), sessionId)
+    }), sessionId, { groupId })
   }
 
   /** 组内除 exclude 外的下一个可路由模型（按优先级顺序；优先压缩代理看得见的） */
@@ -3155,13 +3272,13 @@ export function apply(ctx, config = {}) {
       if (!group.enabled || !holdsCurrent(group)) continue
       const self = group.models.find(m => providerEquals(m.provider, currentProvider) && m.model === currentModel)
       const limit = self?.priority ?? 99
-      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand) && (cand.priority ?? 99) <= limit), sessionId)
+      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand) && (cand.priority ?? 99) <= limit), sessionId, { groupId: group.id })
       if (scan.free) return { free: scan.free, busy: null }
       if (busy === null) busy = scan.busy
     }
     for (const group of groups) {
       if (!group.enabled || !holdsCurrent(group)) continue
-      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand)), sessionId)
+      const scan = scanCandidates(sortedModels(group.id).filter((cand) => !isSelf(cand) && !skipped(cand)), sessionId, { groupId: group.id })
       if (scan.free) return { free: scan.free, busy: null }
       if (busy === null) busy = scan.busy
     }
@@ -5744,10 +5861,13 @@ export function apply(ctx, config = {}) {
 
   function normalizeModels(list) {
     return (list || []).map(m => {
-      const entry = {
+     const entry = {
         provider: String(m.provider ?? m.providerId ?? ''),
         model: String(m.model ?? m.modelId ?? ''),
         priority: m.priority !== undefined && m.priority !== null && m.priority !== '' ? Number(m.priority) : 99,
+        // 同优先级下的权重（分配份额）：正整数才认，缺省与非法都按 1。
+        // 与 priority 是两回事——priority 管分层先后，weight 只管同层内部怎么分。
+        weight: (Number.isInteger(Number(m.weight)) && Number(m.weight) > 0) ? Number(m.weight) : 1,
       }
       // 思考强度（reasoning effort）：空/未定义 = 跟随模型默认；否则存字符串 id
       if (m.effort !== undefined && m.effort !== null && m.effort !== '') entry.effort = String(m.effort)
@@ -5818,8 +5938,10 @@ export function apply(ctx, config = {}) {
           // 局域网路由名与每组的开放开关：别名缺省为 null（等于用分组名）
           lanAlias: typeof g.lanAlias === 'string' ? g.lanAlias : null,
           lanEnabled: g.lanEnabled === true,
+          // 同优先级选择模式：顺序 / 轮询 / 加权。未设置时为 null（运行时按顺序）
+          mode: (g.mode === 'roundrobin' || g.mode === 'weighted') ? g.mode : null,
           models: g.models.map(m => ({
-            provider: m.provider, model: m.model, priority: m.priority ?? 99, effort: m.effort ?? null,
+            provider: m.provider, model: m.model, priority: m.priority ?? 99, weight: m.weight ?? 1, effort: m.effort ?? null,
             // 时间闸门：多组，每组 = 多个时段 / 生效星期 / 模式（白名单或黑名单）/ 启用开关
             gates: (Array.isArray(m.gates) ? m.gates : []).map(g => ({
               windows: (Array.isArray(g.windows) ? g.windows : []).map(w => ({ from: w.from, to: w.to })),
@@ -6337,6 +6459,7 @@ export function apply(ctx, config = {}) {
         const clash = lanAliasConflict('', String(body.name), typeof body.lanAlias === 'string' ? body.lanAlias.trim() : '')
         if (clash !== null) { sendJson(res, 409, { ok: false, error: '局域网路由名「' + clash + '」已被另一个分组占用：同一名字只能对应一条路由' }); return }
         const group = { id: body.id || randomUUID(), name: String(body.name), enabled: body.enabled !== false, models }
+        if (body.mode === 'roundrobin' || body.mode === 'weighted' || body.mode === 'sequence') group.mode = body.mode
         applyLanFields(group, body)
         groups.push(group); saveGroups(); sendJson(res, 200, { ok: true, group })
       } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
@@ -6351,6 +6474,7 @@ export function apply(ctx, config = {}) {
         if (!g) { sendJson(res, 404, { ok: false, error: '分组不存在' }); return }
         if (body.name !== undefined) g.name = String(body.name)
         if (body.enabled !== undefined) g.enabled = body.enabled !== false
+        if (body.mode === 'roundrobin' || body.mode === 'weighted' || body.mode === 'sequence') g.mode = body.mode
         const nextAlias = typeof body.lanAlias === 'string' ? body.lanAlias.trim() : (typeof g.lanAlias === 'string' ? g.lanAlias : '')
         const clash = lanAliasConflict(g.id, String(g.name), nextAlias)
         if (clash !== null) { sendJson(res, 409, { ok: false, error: '局域网路由名「' + clash + '」已被另一个分组占用：同一名字只能对应一条路由' }); return }
@@ -6957,7 +7081,7 @@ export function apply(ctx, config = {}) {
     attachments: () => ctx.get('attachments') ?? null,
     liveProviderIdOf,
     resolveRoute: lanResolveRoute,
-    firstCandidate: (groupId) => pickCandidate(sortedModels(groupId)),
+    firstCandidate: (groupId) => pickCandidate(sortedModels(groupId), undefined, { groupId }),
     nextCandidate: (groupId, exclude, skipped) => nextInGroup(groupId, exclude, skipped),
     /** 该 provider 的 system 提示要不要挂成用户轮（qoder 系只认用户轮，见上面的名单）。 */
     systemAsUserTurn: (provider) => systemAsUserProviders.has(bareProvider(provider)),

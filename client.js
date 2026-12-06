@@ -261,10 +261,10 @@ window.__ModuleLoader__.load({
       },
       groupCard: {
         border: '1px solid var(--dsw-alias-border-l2)',
-        borderRadius: 'var(--dsw-radius-sm)', padding: '8px 10px', marginBottom: '6px',
+        borderRadius: '10px', padding: '10px 12px', marginBottom: '8px',
         background: 'var(--dsw-alias-bg-layer-1)',
       },
-      groupHead: { display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px', flexWrap: 'wrap' },
+      groupHead: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
       chip: {
         flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px',
         padding: '5px 10px', borderRadius: '999px', whiteSpace: 'nowrap',
@@ -284,22 +284,6 @@ window.__ModuleLoader__.load({
         textDecoration: 'line-through',
       },
       /** 用户显式禁用的模型块：不做删除线（那不是失败），只压暗 + 虚线边 */
-      chipDisabled: {
-        opacity: .55,
-        borderStyle: 'dashed',
-        textDecoration: 'none',
-      },
-      /** 模型块上的操作按钮（失败 / 禁用 / 恢复） */
-      chipBtn: {
-        background: 'none', border: 'none', padding: '0 2px', cursor: 'pointer',
-        fontSize: '10px', lineHeight: '14px', color: 'var(--dsw-alias-label-tertiary)',
-        borderRadius: '3px',
-      },
-      chipBtnOn: { color: 'var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-primary))', fontWeight: 600 },
-      /** 上移/下移：只改顺序，比「禁用」轻；箭头本身说明方向，按钮做小一号 */
-      chipBtnMove: { fontSize: '11px', lineHeight: '12px', padding: '0 3px' },
-      /** 移出分组：条目直接删掉，要加回来得回「模型」页签，用错误色提醒 */
-      chipBtnDanger: { color: 'var(--dsw-alias-state-error-primary, var(--dsw-alias-label-tertiary))' },
       modalBg: {
         position: 'fixed', inset: 0, zIndex: 1300, display: 'flex',
         alignItems: 'center', justifyContent: 'center',
@@ -369,6 +353,121 @@ window.__ModuleLoader__.load({
         fontVariantNumeric: 'tabular-nums',
       },
       modelConcLabel: { fontSize: '10px', opacity: .55, whiteSpace: 'nowrap' },
+      /* ---- 路由分组页签：页眉 / 模型行（与编辑弹窗共用一套） ---- */
+      groupBarTop: { display: 'flex', alignItems: 'center', gap: '8px', padding: '2px 0 6px', flexWrap: 'wrap' },
+      groupBarMeta: { fontSize: '11px', color: 'var(--dsw-alias-label-caption)', fontVariantNumeric: 'tabular-nums' },
+      groupTitle: { fontWeight: 600, fontSize: '13px', color: 'var(--dsw-alias-label-primary)' },
+      groupHeadActions: { marginLeft: 'auto', display: 'flex', gap: '4px', flexShrink: 0 },
+      groupModels: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '6px' },
+      groupEmptyRow: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', padding: '8px 2px' },
+      emptyBox: {
+        fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', padding: '12px 8px',
+        border: '1px dashed var(--dsw-alias-border-l2)', borderRadius: '8px',
+        textAlign: 'center', margin: '4px 0 6px',
+      },
+      /** 页眉上的小圆角标签：模型数 / 模式 / 绑定状态 / 失败与限流 */
+      pill: {
+        flex: '0 0 auto', fontSize: '10px', lineHeight: '15px', padding: '0 6px',
+        borderRadius: '999px', whiteSpace: 'nowrap',
+        color: 'var(--dsw-alias-label-tertiary)', background: 'var(--dsw-alias-bg-layer-3)',
+      },
+      pillMode: { color: 'var(--dsw-alias-label-secondary)' },
+      /** 页眉上的选择模式下拉：直接改成胶囊样式，避免再套一层背景 */
+      groupModeSel: {
+        flex: '0 0 auto', height: '17px', padding: '0 3px', cursor: 'pointer',
+        fontSize: '10px', lineHeight: '15px', outline: 'none',
+        borderRadius: '999px', color: 'var(--dsw-alias-label-secondary)',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-3)',
+      },
+      pillAccent: {
+        color: 'var(--dsw-alias-state-business-primary)',
+        background: 'var(--dsw-alias-state-business-tertiary)', fontWeight: 600,
+      },
+      pillWarn: {
+        color: 'var(--dsw-alias-state-warn-label)',
+        background: 'var(--dsw-alias-state-warn-tertiary)',
+      },
+      /**
+       * 一个模型 = 一行。左身份（序号 + 名称 + 渠道/强度/时段）、中指标（优先级 /
+       * 权重 / 并发 + 进行中）、右操作（上下移 / 失败 / 禁用 / 移出）。
+       * flex + wrap：桌面一行排开，手机上指标与操作自动折到下一行。
+       */
+      mRow: {
+        display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+        padding: '6px 9px', borderRadius: '8px', boxSizing: 'border-box',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+      },
+      /** 当日失败：压暗（不再用删除线，失败由行内红字标签说明） */
+      mRowFailed: { opacity: .55 },
+      mRowOff: { opacity: .62, borderStyle: 'dashed' },
+      mRank: {
+        flex: '0 0 auto', width: '20px', height: '20px', borderRadius: '6px',
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        fontSize: '10px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
+        background: 'var(--dsw-alias-bg-layer-3)', color: 'var(--dsw-alias-label-tertiary)',
+      },
+      /** 排第一的候选是默认首选，序号徽标给它品牌色 */
+      mRankLead: { background: 'var(--dsw-alias-state-business-tertiary)', color: 'var(--dsw-alias-state-business-primary)' },
+      mIdent: { flex: '1 1 150px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '1px' },
+      mName: {
+        fontSize: '12px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)',
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      mMeta: {
+        fontSize: '10.5px', color: 'var(--dsw-alias-label-tertiary)',
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+        fontVariantNumeric: 'tabular-nums',
+      },
+      mFlags: { flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' },
+      mFields: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+      mField: { display: 'inline-flex', alignItems: 'center', gap: '3px', cursor: 'default' },
+      mFieldLabel: { fontSize: '9.5px', opacity: .55, whiteSpace: 'nowrap' },
+      mRead: { fontSize: '10px', opacity: .6, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      mActions: { display: 'inline-flex', alignItems: 'center', gap: '2px', marginLeft: 'auto', flexShrink: 0 },
+      mBtn: {
+        padding: '1px 5px', fontSize: '10px', lineHeight: '15px', cursor: 'pointer',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '4px',
+        background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'nowrap',
+      },
+      mBtnOn: {
+        color: 'var(--dsw-alias-state-warn-primary)', borderColor: 'var(--dsw-alias-state-warn-primary)', fontWeight: 600,
+      },
+      mBtnDanger: { color: 'var(--dsw-alias-state-error-primary)', borderColor: 'transparent' },
+      mIcon: { padding: '0 4px', fontSize: '11px', lineHeight: '15px' },
+      mIconOff: { opacity: .25, cursor: 'default' },
+      /* ---- 路由分组编辑弹窗 ---- */
+      modalWide: {
+        width: 'min(94vw, 720px)', maxHeight: '86vh', overflow: 'auto',
+        borderRadius: 'var(--dsw-radius-md)', padding: '16px 20px 14px',
+        background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
+        boxShadow: 'var(--dsw-elevation-prominent)',
+      },
+      editHead: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' },
+      formGrid: { display: 'flex', gap: '10px', flexWrap: 'wrap' },
+      field: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 },
+      fieldLabel: { fontSize: '10px', color: 'var(--dsw-alias-label-caption)' },
+      modeHint: { fontSize: '10.5px', lineHeight: 1.5, color: 'var(--dsw-alias-label-tertiary)', margin: '4px 0 0' },
+      secHead: {
+        display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
+        margin: '12px 0 6px', paddingTop: '10px',
+        borderTop: '0.5px solid var(--dsw-alias-border-l1)',
+      },
+      secTitle: { fontSize: '11.5px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' },
+      secCount: { fontSize: '10px', color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
+      secTools: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+      pickList: {
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '8px',
+        padding: '3px', maxHeight: '170px', overflowY: 'auto',
+        background: 'var(--dsw-alias-bg-layer-1)',
+      },
+      pickRow: {
+        display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 7px',
+        borderRadius: '6px', fontSize: '12px', cursor: 'pointer',
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      pickAdd: { marginLeft: 'auto', fontSize: '11px', opacity: .45, flexShrink: 0 },
       addMenu: {
         margin: '2px 0 6px 12px', padding: '4px 6px',
         border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-sm)',
@@ -997,6 +1096,44 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 精确键的显式并发：先按 provider/model 的原文键查，查不到再按
+     * providerSame 认领裸名 / 前缀写法不同的那条记录。
+     *
+     * 分组条目常写裸名（qoder），而 model-concurrency 按带前缀的键记账
+     * （ofm-qoder），两者必须能对上，否则编辑器里会显示「未配置」并把
+     * 已有的上限覆盖成空。
+     */
+    function explicitConcAt(status, provider, model) {
+      var map = (status && status.modelConcurrency) || {}
+      var exact = map[keyOf(provider, model)]
+      if (Number.isInteger(exact) && exact > 0) return exact
+      for (var k in map) {
+        if (!Object.prototype.hasOwnProperty.call(map, k)) continue
+        var at = k.indexOf('/')
+        if (at <= 0) continue
+        if (k.slice(at + 1) !== model) continue
+        var v = map[k]
+        if (Number.isInteger(v) && v > 0 && providerSame(k.slice(0, at), provider)) return v
+      }
+      return null
+    }
+
+    /**
+     * 某条目的并发现场：进行中、显式配置、生效上限。
+     *
+     * 分组条目自带的 inflight / concurrency 来自 /status；新分组里没有这两项，
+     * 此时用显式配置兜底，读数退化成「进行中 0 / 上限 = 显式值」。
+     */
+    function concStateOf(entry, status) {
+      var inflight = (entry && typeof entry.inflight === 'number') ? entry.inflight : 0
+      var explicit = explicitConcAt(status, entry && entry.provider, entry && entry.model)
+      var effective = (entry && typeof entry.concurrency === 'number' && entry.concurrency > 0)
+        ? entry.concurrency
+        : (explicit === null ? null : explicit)
+      return { inflight: inflight, explicit: explicit, effective: effective }
+    }
+
+    /**
      * 拉看板数据。
      * @param {{since?: string, until?: string}} [range] - YYYY-MM-DD，按北京时间整天；
      *   省略即全部样本。筛选在 Host 侧做——汇总（成功率、分位数、token 合计）要按
@@ -1031,6 +1168,18 @@ window.__ModuleLoader__.load({
 
     /** 星期标签：0=周日 … 6=周六，与 Host 的 beijingWeekday 同口径 */
     var WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+    /** 同优先级选择模式的短标签：与编辑器里的三个选项同义 */
+    var MODE_LABELS = { sequence: '顺序', roundrobin: '轮询', weighted: '加权' }
+    /** 取模式标签；未设置或非法一律显示「顺序」（与 Host 的缺省行为一致） */
+    function modeLabel(mode) { return MODE_LABELS[mode] || MODE_LABELS.sequence }
+
+    /** 三种同优先级模式的一句话解释：编辑器选中哪种就把哪句显示在下面 */
+    var MODE_HINTS = {
+      sequence: '同层按登记次序固定：前一个不可用才轮到下一个。',
+      roundrobin: '同层轮流接请求：分摊更均匀，单模型压力更小。',
+      weighted: '同层按权重随机：权重越大被选中的概率越高。',
+    }
 
     /**
      * 把条目的时间闸门写成一句话摘要（每组：时段 / 生效星期 / 开关）。
@@ -1245,6 +1394,13 @@ window.__ModuleLoader__.load({
        * 不能直接绑生效值——看板每 3 秒轮询一次 /metrics，清空重打时会被顶回旧数字。
        */
       var defConcPair = React.useState(null); var defConcDraft = defConcPair[0]; var setDefConcDraft = defConcPair[1]
+      /**
+       * 路由分组页签里就地编辑「优先级 / 权重」的本地草稿。
+       *
+       * 键是「分组 id + 模型键」，值里分别存 p / w 两个原始字符串。整组回写要等响应，
+       * 不能拿回来的真实值去顶正在敲的中间态，所以和并发草稿一样本地留一份。
+       */
+      var grpFieldPair = React.useState({}); var grpFieldDraft = grpFieldPair[0]; var setGrpFieldDraft = grpFieldPair[1]
 
       /** 默认并发上限：status.defaultConcurrency 是面板级默认（对所有没单独设上限的模型生效） */
       var defaultConc = status && typeof status.defaultConcurrency === 'number' ? status.defaultConcurrency : null
@@ -2004,6 +2160,49 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * 分组页签里就地改一个模型的优先级 / 权重。
+       *
+       * Host 的 /groups PUT 是「整体替换 models」，没有单字段接口，所以这里带上同组
+       * 其余条目原样回传，只改命中的那一项——其它条目的 priority / 权重 / 时段 / 强度
+       * 都不动。数字框先改本地草稿再回写，响应回来由 refreshStatus 用真实值覆盖。
+       */
+      function patchGroupModel(g, provider, model, patch) {
+        var list = (g.models || []).slice()
+        var hit = -1
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].provider === provider && list[i].model === model) { hit = i; break }
+        }
+        if (hit < 0) return
+        list[hit] = Object.assign({}, list[hit], patch)
+        setGroupNotice({ ok: true, text: '正在保存「' + g.name + '」的模型配置…' })
+        apiSend(API + '/groups', 'PUT', { id: g.id, models: list })
+          .then(function (res) {
+            if (res && res.ok) setGroupNotice({ ok: true, text: '已保存 ' + provider + '/' + model })
+            else setGroupNotice({ ok: false, text: (res && res.error) || '保存失败' })
+          })
+          .then(refreshStatus)
+          .catch(function (e) { setGroupNotice({ ok: false, text: '保存失败：' + String(e && e.message ? e.message : e) }) })
+      }
+
+      /** 分组页签草稿：写入某个模型的某个字段（存原始字符串，保留用户正在敲的中间态） */
+      function grpFieldSet(key, field, raw) {
+        var next = Object.assign({}, grpFieldDraft)
+        var cur = Object.assign({}, next[key] || {})
+        cur[field] = raw
+        next[key] = cur
+        setGrpFieldDraft(next)
+      }
+
+      /** 分组页签草稿：提交后清掉该字段，输入框回到服务端真实值 */
+      function grpFieldClear(key, field) {
+        var next = Object.assign({}, grpFieldDraft)
+        var cur = Object.assign({}, next[key] || {})
+        delete cur[field]
+        next[key] = cur
+        setGrpFieldDraft(next)
+      }
+
+      /**
        * 局域网页签：把路由分组以 OpenAI 兼容接口开放给局域网。
        *
        * 三件事必须一眼看全：开没开（总开关 + 监听地址）、每条路由叫什么（model 字段
@@ -2165,131 +2364,238 @@ window.__ModuleLoader__.load({
               + (req.attempts > 1 ? ' · 换了 ' + (req.attempts - 1) + ' 次' : ''))
           }))
       }
+      /**
+       * 路由分组页签。
+       *
+       * 一张卡片 = 一个分组。页眉放身份与操作（绑定 / 编辑），下面一行一个模型。
+       * 模型行按「左身份 · 中指标 · 右操作」三段排：
+       *   - 左：候选次序徽标 + 显示名 + 「供应商/模型 · 思考强度 · 时段」；
+       *   - 中：优先级、权重（仅加权模式）、并发上限 + 进行中读数，失焦即保存；
+       *   - 右：上移 / 下移 / 失败恢复 / 禁用启用 / 移出。
+       * 旧版把这些全塞进一个胶囊，一行十多个可点区域，扫读时找不到重点。
+       */
       function groupTab() {
         var back = layout.fullscreen ? tabBack() : null
-        var avail = poolOf(catalog, status)
+        // 目录里的显示名与供应商名：分组条目只存 provider/model，名字要现查目录
+        var catOf = {}
+        ;(catalog || []).forEach(function (c) { catOf[keyOf(c.provider, c.model)] = c })
+        function nameOf(m) {
+          var info = catOf[keyOf(m.provider, m.model)]
+          return (info && info.name) ? info.name : m.model
+        }
+        function vendorOf(m) {
+          var info = catOf[keyOf(m.provider, m.model)]
+          return (info && info.providerName) ? info.providerName : m.provider
+        }
         return e('div', { style: S.pane },
-          e('div', { style: S.hint }, '会话绑定分组后，本会话的每次请求都按组内优先级（数字越小越优先）选模型；彻底失败会自动跳到下一个可用模型。↑ ↓ 调优先级，✕ 把模型移出本分组。'),
+          e('div', { style: S.groupBarTop },
+            back,
+            e('span', { style: { fontSize: '13px', fontWeight: 600 } }, '路由分组'),
+            e('span', { style: S.groupBarMeta }, routeGroups.length + ' 个分组'),
+            e('button', {
+              style: Object.assign({}, S.btnPrimary, { marginLeft: 'auto' }),
+              onClick: function () { setEditing({ action: 'new', name: '', models: [] }) },
+            }, '＋ 新建分组')),
+          e('div', { style: S.hint },
+            '会话绑定分组后，每次请求按优先级从小到大选模型；同优先级按页眉上的模式分派。优先级 / 权重 / 并发都能在行内直接改，失焦即保存。'),
           groupNotice && e('div', {
             style: {
-              fontSize: '11px', padding: '4px 6px', marginBottom: '6px',
+              fontSize: '11px', padding: '4px 8px', marginBottom: '6px', borderRadius: '6px',
               color: groupNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-error-primary)',
             },
           }, groupNotice.text),
-          e('button', { style: Object.assign({}, S.btnPrimary, { marginBottom: '8px' }), onClick: function () { setEditing({ action: 'new', name: '', models: [] }) } }, '＋ 新建分组'),
-          routeGroups.length === 0 && e('div', { style: S.hint }, '还没有分组。'),
+          routeGroups.length === 0 && e('div', { style: S.emptyBox }, '还没有分组。点右上角「＋ 新建分组」开始。'),
           routeGroups.map(function (g) {
             var isBound = binding === g.id
-            var sorted = (g.models || []).slice().sort(function (a, b) { return (a.priority ?? 99) - (b.priority ?? 99) })
+            var weighted = g.mode === 'weighted'
+            var list = (g.models || []).slice().sort(function (a, b) { return (a.priority ?? 99) - (b.priority ?? 99) })
             return e('div', { key: g.id, style: S.groupCard },
               e('div', { style: S.groupHead },
-                e('span', { style: { fontWeight: 600, fontSize: '13px' } }, g.name),
-                e('span', { style: { fontSize: '11px', opacity: .5 } }, g.models.length + ' 个模型'),
-                isBound && e('span', { style: S.badge }, '本会话已绑定'),
-                e('span', { style: { marginLeft: 'auto', display: 'flex', gap: '4px' } },
+                e('span', { style: S.groupTitle }, g.name),
+                e('span', { style: S.pill }, g.models.length + ' 个模型'),
+                // 选择模式就地改：只动同层内部的挑法，不碰优先级，所以不必开编辑弹窗。
+                // 只发 mode 一个字段——Host 的 PUT 在 body.models 缺省时不碰模型清单。
+                e('select', {
+                  style: S.groupModeSel,
+                  value: g.mode || 'sequence',
+                  title: '同优先级下的挑选方式：顺序按登记次序、轮询同层轮流、加权按权重随机（跨优先级仍按数字大小）',
+                  onChange: function (ev) {
+                    var mode = ev.target.value
+                    setGroupNotice({ ok: true, text: '正在改「' + g.name + '」的选择模式…' })
+                    apiSend(API + '/groups', 'PUT', { id: g.id, mode: mode })
+                      .then(function (res) {
+                        if (res && res.ok) setGroupNotice({ ok: true, text: '「' + g.name + '」改为' + modeLabel(mode) })
+                        else setGroupNotice({ ok: false, text: (res && res.error) || '选择模式保存失败' })
+                      })
+                      .then(refreshStatus)
+                      .catch(function (err) {
+                        setGroupNotice({ ok: false, text: '选择模式保存失败：' + String(err && err.message ? err.message : err) })
+                      })
+                  },
+                }, [
+                  e('option', { key: 'sequence', value: 'sequence' }, '顺序'),
+                  e('option', { key: 'roundrobin', value: 'roundrobin' }, '轮询'),
+                  e('option', { key: 'weighted', value: 'weighted' }, '加权'),
+                ]),
+                isBound && e('span', { style: Object.assign({}, S.pill, S.pillAccent) }, '本会话已绑定'),
+                e('span', { style: S.groupHeadActions },
                   isBound
                     ? e('button', { style: S.btn, onClick: function () { bindGroup(null) } }, '解除绑定')
                     : e('button', { style: S.btnPrimary, onClick: function () { bindGroup(g.id) } }, '绑定到本会话'),
-                  e('button', { style: S.btn, onClick: function () { setEditing({ action: 'edit', id: g.id, name: g.name, models: (g.models || []).slice() }) } }, '编辑'))),
-              e('div', null, sorted.map(function (m, idx) {
-                var k = keyOf(m.provider, m.model)
-                // Host 已经按裸渠道算好 failed（status.groups[].models[].failed）；
-                // 失败表本身按裸名存，所以两边任一命中即可，不依赖前缀写法。
-                var f = m.failed === true || lookupFailed(m.provider, m.model) !== null
-                var off = m.disabled === true
-                // 并发冷却：Host 因并发打满把它挡了几十秒，到期自动恢复。与「失败/禁用」
-                // 三者互不覆盖——冷却中的模型并没有坏，不该被执行线划掉。
-                var cd = m.capacityCooldown || null
-                var cdLeft = cd && typeof cd.until === 'number' ? Math.max(0, Math.round((cd.until - Date.now()) / 1000)) : 0
-                var cooling = cdLeft > 0
-                // 临时失败（上游限流 / 账号池整体受限）：上游让你等一会儿，到期自动恢复。
-                // 与 failed（当日失败）分开渲染——「等 10 分钟」和「等明天」是两件事。
-                var tf = m.temporaryFailure || null
-                var tfLeft = tf && typeof tf.until === 'number' ? Math.max(0, Math.round((tf.until - Date.now()) / 1000)) : 0
-                var throttled = tfLeft > 0
-                // 已失效的块整体压暗；两类原因分别标注，便于分辨
-                var chipStyle = Object.assign({}, S.chip, f ? S.chipFailed : {}, off ? S.chipDisabled : {})
-                return e('span', {
-                  key: k,
-                  style: Object.assign({}, chipStyle, { gap: '3px' }),
-                  title: [
-                    f ? '当日失败（不参与路由）' : '',
-                    off ? '已手动禁用（不参与路由）' : '',
-                    cooling ? '并发已满，临时不参与路由（约 ' + cdLeft + 's 后自动恢复）' + (cd.reason ? '：' + cd.reason : '') : '',
-                    throttled ? '上游限流（或账号池整体受限），临时不参与路由（约 ' + tfLeft + 's 后自动恢复，不写当日失败）' + (tf.reason ? '：' + tf.reason : '') : '',
-                  ]
-                    .filter(Boolean).join('；') || '点击右侧按钮可标记失败或禁用',
-                },
-                  'P' + (m.priority ?? 99) + (m.effort ? ' · ' + m.effort : '')
-                    + (Number.isInteger(m.concurrency) && m.concurrency > 0 ? ' · 并发 ' + m.concurrency : '')
-                    + ' ' + m.provider + '/' + m.model,
-                  cooling && e('span', {
-                    style: {
-                      fontSize: '10px', padding: '0 4px', borderRadius: '3px',
-                      background: 'var(--dsw-alias-state-warn-tertiary)',
-                      color: 'var(--dsw-alias-state-warn-label)',
-                    },
-                  }, '并发 ' + cdLeft + 's'),
-                  throttled && e('span', {
-                    style: {
-                      fontSize: '10px', padding: '0 4px', borderRadius: '3px',
-                      background: 'var(--dsw-alias-state-warn-tertiary)',
-                      color: 'var(--dsw-alias-state-warn-label)',
-                    },
-                  }, '限流 ' + tfLeft + 's'),
-                  f && e('span', { style: { fontSize: '10px', opacity: .8 } }, '✕'),
-                  // 上移/下移：一步一位。首/末位没有可去的方向，按钮压暗并禁用，
-                  // 而不是点了没反应——那样看起来像坏了
                   e('button', {
-                    style: Object.assign({}, S.chipBtnMove, idx === 0 ? { opacity: .25, cursor: 'default' } : {}),
-                    disabled: idx === 0,
-                    title: '上移一位（数字更小、更优先）',
-                    onClick: function (ev) { ev.stopPropagation(); moveGroupModel(g, idx, -1) },
-                  }, '↑'),
-                  e('button', {
-                    style: Object.assign({}, S.chipBtnMove, idx === sorted.length - 1 ? { opacity: .25, cursor: 'default' } : {}),
-                    disabled: idx === sorted.length - 1,
-                    title: '下移一位（数字更大、更靠后）',
-                    onClick: function (ev) { ev.stopPropagation(); moveGroupModel(g, idx, 1) },
-                  }, '↓'),
-                  // 失败：已失败则提供恢复，否则提供手动标记
-                  f
-                    ? e('button', {
-                      style: S.chipBtn,
-                      title: '恢复这个模型的失败状态（立即重新参与路由）',
-                      onClick: function (ev) {
-                        ev.stopPropagation()
-                        apiSend(API + '/failed/reset', 'POST', { provider: m.provider, model: m.model }).then(refreshStatus)
-                      },
-                    }, '恢复')
-                    : e('button', {
-                      style: S.chipBtn,
-                      title: '手动标记为当日失败（与自动失败同一份记录，可随时恢复）',
-                      onClick: function (ev) {
-                        ev.stopPropagation()
-                        apiSend(API + '/failed/mark', 'POST', { provider: m.provider, model: m.model }).then(refreshStatus)
-                      },
-                    }, '失败'),
-                  // 禁用：开/关写入分组条目的 disabled 字段（持久化，不随日期过期）
-                  e('button', {
-                    style: off ? Object.assign({}, S.chipBtn, S.chipBtnOn) : S.chipBtn,
-                    title: off
-                      ? '已禁用：在所有分组里都不参与路由。点击恢复参与路由'
-                      : '禁用：在所有分组里都不再参与路由（持久，不像失败那样每天自动恢复）',
-                    onClick: function (ev) {
-                      ev.stopPropagation()
-                      apiSend(API + '/groups/model-disabled', 'POST', {
-                        provider: m.provider, model: m.model, disabled: !off,
-                      }).then(refreshStatus)
-                    },
-                  }, off ? '启用' : '禁用'),
-                  // 移出分组：与「禁用」区分开——那个留条目，这个删条目
-                  e('button', {
-                    style: Object.assign({}, S.chipBtn, S.chipBtnDanger),
-                    title: '移出本分组：删掉这条（其它分组与禁用状态不受影响），要加回来去「模型」页签',
-                    onClick: function (ev) { ev.stopPropagation(); removeGroupModel(g, m.provider, m.model) },
-                  }, '✕'))
-              })))
+                    style: S.btn,
+                    onClick: function () { setEditing({ action: 'edit', id: g.id, name: g.name, mode: g.mode, models: (g.models || []).slice() }) },
+                  }, '编辑'))),
+              list.length === 0
+                ? e('div', { style: S.groupEmptyRow }, '空分组 · 点「编辑」添加模型')
+                : e('div', { style: S.groupModels }, list.map(function (m, idx) {
+                  var k = keyOf(m.provider, m.model)
+                  // Host 已经按裸渠道算好 failed（status.groups[].models[].failed）；
+                  // 失败表本身按裸名存，所以两边任一命中即可，不依赖前缀写法。
+                  var f = m.failed === true || lookupFailed(m.provider, m.model) !== null
+                  var off = m.disabled === true
+                  // 并发冷却：Host 因并发打满把它挡了几十秒，到期自动恢复。与「失败/禁用」
+                  // 三者互不覆盖——冷却中的模型并没有坏，不该被执行线划掉。
+                  var cd = m.capacityCooldown || null
+                  var cdLeft = cd && typeof cd.until === 'number' ? Math.max(0, Math.round((cd.until - Date.now()) / 1000)) : 0
+                  var cooling = cdLeft > 0
+                  // 临时失败（上游限流 / 账号池整体受限）：上游让你等一会儿，到期自动恢复。
+                  var tf = m.temporaryFailure || null
+                  var tfLeft = tf && typeof tf.until === 'number' ? Math.max(0, Math.round((tf.until - Date.now()) / 1000)) : 0
+                  var throttled = tfLeft > 0
+                  var gate = timeGateSummary(m)
+                  // 就地编辑的草稿键与并发现场。并发沿用看板 / 模型页签那套口径，
+                  // 优先级 / 权重单独留一份草稿，避免整组回写回来时把正在敲的数顶掉。
+                  var fk = g.id + '|' + k
+                  var gconc = concStateOf(m, status)
+                  return e('div', {
+                    key: k,
+                    style: Object.assign({}, S.mRow, f ? S.mRowFailed : {}, off ? S.mRowOff : {}),
+                  },
+                    e('span', {
+                      style: Object.assign({}, S.mRank, idx === 0 ? S.mRankLead : {}),
+                      title: '第 ' + (idx + 1) + ' 个候选：按优先级升序，同优先级按登记次序',
+                    }, String(idx + 1)),
+                    e('div', { style: S.mIdent, title: m.provider + '/' + m.model },
+                      e('span', { style: S.mName }, nameOf(m)),
+                      e('span', { style: S.mMeta },
+                        vendorOf(m) + '/' + m.model
+                        + (m.effort ? ' · ' + m.effort : '')
+                        + (gate ? ' · 时段 ' + gate : ''))),
+                    e('div', { style: S.mFlags },
+                      f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
+                      off && e('span', { style: S.pill }, '已禁用'),
+                      cooling && e('span', {
+                        style: Object.assign({}, S.pill, S.pillWarn),
+                        title: cd.reason || '并发已满，等冷却结束自动恢复',
+                      }, '并发满 ' + cdLeft + 's'),
+                      throttled && e('span', {
+                        style: Object.assign({}, S.pill, S.pillWarn),
+                        title: tf.reason || '上游限流，等冷却结束自动恢复',
+                      }, '限流 ' + tfLeft + 's')),
+                    e('div', { style: S.mFields },
+                      e('label', { style: S.mField, title: '优先级：数字越小越先；改完失焦即保存' },
+                        e('span', { style: S.mFieldLabel }, '优先级'),
+                        e('input', {
+                          type: 'number', min: '1', max: '999',
+                          style: Object.assign({}, S.prio, { width: '40px', flex: '0 0 auto' }),
+                          value: (grpFieldDraft[fk] && grpFieldDraft[fk].p !== undefined)
+                            ? grpFieldDraft[fk].p : String(m.priority ?? 99),
+                          onChange: function (ev) { grpFieldSet(fk, 'p', ev.target.value) },
+                          onBlur: function (ev) {
+                            var n = Number(ev.target.value)
+                            grpFieldClear(fk, 'p')
+                            if (!isFinite(n) || n < 1 || n > 999) return
+                            // 没改就不要再 PUT 一次：失焦即存，但「点进去又点出来」不该刷新整组
+                            if (Math.round(n) === Number(m.priority ?? 99)) return
+                            patchGroupModel(g, m.provider, m.model, { priority: Math.round(n) })
+                          },
+                          onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
+                        })),
+                      // 权重只在「加权」模式下有意义：模式切走就收起这个框，免得改了却不生效。
+                      // 已存的值仍留在条目里，切回加权会再显示（不丢配置）。
+                      weighted && e('label', { style: S.mField, title: '同优先级下的分配权重（正整数，缺省 1）；改完失焦即保存' },
+                        e('span', { style: S.mFieldLabel }, '权重'),
+                        e('input', {
+                          type: 'number', min: '1', max: '999',
+                          style: Object.assign({}, S.prio, { width: '40px', flex: '0 0 auto' }),
+                          value: (grpFieldDraft[fk] && grpFieldDraft[fk].w !== undefined)
+                            ? grpFieldDraft[fk].w : String(m.weight ?? 1),
+                          onChange: function (ev) { grpFieldSet(fk, 'w', ev.target.value) },
+                          onBlur: function (ev) {
+                            var n = Number(ev.target.value)
+                            grpFieldClear(fk, 'w')
+                            if (!isFinite(n) || n < 1 || n > 999) return
+                            if (Math.round(n) === Number(m.weight ?? 1)) return
+                            patchGroupModel(g, m.provider, m.model, { weight: Math.round(n) })
+                          },
+                          onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
+                        })),
+                      e('label', { style: S.mField, title: '按模型的全局并发上限（对所有分组统一生效）；留空回落到默认上限' },
+                        e('span', { style: S.mFieldLabel }, '并发'),
+                        e('input', {
+                          type: 'number', min: '0', max: '999',
+                          style: Object.assign({}, S.modelConcInput, { width: '50px', flex: '0 0 auto' }),
+                          value: concDraft[k] !== undefined ? concDraft[k]
+                            : (gconc.explicit === null ? '' : String(gconc.explicit)),
+                          placeholder: '默认',
+                          onChange: function (ev) { commitConcurrency(m.provider, m.model, ev.target.value) },
+                          onBlur: function () { concBlur(k) },
+                        }),
+                        e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(gconc.inflight, gconc.effective)))),
+                    e('div', { style: S.mActions },
+                      // 上移 / 下移：一步一位。首 / 末位没有可去的方向，按钮压暗并禁用。
+                      e('button', {
+                        style: Object.assign({}, S.mBtn, S.mIcon, idx === 0 ? S.mIconOff : {}),
+                        disabled: idx === 0,
+                        title: '上移一位（数字更小、更优先）',
+                        onClick: function (ev) { ev.stopPropagation(); moveGroupModel(g, idx, -1) },
+                      }, '↑'),
+                      e('button', {
+                        style: Object.assign({}, S.mBtn, S.mIcon, idx === list.length - 1 ? S.mIconOff : {}),
+                        disabled: idx === list.length - 1,
+                        title: '下移一位（数字更大、更靠后）',
+                        onClick: function (ev) { ev.stopPropagation(); moveGroupModel(g, idx, 1) },
+                      }, '↓'),
+                      // 失败：已失败则提供恢复，否则提供手动标记
+                      f
+                        ? e('button', {
+                          style: S.mBtn,
+                          title: '恢复这个模型的失败状态（立即重新参与路由）',
+                          onClick: function (ev) {
+                            ev.stopPropagation()
+                            apiSend(API + '/failed/reset', 'POST', { provider: m.provider, model: m.model }).then(refreshStatus)
+                          },
+                        }, '恢复')
+                        : e('button', {
+                          style: S.mBtn,
+                          title: '手动标记为当日失败（与自动失败同一份记录，可随时恢复）',
+                          onClick: function (ev) {
+                            ev.stopPropagation()
+                            apiSend(API + '/failed/mark', 'POST', { provider: m.provider, model: m.model }).then(refreshStatus)
+                          },
+                        }, '失败'),
+                      // 禁用：开/关写入分组条目的 disabled 字段（持久化，不随日期过期）
+                      e('button', {
+                        style: off ? Object.assign({}, S.mBtn, S.mBtnOn) : S.mBtn,
+                        title: off
+                          ? '已禁用：在所有分组里都不参与路由。点击恢复参与路由'
+                          : '禁用：在所有分组里都不再参与路由（持久，不像失败那样每天自动恢复）',
+                        onClick: function (ev) {
+                          ev.stopPropagation()
+                          apiSend(API + '/groups/model-disabled', 'POST', {
+                            provider: m.provider, model: m.model, disabled: !off,
+                          }).then(refreshStatus)
+                        },
+                      }, off ? '启用' : '禁用'),
+                      // 移出分组：与「禁用」区分开——那个留条目，这个删条目
+                      e('button', {
+                        style: Object.assign({}, S.mBtn, S.mIcon, S.mBtnDanger),
+                        title: '移出本分组：删掉这条（其它分组与禁用状态不受影响），要加回来去「模型」页签',
+                        onClick: function (ev) { ev.stopPropagation(); removeGroupModel(g, m.provider, m.model) },
+                      }, '✕'))
+                  )
+                })))
           }))
       }
 
@@ -3478,6 +3784,8 @@ window.__ModuleLoader__.load({
           touch: layout.touch,
           editing: editing,
           allModels: avail,
+          status: status,
+          onConcurrencyChanged: refreshStatus,
           onPatch: function (patch) { setEditing(Object.assign({}, editing, patch)) },
           onCancel: function () { setEditing(null) },
           onSaved: function () { setEditing(null); refreshStatus() },
@@ -3818,6 +4126,43 @@ window.__ModuleLoader__.load({
       var groupByPair = React.useState(true); var groupByProvider = groupByPair[0]; var setGroupByProvider = groupByPair[1]
       /** 时段/截止弹框正在编辑的模型：{ index, entry, wins } */
       var schedulePair = React.useState(null); var scheduleFor = schedulePair[0]; var setScheduleFor = schedulePair[1]
+      /**
+       * 编辑器里并发输入框的本地草稿（按模型键），与看板、模型页签是同一套口径：
+       * 合法正整数即提交，空 / 0 即传 null 回落到默认上限，失焦清掉草稿。
+       *
+       * 必须本地留草稿：每次敲键就提交，轮询回来的真实值不能把正在打的数顶掉。
+       */
+      var concPair = React.useState({}); var concDraft = concPair[0]; var setConcDraft = concPair[1]
+
+      /** 提交分组编辑器里的并发上限（按模型、对所有分组统一生效） */
+      function commitGroupConcurrency(provider, model, raw) {
+        var k = keyOf(provider, model)
+        var next = Object.assign({}, concDraft)
+        next[k] = raw
+        setConcDraft(next)
+        var limit = validConc(raw)
+        var blank = String(raw).trim() === '' || Number(raw) === 0
+        if (limit === null && !blank) return
+        apiSend(API + '/model-concurrency', 'POST', {
+          provider: provider, model: model, concurrency: limit,
+        }).catch(function () { }).then(function () {
+          setConcDraft(function (prev) {
+            if (prev[k] !== raw) return prev
+            var cleared = Object.assign({}, prev)
+            delete cleared[k]
+            return cleared
+          })
+          if (props.onConcurrencyChanged) props.onConcurrencyChanged()
+        })
+      }
+
+      /** 失焦即放弃草稿，输入框回到服务端记录的真实值 */
+      function groupConcBlur(k) {
+        var nxt = Object.assign({}, concDraft)
+        delete nxt[k]
+        setConcDraft(nxt)
+      }
+
       var needle = search.trim().toLowerCase()
       var avail = allModels.filter(function (m) {
         if (chosen[keyOf(m.provider, m.model)]) return false
@@ -3879,52 +4224,84 @@ window.__ModuleLoader__.load({
         props.onPatch({ models: list })
       }
 
-      /** 一行：优先级 + 名称 + 思考强度 + 时段摘要 + ⏱（打开时段弹框）+ 移除 */
+      /** 编辑器里的一个模型：左侧身份，中间四个指标，右侧闸门 / 移除。 */
       function modelRow(entry, index) {
         var info = infoOf[keyOf(entry.provider, entry.model)]
         var efforts = info && info.efforts
         var rowKey = keyOf(entry.provider, entry.model)
         // 摘要把两段时间闸门一起写出来：时段、可用的星期几。
-        // 两项都没配时为空串，下面据此把摘要整块藏掉。
-        var summary = timeGateSummary(entry)
-        var configured = summary !== ''
-        return e('div', { key: rowKey },
-          e('div', { style: S.row },
-            e('input', {
-              type: 'number', min: '1', max: '999', style: S.prio, value: entry.priority ?? 99,
-              onChange: function (ev) {
-                patchModelAt(index, { priority: Math.max(1, Math.min(999, Number(ev.target.value) || 99)) })
+        // 两项都没配时为空串，据此不显示时段那一截。
+        var gate = timeGateSummary(entry)
+        // 权重只管**同优先级内部**怎么分（顺序 / 轮询 / 加权），与 priority 管的分层先后
+        // 是两回事，所以两者并列：priority 决定先试哪一层，weight 决定同层里谁多拿。
+        var weight = entry.weight
+        // 并发现场：进行中与上限一起读，让用户设上限时立刻看到它现在跑着几个。
+        var conc = concStateOf(entry, props.status)
+        var concVal = Object.prototype.hasOwnProperty.call(concDraft, rowKey)
+          ? concDraft[rowKey]
+          : (conc.explicit === null ? '' : String(conc.explicit))
+        return e('div', { key: rowKey, style: S.mRow },
+          e('span', { style: S.mRank, title: '登记次序：同优先级时按这个顺序' }, String(index + 1)),
+          e('div', { style: S.mIdent, title: entry.provider + '/' + entry.model },
+            e('span', { style: S.mName }, (info && info.name) ? info.name : entry.model),
+            e('span', { style: S.mMeta },
+              entry.provider + '/' + entry.model + (gate ? ' · 时段 ' + gate : ''))),
+          e('div', { style: S.mFields },
+            e('label', { style: S.mField, title: '优先级：数字越小越先' },
+              e('span', { style: S.mFieldLabel }, '优先级'),
+              e('input', {
+                type: 'number', min: '1', max: '999',
+                style: Object.assign({}, S.prio, { width: '40px', flex: '0 0 auto' }),
+                value: entry.priority ?? 99,
+                onChange: function (ev) {
+                  patchModelAt(index, { priority: Math.max(1, Math.min(999, Number(ev.target.value) || 99)) })
+                },
+              })),
+            // 权重只在「加权」模式下才有意义：模式切走就收起这个框，免得改了却不生效。
+            // 已存的值仍留在条目里，切回加权会再显示出来（不丢配置）。
+            editing.mode === 'weighted' && e('label', { style: S.mField, title: '同优先级下的分配权重（正整数，缺省 1）' },
+              e('span', { style: S.mFieldLabel }, '权重'),
+              e('input', {
+                type: 'number', min: '1', max: '999',
+                style: Object.assign({}, S.prio, { width: '40px', flex: '0 0 auto' }),
+                value: (weight === undefined || weight === null) ? 1 : weight,
+                onChange: function (ev) {
+                  patchModelAt(index, { weight: Math.max(1, Math.min(999, Number(ev.target.value) || 1)) })
+                },
+              })),
+            efforts && efforts.length > 0 && e('label', { style: S.mField, title: '思考强度' },
+              e('span', { style: S.mFieldLabel }, '强度'),
+              e('select', {
+                style: Object.assign({}, S.select, { flex: '0 0 auto', width: '96px', padding: '2px 4px', fontSize: '11px' }),
+                value: entry.effort || '',
+                onChange: function (ev) {
+                  patchModelAt(index, { effort: ev.target.value === '' ? undefined : ev.target.value })
+                },
               },
-            }),
-            // 并发上限不在这里配：它按模型、对所有分组统一生效，配置入口在数据看板
-            e('span', {
-              style: { flex: 1, fontSize: '12px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-              title: entry.provider + '/' + entry.model,
-            }, (info && info.name ? info.name + ' ' : '') + entry.provider + '/' + entry.model),
-            efforts && efforts.length > 0 && e('select', {
-              style: Object.assign({}, S.select, { flex: '0 0 auto', maxWidth: '110px' }),
-              title: '思考强度',
-              value: entry.effort || '',
-              onChange: function (ev) {
-                patchModelAt(index, { effort: ev.target.value === '' ? undefined : ev.target.value })
-              },
-            },
-              [e('option', { key: '', value: '' }, '强度·默认' + (info.defaultEffort ? '（' + ((efforts.find(function (lv) { return lv.id === info.defaultEffort }) || {}).name || info.defaultEffort) + '）' : ''))].concat(
-                efforts.map(function (lv) {
-                  return e('option', { key: lv.id, value: lv.id }, '强度·' + (lv.name || lv.id))
-                })
-              )),
-            configured && e('span', {
-              style: { fontSize: '10px', opacity: .75, whiteSpace: 'nowrap', maxWidth: '190px', overflow: 'hidden', textOverflow: 'ellipsis' },
-              title: '已配置（北京时间）：' + summary,
-            }, summary),
+                [e('option', { key: '', value: '' }, '默认')].concat(
+                  efforts.map(function (lv) {
+                    return e('option', { key: lv.id, value: lv.id }, lv.name || lv.id)
+                  })
+                ))),
+            e('label', { style: S.mField, title: '按模型的全局并发上限（对所有分组统一生效）；留空回落到默认上限' },
+              e('span', { style: S.mFieldLabel }, '并发'),
+              e('input', {
+                type: 'number', min: '0', max: '999',
+                style: Object.assign({}, S.modelConcInput, { width: '50px', flex: '0 0 auto' }),
+                value: concVal, placeholder: '默认',
+                onChange: function (ev) { commitGroupConcurrency(entry.provider, entry.model, ev.target.value) },
+                onBlur: function () { groupConcBlur(rowKey) },
+              }),
+              e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(conc.inflight, conc.effective)))),
+          e('div', { style: S.mActions },
             e('button', {
-              style: Object.assign({}, S.btn, { padding: '1px 6px', fontSize: '11px' }),
-              title: '设置该模型参与路由的时段与星期',
+              style: Object.assign({}, S.mBtn, S.mIcon),
+              title: gate ? '时段闸门：' + gate + '（点击修改）' : '设置该模型参与路由的时段与星期（当前全天候）',
               onClick: function () { setScheduleFor({ index: index, key: rowKey }) },
             }, '⏱'),
             e('button', {
-              style: S.btnDanger,
+              style: Object.assign({}, S.mBtn, S.mBtnDanger),
+              title: '从本分组移除该模型（不影响其它分组）',
               onClick: function () {
                 props.onPatch({ models: models.filter(function (_, j) { return j !== index }) })
               },
@@ -4132,20 +4509,17 @@ window.__ModuleLoader__.load({
       }
 
       var addedSection = []
-      if (models.length > 0) {
-        addedSection.push(e('div', {
-          key: 'added-head',
-          style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' },
-        },
-          e('span', { style: { fontSize: '11px', opacity: .7 } }, '已添加 ' + models.length + ' 个（按优先级路由）'),
-          e('label', { style: { display: 'flex', alignItems: 'center', gap: '3px', fontSize: '11px', opacity: .7, cursor: 'pointer', marginLeft: 'auto' } },
+      addedSection.push(e('div', { key: 'added-head', style: S.secHead },
+        e('span', { style: S.secTitle }, '路由模型'),
+        e('span', { style: S.secCount }, models.length === 0 ? '尚未添加' : models.length + ' 个'),
+        e('div', { style: S.secTools },
+          e('label', { style: Object.assign({}, S.secCount, { display: 'flex', alignItems: 'center', gap: '3px', cursor: 'pointer' }) },
             e('input', {
               type: 'checkbox', checked: groupByProvider,
-              onChange: function (ev) { setGroupByProvider(ev.target.checked) },
+              onChange: function (ev) { setGroupByProvider(ev.target.checked); setPage(0) },
             }),
             '按供应商分组'),
-          pageCount > 1 && e('span', { style: { fontSize: '11px', opacity: .7 } },
-            '第 ' + (safePage + 1) + '/' + pageCount + ' 页'),
+          pageCount > 1 && e('span', { style: S.secCount }, (safePage + 1) + '/' + pageCount),
           pageCount > 1 && e('button', {
             style: Object.assign({}, S.btn, { padding: '1px 8px' }),
             disabled: safePage === 0,
@@ -4155,28 +4529,33 @@ window.__ModuleLoader__.load({
             style: Object.assign({}, S.btn, { padding: '1px 8px' }),
             disabled: safePage >= pageCount - 1,
             onClick: function () { setPage(Math.min(pageCount - 1, safePage + 1)) },
-          }, '下一页')))
+          }, '下一页'))))
 
+      if (models.length === 0) {
+        addedSection.push(e('div', { key: 'added-empty', style: S.emptyBox }, '还没有模型。在下方「添加模型」里点一个加进来。'))
+      } else {
         if (groupByProvider) {
           pageData.forEach(function (grp) {
             var pInfo = infoOf[keyOf(grp.provider, grp.items[0].entry.model)]
-            addedSection.push(e('div', { key: 'p-' + grp.provider },
-              e('div', { style: { fontSize: '11px', opacity: .55, padding: '4px 2px 2px' } },
+            addedSection.push(e('div', { key: 'p-' + grp.provider, style: { marginBottom: '4px' } },
+              e('div', { style: { fontSize: '10px', opacity: .5, padding: '2px 2px 3px' } },
                 (pInfo && pInfo.providerName ? pInfo.providerName + ' · ' : '') + grp.provider),
-              grp.items.map(function (it) { return modelRow(it.entry, it.index) })))
+              e('div', { style: S.groupModels }, grp.items.map(function (it) { return modelRow(it.entry, it.index) }))))
           })
         } else {
           pageData.forEach(function (it) { addedSection.push(modelRow(it.entry, it.index)) })
         }
-
         if (pageCount > 1) {
           addedSection.push(e('div', {
             key: 'pager',
-            style: { display: 'flex', gap: '3px', flexWrap: 'wrap', padding: '6px 0 2px' },
+            style: { display: 'flex', gap: '3px', flexWrap: 'wrap', padding: '8px 0 2px' },
           }, Array.from({ length: pageCount }, function (_, i) {
             return e('button', {
               key: i,
-              style: Object.assign({}, S.btn, { padding: '1px 7px', ...(i === safePage ? { borderColor: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-state-business-primary)' } : {}) }),
+              style: Object.assign({}, S.btn, {
+                padding: '1px 7px',
+                ...(i === safePage ? { borderColor: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-state-business-primary)' } : {}),
+              }),
               onClick: function () { setPage(i) },
             }, String(i + 1))
           })))
@@ -4187,52 +4566,80 @@ window.__ModuleLoader__.load({
         createPortal(
         e('div', { style: S.modalBg, onClick: function (ev) { if (ev.target === ev.currentTarget) props.onCancel() } },
           e('div', {
-            // 全屏时铺满宽度、上限视口高度，面板内部滚动；桌面保持居中卡片
+            // 全屏时铺满宽度、上限视口高度，面板内部滚动；桌面用加宽卡片
             style: props.fullscreen
-              ? Object.assign({}, S.modal, {
+              ? Object.assign({}, S.modalWide, {
                 width: '100%', maxWidth: 'none', maxHeight: '100%', borderRadius: 0, boxShadow: 'none',
                 overflowY: 'auto',
                 paddingTop: 'calc(14px + env(safe-area-inset-top, 0px))',
                 paddingBottom: 'calc(14px + env(safe-area-inset-bottom, 0px))',
               })
-              : S.modal,
+              : S.modalWide,
           },
-          e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' } },
+          e('div', { style: S.editHead },
             props.fullscreen && e('button', {
               type: 'button', style: S.iconBtn, 'aria-label': '返回', onClick: function () { props.onCancel() },
             }, '‹'),
-            e('div', { style: { fontSize: '14px', fontWeight: 600, flex: 1, minWidth: 0 } }, isNew ? '新建路由分组' : '编辑路由分组'),
+            e('div', { style: { flex: 1, minWidth: 0 } },
+              e('div', { style: { fontSize: '14px', fontWeight: 600 } }, isNew ? '新建路由分组' : '编辑路由分组'),
+              e('div', { style: { fontSize: '10.5px', opacity: .55, marginTop: '1px' } },
+                isNew ? '建好后回「路由分组」页签绑定到会话' : '改动点「保存」才落盘；取消即丢弃')),
             // 「完成」只补一个关闭动作；真正落盘的是下方保存按钮，所以这里只做返回
             (props.fullscreen && !props.hideDone) && e('button', {
-
               type: 'button', style: Object.assign({}, S.iconBtn, { width: 'auto', padding: '0 10px', fontSize: '12px' }),
               onClick: function () { props.onSaved() },
             }, '完成')),
-          e('label', { style: { fontSize: '11px', opacity: .7 } }, '分组名称'),
-          e('input', {
-            style: Object.assign({}, S.input, { margin: '4px 0 10px' }), value: editing.name, placeholder: '例如：主工作流',
-            onChange: function (ev) { props.onPatch({ name: ev.target.value, error: null }) },
-          }),
-          models.length === 0 && e('div', { style: { fontSize: '11px', opacity: .7, marginBottom: '4px' } }, '路由模型与优先级（数字越小越优先）'),
-          models.length === 0 && e('div', { style: S.hint }, '尚未添加模型'),
+          e('div', { style: S.formGrid },
+            e('label', { style: Object.assign({}, S.field, { flex: '2 1 220px' }) },
+              e('span', { style: S.fieldLabel }, '分组名称'),
+              e('input', {
+                style: Object.assign({}, S.input, { marginTop: '2px' }), value: editing.name, placeholder: '例如：主工作流',
+                onChange: function (ev) { props.onPatch({ name: ev.target.value, error: null }) },
+              })),
+            e('label', { style: Object.assign({}, S.field, { flex: '1 1 190px' }) },
+              e('span', { style: S.fieldLabel }, '同优先级选择模式'),
+              e('select', {
+                style: Object.assign({}, S.select, { marginTop: '2px' }),
+                value: editing.mode || 'sequence',
+                title: '只影响同优先级内部：顺序固定按登记次序，轮询同层轮流，加权按权重随机；跨优先级仍按数字大小',
+                onChange: function (ev) { props.onPatch({ mode: ev.target.value, error: null }) },
+              }, [
+                e('option', { key: 'sequence', value: 'sequence' }, '顺序（同层按登记次序固定）'),
+                e('option', { key: 'roundrobin', value: 'roundrobin' }, '轮询（同层轮流）'),
+                e('option', { key: 'weighted', value: 'weighted' }, '加权（同层按权重随机）'),
+              ]))),
+          e('div', { style: S.modeHint }, MODE_HINTS[editing.mode] || MODE_HINTS.sequence),
           addedSection,
-          e('div', { style: { fontSize: '11px', opacity: .7, margin: '10px 0 4px' } }, '可选模型（点击添加，共 ' + allModels.length + ' 个）'),
+          e('div', { style: S.secHead },
+            e('span', { style: S.secTitle }, '添加模型'),
+            e('span', { style: S.secCount }, '共 ' + allModels.length + ' 个，点击即加入'),
+            avail.length > 0 && e('span', { style: Object.assign({}, S.secCount, { marginLeft: 'auto' }) }, '匹配 ' + avail.length)),
           e('input', {
-            style: Object.assign({}, S.input, { marginBottom: '4px' }), placeholder: '搜索模型…', value: search,
+            style: Object.assign({}, S.input, { marginBottom: '6px' }),
+            placeholder: '搜索模型…（名称 / 供应商 / 模型 ID）', value: search,
             onChange: function (ev) { setSearch(ev.target.value) },
           }),
-          e('div', { style: { maxHeight: '180px', overflowY: 'auto' } }, avail.length === 0
+          e('div', { style: S.pickList }, avail.length === 0
             ? e('div', { style: S.hint }, needle ? '没有匹配的模型。' : '所有模型都已添加。')
             : avail.map(function (m) {
               return e('div', {
-                key: keyOf(m.provider, m.model), style: Object.assign({}, S.modelRow, { fontSize: '12px' }),
+                key: keyOf(m.provider, m.model),
+                style: S.pickRow,
+                title: '加入本分组（优先级默认 99，加完可在上面改）',
                 onClick: function () { props.onPatch({ models: models.concat([{ provider: m.provider, model: m.model, priority: 99 }]), error: null }) },
                 onMouseEnter: function (ev) { if (props.touch) return; ev.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
                 onMouseLeave: function (ev) { if (props.touch) return; ev.currentTarget.style.background = '' },
-              }, (m.name ? m.name + ' ' : '') + m.provider + '/' + m.model + (m.failed ? '（当日失败）' : ''))
+              },
+                e('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  (m.name ? m.name + ' · ' : '') + m.provider + '/' + m.model + (m.failed ? '（当日失败）' : '')),
+                e('span', { style: S.pickAdd }, '＋'))
             })),
           editing.error && e('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary)', marginTop: '8px' } }, editing.error),
-          e('div', { style: S.foot },
+          e('div', {
+            style: Object.assign({}, S.foot, {
+              borderTop: '0.5px solid var(--dsw-alias-border-l2)', paddingTop: '10px', marginTop: '12px',
+            }),
+          },
             e('button', { style: S.btn, onClick: props.onCancel }, '取消'),
             e('button', {
               style: S.btnPrimary,
@@ -4240,7 +4647,7 @@ window.__ModuleLoader__.load({
                 var n = (editing.name || '').trim()
                 if (!n) { props.onPatch({ error: '请填写分组名称' }); return }
                 // 允许先建空分组：模型可稍后从模型列表的 ＋ 快捷加入
-                var body = { name: n, models: models, enabled: true }
+                var body = { name: n, models: models, enabled: true, mode: editing.mode || 'sequence' }
                 var call = isNew ? apiSend(API + '/groups', 'POST', body) : apiSend(API + '/groups', 'PUT', Object.assign({ id: editing.id }, body))
                 call.then(function (r) {
                   if (r && r.ok) props.onSaved()
@@ -4685,7 +5092,13 @@ window.__ModuleLoader__.load({
               e('span', { style: { fontWeight: 600, fontSize: '13px' } }, g.name),
               e('span', { style: { fontSize: '11px', opacity: .5 } }, g.models.length + ' 个模型'),
               e('span', { style: { marginLeft: 'auto', fontSize: '11px', opacity: .6 } }, g.enabled ? '已启用' : '已停用'),
-              e('button', { style: S.btn, onClick: function () { setEditing({ action: 'edit', id: g.id, name: g.name, models: (g.models || []).slice() }) } }, '编辑'),
+              e('span', {
+                style: {
+                  fontSize: '10px', opacity: .55, whiteSpace: 'nowrap',
+                  border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: '3px', padding: '0 4px',
+                },
+              }, modeLabel(g.mode)),
+               e('button', { style: S.btn, onClick: function () { setEditing({ action: 'edit', id: g.id, name: g.name, mode: g.mode, models: (g.models || []).slice() }) } }, '编辑'),
               e('button', {
                 style: S.btn,
                 onClick: function () { apiSend(API + '/groups', 'PUT', { id: g.id, enabled: !g.enabled }).then(refresh) },
@@ -4723,6 +5136,8 @@ window.__ModuleLoader__.load({
           key: 'editor',
           editing: editing,
           allModels: allModels,
+          status: status,
+          onConcurrencyChanged: refresh,
           // 设置页也能开同一个编辑器：手机上同样铺满，并把完成按钮换成主色块
           fullscreen: FORCE_NARROW || narrowViewport,
           hideDone: true,
