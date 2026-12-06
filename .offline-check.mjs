@@ -4599,7 +4599,11 @@ ok('㊸ 自检用的临时分组已清掉',
     && clientText.includes("border: 'none', borderRadius: '3px', cursor: 'pointer'")
     && clientText.includes('S.mGateDeny') === false && clientText.includes('gateHasDeny') === false
     // 页签里点闸门直接弹配置页（不先开分组编辑），弹窗本体是模块级 GateDialog
-    && clientText.includes('setGateTarget({ group: g, entry: m })')
+    // 弹窗读的是可更新的 draft（不是打开那一刻的快照），否则点添加/删除界面不刷新
+    && clientText.includes('setGateTarget({ groupId: g.id, draft: m })')
+    && clientText.includes('var entry = gateTarget.draft')
+    && clientText.includes('setGateTarget(Object.assign({}, gateTarget, { draft: next }))')
+    && clientText.includes("((status && status.groups) || []).find(function (x) { return x.id === gateTarget.groupId })")
     && clientText.includes('function GateDialog(props)')
     && clientText.includes('function gateEditor()')
     && clientText.includes('onCommit: function (patch) {')

@@ -1340,6 +1340,8 @@ window.__ModuleLoader__.load({
        * 与「编辑」弹窗走同一条接口、同一份 GateDialog 实现。
        */
       var gatePair = React.useState(null); var gateTarget = gatePair[0]; var setGateTarget = gatePair[1]
+      // gateTarget 的形状：{ groupId, draft }——draft 是这条模型条目的最新副本，
+      // 每次提交就地更新，弹窗与行内摘要都读它（不要再存整份 group 快照）。
       var openFailPair = React.useState({}); var openFailures = openFailPair[0]; var setOpenFailures = openFailPair[1]
       var addPair = React.useState(null); var addMenu = addPair[0]; var setAddMenu = addPair[1]
       var catPair = React.useState(catalogCache); var catalog = catPair[0]; var setCatalog = catPair[1]
@@ -2636,7 +2638,7 @@ window.__ModuleLoader__.load({
                         style: S.mGateIcon,
                         'aria-label': '设置时间闸门',
                         title: (gate ? '时间闸门：' + gate : '还没有时间闸门（全天候参与）') + '\n点击设置这个模型的时段与星期',
-                        onClick: function () { setGateTarget({ group: g, entry: m }) },
+                        onClick: function () { setGateTarget({ groupId: g.id, draft: m }) },
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
                       }, '\u23f1'),
@@ -2644,7 +2646,7 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         style: S.mGate,
                         title: gate ? '时间闸门：' + gate + '\n点击修改' : '全天候参与，点击设置时段与星期',
-                        onClick: function () { setGateTarget({ group: g, entry: m }) },
+                        onClick: function () { setGateTarget({ groupId: g.id, draft: m }) },
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
                       }, gate || '全天候')))
@@ -3854,8 +3856,10 @@ window.__ModuleLoader__.load({
        */
       function gateEditor() {
         if (!gateTarget) return null
-        var grp = gateTarget.group
-        var entry = gateTarget.entry
+        // 弹窗读的是 gateTarget.draft（每次提交就地更新），不是打开那一刻的快照：
+        // 否则点「＋ 添加闸门」「删除」写回服务器后，这里拿到的还是旧条目，界面一动不动。
+        var entry = gateTarget.draft
+        if (!entry) return null
         var info = (catalog || []).find(function (c) {
           return c.provider === entry.provider && c.model === entry.model
         })
@@ -3864,10 +3868,15 @@ window.__ModuleLoader__.load({
           entry: entry,
           title: (info && info.name) ? info.name : (entry.provider + '/' + entry.model),
           onCommit: function (patch) {
+            var next = Object.assign({}, entry, patch)
+            Object.keys(next).forEach(function (kk) { if (next[kk] === undefined) delete next[kk] })
+            // 先就地更新，界面立刻反映这次改动（不等一趟网络往返）
+            setGateTarget(Object.assign({}, gateTarget, { draft: next }))
+            // 整表回写用 status 里最新的那份分组，别把打开弹窗时的旧快照盖回去
+            var grp = ((status && status.groups) || []).find(function (x) { return x.id === gateTarget.groupId })
+            if (!grp) return
             var list = (grp.models || []).map(function (m) {
               if (m.provider !== entry.provider || m.model !== entry.model) return m
-              var next = Object.assign({}, m, patch)
-              Object.keys(next).forEach(function (kk) { if (next[kk] === undefined) delete next[kk] })
               return next
             })
             apiSend(API + '/groups', 'PUT', { id: grp.id, models: list })
