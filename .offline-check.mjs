@@ -4598,9 +4598,13 @@ ok('㊸ 自检用的临时分组已清掉',
     && clientText.includes("color: 'var(--dsw-alias-label-tertiary)', background: 'transparent'")
     && clientText.includes("border: 'none', borderRadius: '3px', cursor: 'pointer'")
     && clientText.includes('S.mGateDeny') === false && clientText.includes('gateHasDeny') === false
-    // 两处闸门块都是 <button>，点了就开闸门配置页
-    && clientText.includes('focusGate: k')
-    && clientText.includes('props.editing.focusGate')
+    // 页签里点闸门直接弹配置页（不先开分组编辑），弹窗本体是模块级 GateDialog
+    && clientText.includes('setGateTarget({ group: g, entry: m })')
+    && clientText.includes('function GateDialog(props)')
+    && clientText.includes('function gateEditor()')
+    && clientText.includes('onCommit: function (patch) {')
+    // 编辑弹窗里点闸门用的是同一个 GateDialog
+    && clientText.includes('return e(GateDialog, {')
     && clientText.includes('setScheduleFor({ index: index, key: rowKey })')
     // 闸门行行首有一枚 ⏱ 图标（与编辑弹窗里同一个字形），点它开配置页
     && clientText.includes('S.mGateRow')

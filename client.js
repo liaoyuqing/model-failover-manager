@@ -1332,6 +1332,14 @@ window.__ModuleLoader__.load({
       var qPair = React.useState(''); var query = qPair[0]; var setQuery = qPair[1]
       var stPair = React.useState(statusCache); var status = stPair[0]; var setStatus = stPair[1]
       var editPair = React.useState(null); var editing = editPair[0]; var setEditing = editPair[1]
+      /**
+       * 页签上直接打开的闸门配置页：{ group, entry }。
+       *
+       * 以前改闸门必须先点「编辑」进分组弹窗、再点模型行里的 ⏱，两层弹窗叠着。
+       * 现在页签里点闸门直接弹这一层；确定时整组回写（PUT /groups），
+       * 与「编辑」弹窗走同一条接口、同一份 GateDialog 实现。
+       */
+      var gatePair = React.useState(null); var gateTarget = gatePair[0]; var setGateTarget = gatePair[1]
       var openFailPair = React.useState({}); var openFailures = openFailPair[0]; var setOpenFailures = openFailPair[1]
       var addPair = React.useState(null); var addMenu = addPair[0]; var setAddMenu = addPair[1]
       var catPair = React.useState(catalogCache); var catalog = catPair[0]; var setCatalog = catPair[1]
@@ -2620,7 +2628,7 @@ window.__ModuleLoader__.load({
                       }, '✕')),
                     // 时间闸门独占本行的第二行，宽 80%（按整行算）：摘要长时换行，不省略。
                     // 行首是 ⏱ 图标（与编辑弹窗里的那个按钮同一个字形），图标和摘要都能点：
-                    // 打开「编辑分组」并直接弹出这个模型的时间闸门配置页。
+                    // **直接弹出这个模型的闸门配置页**，不再先打开「编辑分组」再套一层。
                     // 没配闸门也留这一行，否则「给这个模型加时段」在页签上就没有入口。
                     e('div', { style: S.mGateRow },
                       e('button', {
@@ -2628,12 +2636,7 @@ window.__ModuleLoader__.load({
                         style: S.mGateIcon,
                         'aria-label': '设置时间闸门',
                         title: (gate ? '时间闸门：' + gate : '还没有时间闸门（全天候参与）') + '\n点击设置这个模型的时段与星期',
-                        onClick: function () {
-                          setEditing({
-                            action: 'edit', id: g.id, name: g.name, mode: g.mode,
-                            models: (g.models || []).slice(), focusGate: k,
-                          })
-                        },
+                        onClick: function () { setGateTarget({ group: g, entry: m }) },
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
                       }, '\u23f1'),
@@ -2641,12 +2644,7 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         style: S.mGate,
                         title: gate ? '时间闸门：' + gate + '\n点击修改' : '全天候参与，点击设置时段与星期',
-                        onClick: function () {
-                          setEditing({
-                            action: 'edit', id: g.id, name: g.name, mode: g.mode,
-                            models: (g.models || []).slice(), focusGate: k,
-                          })
-                        },
+                        onClick: function () { setGateTarget({ group: g, entry: m }) },
                         onMouseEnter: function (ev) { ev.currentTarget.style.color = 'var(--dsw-alias-label-secondary)' },
                         onMouseLeave: function (ev) { ev.currentTarget.style.color = '' },
                       }, gate || '全天候')))
@@ -3847,6 +3845,42 @@ window.__ModuleLoader__.load({
         })
       }
 
+      /**
+       * 页签上直接打开的闸门配置页。
+       *
+       * 与「编辑分组」里的那一层是同一个 GateDialog，只是回写目标不同：这里改的是
+       * status 里的那份分组，所以按 provider/model 在原组里改这一条，再把整组 PUT 回去
+       * （/groups 是整表替换，别的条目原样带上就行）。
+       */
+      function gateEditor() {
+        if (!gateTarget) return null
+        var grp = gateTarget.group
+        var entry = gateTarget.entry
+        var info = (catalog || []).find(function (c) {
+          return c.provider === entry.provider && c.model === entry.model
+        })
+        return e(GateDialog, {
+          key: 'gd',
+          entry: entry,
+          title: (info && info.name) ? info.name : (entry.provider + '/' + entry.model),
+          onCommit: function (patch) {
+            var list = (grp.models || []).map(function (m) {
+              if (m.provider !== entry.provider || m.model !== entry.model) return m
+              var next = Object.assign({}, m, patch)
+              Object.keys(next).forEach(function (kk) { if (next[kk] === undefined) delete next[kk] })
+              return next
+            })
+            apiSend(API + '/groups', 'PUT', { id: grp.id, models: list })
+              .then(function (res) {
+                if (res && !res.ok) setGroupNotice({ ok: false, text: (res && res.error) || '时间闸门保存失败' })
+              })
+              .then(refreshStatus)
+              .catch(function (err) { setGroupNotice({ ok: false, text: '时间闸门保存失败：' + String(err && err.message ? err.message : err) }) })
+          },
+          onClose: function () { setGateTarget(null) },
+        })
+      }
+
       function failedTab() {
         var back = layout.fullscreen ? tabBack() : null
         var reasonLimit = 90
@@ -4064,7 +4098,9 @@ window.__ModuleLoader__.load({
                 e('div', { style: Object.assign({}, S.right, { flex: 1, minHeight: 0 }) },
                   e('div', { style: Object.assign({}, S.pane, { height: '100%', boxSizing: 'border-box' }) }, right))),
               // 编辑器提到弹窗根层级：从任意页签（含模型页签的 ＋ 快捷入组）触发都能显示
-              editing && groupEditor(poolOf(catalog, status))),
+              editing && groupEditor(poolOf(catalog, status)),
+              // 闸门配置页同样提到根层级：页签里直接点闸门就弹它，不经过分组编辑器
+              gateEditor()),
             document.body)
         }
         return createPortal(
@@ -4094,7 +4130,8 @@ window.__ModuleLoader__.load({
                 tabsBar(),
                 right))),
           // 编辑器提到弹窗根层级：从任意页签（含模型页签的 ＋ 快捷入组）触发都能显示
-          editing && groupEditor(poolOf(catalog, status))),
+          editing && groupEditor(poolOf(catalog, status)),
+          gateEditor()),
           document.body)
       }
 
@@ -4126,7 +4163,8 @@ window.__ModuleLoader__.load({
                   e('div', { style: { fontSize: '11px', opacity: .55, padding: '6px 2px 2px' } }, providerName(g)),
                   modelRows(g))
               }))),
-          editing && groupEditor(poolOf(catalog, status))),
+          editing && groupEditor(poolOf(catalog, status)),
+          gateEditor()),
           document.body)
       }
 
@@ -4168,6 +4206,198 @@ window.__ModuleLoader__.load({
     // 模块级组件：稳定身份，避免父组件 render 时重挂载导致输入框失焦。
     /** 已添加模型每页条数：模型多时保持下方搜索/添加区可见 */
     var ADDED_PAGE_SIZE = 8
+
+    /**
+     * 时间闸门配置页（模块级组件，页签与编辑弹窗共用）。
+     *
+     * 原本它是 GroupEditor 内部的一个函数，页签上想改闸门只能先打开「编辑分组」再由它
+     * 弹这一层——两层弹窗叠在一起，改个时段要多点一次、还容易看错自己在哪一层。
+     * 现在它是独立组件：页签直接弹它，编辑弹窗也复用同一份实现，两处行为不会分叉。
+     *
+     * 只管写值，判定全在宿主（routable），这里不做任何时间比较，避免两处口径漂移。
+     */
+    function GateDialog(props) {
+      var live = props.entry
+      if (!live) return null
+      var gates = gatesOf(live).map(function (g) {
+        return {
+          windows: (Array.isArray(g.windows) ? g.windows : []).map(function (w) {
+            return { from: Number(w.from), to: Number(w.to) }
+          }),
+          weekdays: (Array.isArray(g.weekdays) && g.weekdays.length) ? g.weekdays.slice() : [],
+          mode: g.mode === 'deny' ? 'deny' : 'allow',
+          enabled: g.enabled !== false,
+        }
+      })
+      var hourOptions = []
+      for (var h = 0; h < 24; h++) hourOptions.push(e('option', { key: h, value: String(h) }, String(h) + ' 时'))
+      var winStyle = Object.assign({}, S.select, { flex: '0 0 auto', width: '76px' })
+
+      /**
+       * 整组写回。undefined 表示「不配这组闸门」，宿主不会存它；
+       * 旧字段 from/to/until/windows/weekdays 一律清掉——全部折算进 gates。
+       */
+      function commit(next) {
+        props.onCommit({
+          gates: (next && next.length) ? next : undefined,
+          from: undefined,
+          to: undefined,
+          until: undefined,
+          windows: undefined,
+          weekdays: undefined,
+        })
+      }
+      function withGate(i, patch) {
+        var next = gates.slice()
+        next[i] = Object.assign({}, next[i], patch)
+        commit(next)
+      }
+      /** 改某一组里的某一段时段（不改动同组的其它段） */
+      function withWindow(i, wi, patch) {
+        var next = gates.slice()
+        var wins = next[i].windows.slice()
+        wins[wi] = Object.assign({}, wins[wi], patch)
+        next[i] = Object.assign({}, next[i], { windows: wins })
+        commit(next)
+      }
+      /** 给某一组再加一段时段（默认 9–18，与常见工作时段一致） */
+      function addWindow(i) {
+        var next = gates.slice()
+        next[i] = Object.assign({}, next[i], { windows: next[i].windows.concat([{ from: 9, to: 18 }]) })
+        commit(next)
+      }
+      /** 删掉某一段；删到一段不剩时整组一起删——没有时段的组无法判定 */
+      function removeWindow(i, wi) {
+        var next = gates.slice()
+        var wins = next[i].windows.slice()
+        wins.splice(wi, 1)
+        if (wins.length === 0) next.splice(i, 1)
+        else next[i] = Object.assign({}, next[i], { windows: wins })
+        commit(next)
+      }
+      /** 模式按钮：白名单与黑名单的后果相反，选中态必须一眼看得出 */
+      function modeButton(g, i, mode, label, hint) {
+        var on = g.mode === mode
+        return e('button', {
+          style: Object.assign({}, S.btn, {
+            padding: '2px 8px', fontSize: '11px',
+            opacity: on ? 1 : .6,
+            fontWeight: on ? 600 : 400,
+            borderColor: on ? 'var(--dsw-alias-brand-primary)' : undefined,
+          }),
+          'aria-pressed': on,
+          title: hint,
+          onClick: function () { withGate(i, { mode: mode }) },
+        }, label)
+      }
+      /** 一段时段的编辑行：起止整点 + 跨午夜提示 + 删除这一段 */
+      function windowRow(g, i, w, wi) {
+        var cross = Number(w.from) > Number(w.to)
+        return e('div', { key: wi, style: { display: 'flex', alignItems: 'center', gap: '4px', padding: '2px 0', flexWrap: 'wrap' } },
+          e('select', {
+            style: winStyle, value: String(w.from),
+            onChange: function (ev) { withWindow(i, wi, { from: Number(ev.target.value) }) },
+          }, hourOptions),
+          e('span', { style: { opacity: .5 } }, '—'),
+          e('select', {
+            style: winStyle, value: String(w.to),
+            onChange: function (ev) { withWindow(i, wi, { to: Number(ev.target.value) }) },
+          }, hourOptions),
+          cross && e('span', { style: { fontSize: '10px', opacity: .6 } }, '跨午夜'),
+          e('button', {
+            style: Object.assign({}, S.btn, { padding: '2px 6px', fontSize: '11px' }),
+            title: '删掉这一段时段',
+            onClick: function () { removeWindow(i, wi) },
+          }, '✕'))
+      }
+      /** 星期开关：点一下加入/移出。勾上 = 该组这天生效，没勾 = 该组这天不参与 */
+      function dayToggle(g, i, d) {
+        var on = g.weekdays.indexOf(d) !== -1
+        return e('button', {
+          key: d,
+          style: Object.assign({}, S.btn, {
+            padding: '2px 7px', fontSize: '11px',
+            opacity: on ? 1 : .55,
+            fontWeight: on ? 600 : 400,
+            borderColor: on ? 'var(--dsw-alias-brand-primary)' : undefined,
+          }),
+          'aria-pressed': on,
+          title: on
+            ? '点一下：' + WEEKDAY_LABELS[d] + '该组不参与（这天不受这组限制）'
+            : '点一下：' + WEEKDAY_LABELS[d] + '也按这组的时段判定',
+          onClick: function () {
+            var n = g.weekdays.slice()
+            var at = n.indexOf(d)
+            if (at === -1) n.push(d); else n.splice(at, 1)
+            withGate(i, { weekdays: n.slice().sort(function (a, b) { return a - b }) })
+          },
+        }, WEEKDAY_LABELS[d])
+      }
+
+      return createPortal(
+        e('div', { style: Object.assign({}, S.modalBg, { zIndex: 2001 }), onClick: function (ev) { if (ev.target === ev.currentTarget) props.onClose() } },
+          e('div', { style: Object.assign({}, S.modal, { maxWidth: '480px', zIndex: 2001 }) },
+          e('div', { style: { fontSize: '13px', fontWeight: 600, marginBottom: '6px' } }, '参与路由的时间闸门'),
+          e('div', { style: { fontSize: '11px', opacity: .65, marginBottom: '8px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } },
+            props.title || (live.provider + '/' + live.model)),
+          e('div', { style: { fontSize: '11px', opacity: .6, marginBottom: '6px' } },
+            '一组 = 若干时段 + 生效星期 + 模式。模式选「仅此时段可路由」= 只有落在这些时段里才参与路由；选「时段内禁用」= 落在这些时段里就不参与路由。停用或未配置 = 全天候。全部按北京时间。'),
+
+          e('div', { style: { fontSize: '11px', opacity: .7, fontWeight: 600 } }, '时间闸门（可多组）'),
+          e('div', { style: { fontSize: '10px', opacity: .55, margin: '2px 0 4px' } },
+            '每组可加多个时段：整点、两端包含；开始大于结束表示跨午夜（如 22–6）。'),
+          gates.map(function (g, i) {
+            return e('div', { key: i, style: { margin: '6px 0', padding: '6px', border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '4px' } },
+              e('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', marginBottom: '4px' } },
+                e('span', { style: { fontSize: '11px', opacity: .6, fontWeight: 600 } }, '第 ' + (i + 1) + ' 组'),
+                modeButton(g, i, 'allow', '仅此时段可路由', '落在这些时段内才参与路由，其余时间跳过它'),
+                modeButton(g, i, 'deny', '时段内禁用', '落在这些时段内不参与路由，其余时间照常参与'),
+                e('button', {
+                  style: Object.assign({}, S.btn, {
+                    padding: '2px 7px', fontSize: '11px', marginLeft: 'auto',
+                    opacity: g.enabled ? 1 : .55,
+                    fontWeight: g.enabled ? 600 : 400,
+                    borderColor: g.enabled ? 'var(--dsw-alias-brand-primary)' : undefined,
+                  }),
+                  'aria-pressed': g.enabled,
+                  title: g.enabled ? '点一下：停用这组闸门（不再参与判定）' : '点一下：启用这组闸门（按时段参与判定）',
+                  onClick: function () { withGate(i, { enabled: !g.enabled }) },
+                }, g.enabled ? '启用' : '停用'),
+                e('button', {
+                  style: S.btnDanger,
+                  onClick: function () { var next = gates.slice(); next.splice(i, 1); commit(next) },
+                }, '删除')),
+              (Array.isArray(g.windows) ? g.windows : []).map(function (w, wi) { return windowRow(g, i, w, wi) }),
+              e('button', {
+                style: Object.assign({}, S.btn, { padding: '2px 7px', fontSize: '11px' }),
+                onClick: function () { addWindow(i) },
+              }, '＋ 时段'),
+              e('div', { style: { fontSize: '10px', opacity: .5, margin: '6px 0 2px' } }, '这组在哪些星期生效'),
+              e('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', alignItems: 'center' } },
+                [1, 2, 3, 4, 5, 6, 0].map(function (d) { return dayToggle(g, i, d) }),
+                e('button', {
+                  style: Object.assign({}, S.btn, { padding: '2px 7px', fontSize: '11px', marginLeft: 'auto' }),
+                  title: '清空该组勾选：这组时段对每天都生效',
+                  onClick: function () { withGate(i, { weekdays: [] }) },
+                }, '每天生效')))
+          }),
+          gates.length === 0 && e('div', { style: S.hint }, '未设置闸门，全天候参与。'),
+          e('button', {
+            style: Object.assign({}, S.btn, { marginTop: '4px' }),
+            onClick: function () { commit(gates.concat([{ windows: [{ from: 9, to: 18 }], weekdays: [], mode: 'allow', enabled: true }])) },
+          }, '＋ 添加闸门'),
+          gates.length > 0 && e('div', { style: { fontSize: '10px', opacity: .55, marginTop: '6px' } },
+            '勾上的日期这组才判定；都没勾 = 这组每天生效。白名单组的星期都不含今天时，今天不受它限制。'),
+
+          e('div', { style: S.foot },
+            e('button', {
+              style: Object.assign({}, S.btn, { marginRight: 'auto', fontSize: '11px' }),
+              title: '清空所有闸门，回到全天候参与',
+              onClick: function () { commit([]) },
+            }, '全部清除'),
+            e('button', { style: S.btn, onClick: function () { props.onClose() } }, '关闭')))),
+        document.body)
+    }
 
     function GroupEditor(props) {
       var editing = props.editing
@@ -4407,205 +4637,7 @@ window.__ModuleLoader__.load({
             }, gate || '全天候')))
       }
 
-      /**
-       * 时间闸门弹框：一个模型可配多组闸门，每组是一个「时间段集合 + 生效星期 + 模式」。
-       *
-       *  1. windows：该组的多个每日时段，两端包含，from>to 表示跨午夜（22–6）。
-       *  2. weekdays：该组在哪些星期生效（0=周日 … 6=周六），空 = 每天生效。
-       *  3. mode：'allow' 只有落在这些时段内才可路由（白名单）；
-       *     'deny' 落在任一时段内就不参与路由（黑名单）。
-       *  4. enabled：停用的组整体不参与判定，等于没配这一组。
-       *
-       * 星期是每组闸门的**作用域**，不是全局第二道筛选：列出来的那天该组才判定，
-       * 没列出来的日期该组不参与；白名单组的星期都没覆盖今天时等价于没有限制。
-       * 所以「不勾」永远不等于「不可用」。弹框只管写值，判定全在宿主
-       * （routable），这里不做任何时间比较，避免两处口径漂移。
-       */
-      function scheduleDialog() {
-        if (!scheduleFor) return null
-        var index = scheduleFor.index
-        // 每次渲染都从最新的 models 读取，避免弹框里连续编辑时基于陈旧快照
-        var live = models[index]
-        if (!live) { return null }
-        var gates = gatesOf(live).map(function (g) {
-          return {
-            windows: (Array.isArray(g.windows) ? g.windows : []).map(function (w) {
-              return { from: Number(w.from), to: Number(w.to) }
-            }),
-            weekdays: (Array.isArray(g.weekdays) && g.weekdays.length) ? g.weekdays.slice() : [],
-            mode: g.mode === 'deny' ? 'deny' : 'allow',
-            enabled: g.enabled !== false,
-          }
-        })
-        var hourOptions = []
-        for (var h = 0; h < 24; h++) hourOptions.push(e('option', { key: h, value: String(h) }, String(h) + ' 时'))
-        var winStyle = Object.assign({}, S.select, { flex: '0 0 auto', width: '76px' })
 
-        /**
-         * 整组写回。undefined 表示「不配这组闸门」，宿主不会存它；
-         * 旧字段 from/to/until/windows/weekdays 一律清掉——全部折算进 gates。
-         */
-        function commit(next) {
-          patchModelAt(index, {
-            gates: (next && next.length) ? next : undefined,
-            from: undefined,
-            to: undefined,
-            until: undefined,
-            windows: undefined,
-            weekdays: undefined,
-          })
-        }
-        function withGate(i, patch) {
-          var next = gates.slice()
-          next[i] = Object.assign({}, next[i], patch)
-          commit(next)
-        }
-        /** 改某一组里的某一段时段（不改动同组的其它段） */
-        function withWindow(i, wi, patch) {
-          var next = gates.slice()
-          var wins = next[i].windows.slice()
-          wins[wi] = Object.assign({}, wins[wi], patch)
-          next[i] = Object.assign({}, next[i], { windows: wins })
-          commit(next)
-        }
-        /** 给某一组再加一段时段（默认 9–18，与常见工作时段一致） */
-        function addWindow(i) {
-          var next = gates.slice()
-          next[i] = Object.assign({}, next[i], { windows: next[i].windows.concat([{ from: 9, to: 18 }]) })
-          commit(next)
-        }
-        /** 删掉某一段；删到一段不剩时整组一起删——没有时段的组无法判定 */
-        function removeWindow(i, wi) {
-          var next = gates.slice()
-          var wins = next[i].windows.slice()
-          wins.splice(wi, 1)
-          if (wins.length === 0) next.splice(i, 1)
-          else next[i] = Object.assign({}, next[i], { windows: wins })
-          commit(next)
-        }
-        /** 模式按钮：白名单与黑名单的后果相反，选中态必须一眼看得出 */
-        function modeButton(g, i, mode, label, hint) {
-          var on = g.mode === mode
-          return e('button', {
-            style: Object.assign({}, S.btn, {
-              padding: '2px 8px', fontSize: '11px',
-              opacity: on ? 1 : .6,
-              fontWeight: on ? 600 : 400,
-              borderColor: on ? 'var(--dsw-alias-brand-primary)' : undefined,
-            }),
-            'aria-pressed': on,
-            title: hint,
-            onClick: function () { withGate(i, { mode: mode }) },
-          }, label)
-        }
-        /** 一段时段的编辑行：起止整点 + 跨午夜提示 + 删除这一段 */
-        function windowRow(g, i, w, wi) {
-          var cross = Number(w.from) > Number(w.to)
-          return e('div', { key: wi, style: { display: 'flex', alignItems: 'center', gap: '4px', padding: '2px 0', flexWrap: 'wrap' } },
-            e('select', {
-              style: winStyle, value: String(w.from),
-              onChange: function (ev) { withWindow(i, wi, { from: Number(ev.target.value) }) },
-            }, hourOptions),
-            e('span', { style: { opacity: .5 } }, '—'),
-            e('select', {
-              style: winStyle, value: String(w.to),
-              onChange: function (ev) { withWindow(i, wi, { to: Number(ev.target.value) }) },
-            }, hourOptions),
-            cross && e('span', { style: { fontSize: '10px', opacity: .6 } }, '跨午夜'),
-            e('button', {
-              style: Object.assign({}, S.btn, { padding: '2px 6px', fontSize: '11px' }),
-              title: '删掉这一段时段',
-              onClick: function () { removeWindow(i, wi) },
-            }, '✕'))
-        }
-        /** 星期开关：点一下加入/移出。勾上 = 该组这天生效，没勾 = 该组这天不参与 */
-        function dayToggle(g, i, d) {
-          var on = g.weekdays.indexOf(d) !== -1
-          return e('button', {
-            key: d,
-            style: Object.assign({}, S.btn, {
-              padding: '2px 7px', fontSize: '11px',
-              opacity: on ? 1 : .55,
-              fontWeight: on ? 600 : 400,
-              borderColor: on ? 'var(--dsw-alias-brand-primary)' : undefined,
-            }),
-            'aria-pressed': on,
-            title: on
-              ? '点一下：' + WEEKDAY_LABELS[d] + '该组不参与（这天不受这组限制）'
-              : '点一下：' + WEEKDAY_LABELS[d] + '也按这组的时段判定',
-            onClick: function () {
-              var n = g.weekdays.slice()
-              var at = n.indexOf(d)
-              if (at === -1) n.push(d); else n.splice(at, 1)
-              withGate(i, { weekdays: n.slice().sort(function (a, b) { return a - b }) })
-            },
-          }, WEEKDAY_LABELS[d])
-        }
-
-        return createPortal(
-          e('div', { style: Object.assign({}, S.modalBg, { zIndex: 2001 }), onClick: function (ev) { if (ev.target === ev.currentTarget) setScheduleFor(null) } },
-            e('div', { style: Object.assign({}, S.modal, { maxWidth: '480px', zIndex: 2001 }) },
-            e('div', { style: { fontSize: '13px', fontWeight: 600, marginBottom: '6px' } }, '参与路由的时间闸门'),
-            e('div', { style: { fontSize: '11px', opacity: .65, marginBottom: '8px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } },
-              ((infoOf[keyOf(live.provider, live.model)] || {}).name || (live.provider + '/' + live.model)) + ''),
-            e('div', { style: { fontSize: '11px', opacity: .6, marginBottom: '6px' } },
-              '一组 = 若干时段 + 生效星期 + 模式。模式选「仅此时段可路由」= 只有落在这些时段里才参与路由；选「时段内禁用」= 落在这些时段里就不参与路由。停用或未配置 = 全天候。全部按北京时间。'),
-
-            e('div', { style: { fontSize: '11px', opacity: .7, fontWeight: 600 } }, '时间闸门（可多组）'),
-            e('div', { style: { fontSize: '10px', opacity: .55, margin: '2px 0 4px' } },
-              '每组可加多个时段：整点、两端包含；开始大于结束表示跨午夜（如 22–6）。'),
-            gates.map(function (g, i) {
-              return e('div', { key: i, style: { margin: '6px 0', padding: '6px', border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '4px' } },
-                e('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', marginBottom: '4px' } },
-                  e('span', { style: { fontSize: '11px', opacity: .6, fontWeight: 600 } }, '第 ' + (i + 1) + ' 组'),
-                  modeButton(g, i, 'allow', '仅此时段可路由', '落在这些时段内才参与路由，其余时间跳过它'),
-                  modeButton(g, i, 'deny', '时段内禁用', '落在这些时段内不参与路由，其余时间照常参与'),
-                  e('button', {
-                    style: Object.assign({}, S.btn, {
-                      padding: '2px 7px', fontSize: '11px', marginLeft: 'auto',
-                      opacity: g.enabled ? 1 : .55,
-                      fontWeight: g.enabled ? 600 : 400,
-                      borderColor: g.enabled ? 'var(--dsw-alias-brand-primary)' : undefined,
-                    }),
-                    'aria-pressed': g.enabled,
-                    title: g.enabled ? '点一下：停用这组闸门（不再参与判定）' : '点一下：启用这组闸门（按时段参与判定）',
-                    onClick: function () { withGate(i, { enabled: !g.enabled }) },
-                  }, g.enabled ? '启用' : '停用'),
-                  e('button', {
-                    style: S.btnDanger,
-                    onClick: function () { var next = gates.slice(); next.splice(i, 1); commit(next) },
-                  }, '删除')),
-                (Array.isArray(g.windows) ? g.windows : []).map(function (w, wi) { return windowRow(g, i, w, wi) }),
-                e('button', {
-                  style: Object.assign({}, S.btn, { padding: '2px 7px', fontSize: '11px' }),
-                  onClick: function () { addWindow(i) },
-                }, '＋ 时段'),
-                e('div', { style: { fontSize: '10px', opacity: .5, margin: '6px 0 2px' } }, '这组在哪些星期生效'),
-                e('div', { style: { display: 'flex', gap: '3px', flexWrap: 'wrap', alignItems: 'center' } },
-                  [1, 2, 3, 4, 5, 6, 0].map(function (d) { return dayToggle(g, i, d) }),
-                  e('button', {
-                    style: Object.assign({}, S.btn, { padding: '2px 7px', fontSize: '11px', marginLeft: 'auto' }),
-                    title: '清空该组勾选：这组时段对每天都生效',
-                    onClick: function () { withGate(i, { weekdays: [] }) },
-                  }, '每天生效')))
-            }),
-            gates.length === 0 && e('div', { style: S.hint }, '未设置闸门，全天候参与。'),
-            e('button', {
-              style: Object.assign({}, S.btn, { marginTop: '4px' }),
-              onClick: function () { commit(gates.concat([{ windows: [{ from: 9, to: 18 }], weekdays: [], mode: 'allow', enabled: true }])) },
-            }, '＋ 添加闸门'),
-            gates.length > 0 && e('div', { style: { fontSize: '10px', opacity: .55, marginTop: '6px' } },
-              '勾上的日期这组才判定；都没勾 = 这组每天生效。白名单组的星期都不含今天时，今天不受它限制。'),
-
-            e('div', { style: S.foot },
-              e('button', {
-                style: Object.assign({}, S.btn, { marginRight: 'auto', fontSize: '11px' }),
-                title: '清空所有闸门，回到全天候参与',
-                onClick: function () { commit([]) },
-              }, '全部清除'),
-              e('button', { style: S.btn, onClick: function () { setScheduleFor(null) } }, '关闭')))),
-          document.body)
-      }
 
       var addedSection = []
       addedSection.push(e('div', { key: 'added-head', style: S.secHead },
@@ -4757,7 +4789,18 @@ window.__ModuleLoader__.load({
               },
             }, isNew ? '创建' : '保存')))),
         document.body),
-        scheduleDialog())
+        // 闸门配置页是独立组件（模块级 GateDialog），页签也能直接弹它
+        scheduleFor !== null && (function () {
+          var live = models[scheduleFor.index]
+          if (!live) return null
+          var info = infoOf[keyOf(live.provider, live.model)]
+          return e(GateDialog, {
+            entry: live,
+            title: (info && info.name) ? info.name : (live.provider + '/' + live.model),
+            onCommit: function (patch) { patchModelAt(scheduleFor.index, patch) },
+            onClose: function () { setScheduleFor(null) },
+          })
+        })())
     }
 
     /* ====================================================== 设置页组件 == */
