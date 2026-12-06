@@ -423,12 +423,12 @@ window.__ModuleLoader__.load({
       /** 副行里的「供应商/模型」：唯一可伸缩的一段，太长就省略，把位置让给闸门标签 */
       mMetaId: { minWidth: 0, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       /**
-       * 时间闸门标签：占身份列宽的 80%，独占副行的第二行。
-       * 宽度给足 + 允许换行，多组闸门的摘要（「仅 9–17 · 周一…周五、禁用 0–23 · 周日」）
-       * 才能整句读完；不再用 nowrap/省略号，那会把后半截吃掉。
+       * 时间闸门标签：整行里独占第二行，宽 80%（按整行算，不是按左侧身份列），
+       * 摘要长时在标签内换行，不再 nowrap/省略号截断。
+       * 80% 的 flex-basis 让它挤不下时必定换到下一行，不会再跟名称抢位置。
        */
       mGate: {
-        flex: '0 0 auto', width: '80%', maxWidth: '100%', boxSizing: 'border-box',
+        flex: '0 0 80%', width: '80%', maxWidth: '100%', boxSizing: 'border-box',
         display: 'inline-flex', alignItems: 'flex-start', gap: '2px',
         padding: '1px 5px', borderRadius: '3px', fontSize: '10px', lineHeight: '1.4',
         border: '0.5px solid var(--dsw-alias-border-l3)',
@@ -2507,11 +2507,7 @@ window.__ModuleLoader__.load({
                       e('span', { style: S.mName }, nameOf(m)),
                       e('span', { style: S.mMeta },
                         e('span', { style: S.mMetaId, title: vendorOf(m) + '/' + m.model },
-                          vendorOf(m) + '/' + m.model + (m.effort ? ' · ' + m.effort : '')),
-                        gate && e('span', {
-                          style: Object.assign({}, S.mGate, gateHasDeny(m) ? S.mGateDeny : {}),
-                          title: '时间闸门：' + gate,
-                        }, gate))),
+                          vendorOf(m) + '/' + m.model + (m.effort ? ' · ' + m.effort : '')))),
                     e('div', { style: S.mFlags },
                       f && e('span', { style: Object.assign({}, S.pill, S.pillWarn) }, '当日失败'),
                       off && e('span', { style: S.pill }, '已禁用'),
@@ -2623,8 +2619,12 @@ window.__ModuleLoader__.load({
                         style: Object.assign({}, S.mBtn, S.mIcon, S.mBtnDanger),
                         title: '移出本分组：删掉这条（其它分组与禁用状态不受影响），要加回来去「模型」页签',
                         onClick: function (ev) { ev.stopPropagation(); removeGroupModel(g, m.provider, m.model) },
-                      }, '✕'))
-                  )
+                      }, '✕')),
+                    // 时间闸门独占本行的第二行，宽 80%（按整行算）：摘要长时换行，不省略
+                    gate && e('span', {
+                      style: Object.assign({}, S.mGate, gateHasDeny(m) ? S.mGateDeny : {}),
+                      title: '时间闸门：' + gate,
+                    }, gate))
                 })))
           }))
       }
@@ -4276,11 +4276,7 @@ window.__ModuleLoader__.load({
             e('span', { style: S.mName }, (info && info.name) ? info.name : entry.model),
             e('span', { style: S.mMeta },
               e('span', { style: S.mMetaId, title: entry.provider + '/' + entry.model },
-                entry.provider + '/' + entry.model),
-              gate && e('span', {
-                style: Object.assign({}, S.mGate, gateHasDeny(entry) ? S.mGateDeny : {}),
-                title: '时间闸门：' + gate,
-              }, gate))),
+                entry.provider + '/' + entry.model))),
           e('div', { style: S.mFields },
             e('label', { style: S.mField, title: '优先级：数字越小越先' },
               e('span', { style: S.mFieldLabel }, '优先级'),
@@ -4340,7 +4336,12 @@ window.__ModuleLoader__.load({
               onClick: function () {
                 props.onPatch({ models: models.filter(function (_, j) { return j !== index }) })
               },
-            }, '移除')))
+            }, '移除'))),
+          // 时间闸门独占本行第二行，宽 80%（按整行算）：摘要长时在标签里换行，不省略
+          gate && e('span', {
+            style: Object.assign({}, S.mGate, gateHasDeny(entry) ? S.mGateDeny : {}),
+            title: '时间闸门：' + gate,
+          }, gate))
       }
 
       /**

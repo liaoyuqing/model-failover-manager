@@ -4597,7 +4597,8 @@ ok('㊸ 自检用的临时分组已清掉',
     && clientText.includes('gateHasDeny(m) ? S.mGateDeny : {}')
     && clientText.includes("}, gate))")
     && !clientText.includes("' · 时段 ' + gate")
-    && clientText.includes("width: '80%', maxWidth: '100%', boxSizing: 'border-box'")
+    && clientText.includes("flex: '0 0 80%', width: '80%', maxWidth: '100%', boxSizing: 'border-box'")
+    && clientText.includes("// 时间闸门独占本行的第二行")
     && !clientText.includes('S.mIconOn'))
   ok('㊿ 弹框写回时清掉旧字段 from/to/until（否则新旧两套字段会同时存在）',
     clientText.includes('until: undefined,'))
