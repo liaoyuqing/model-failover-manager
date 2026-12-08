@@ -74,8 +74,9 @@
  */
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 // CodeArts 凭据镜像：把 dsh-codearts 轮换中的 AK/SK 持续写进 billion-context 重签用的 ref
 // （见 codearts-resign-bridge.mjs 顶部）。原先是一个独立插件，并入本插件后由这里挂载。
@@ -171,7 +172,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v155' // 路由分组：同优先级选择模式（顺序/轮询/加权，缺省顺序=老行为）与权重；条目 weight 字段、/status 回传 mode；只发 mode 的 PUT 不动模型清单
+const HOST_VERSION = 'v158' // 失败记账按「供应商路由 + 模型名」严格隔离：带前缀的查询/恢复只认自己那条记录，只有裸名查询才回落到同名路由的裸名桶；markFailed 落库的 provider 与 key 同源（canonicalProvider）；resetFailed / clearKeysOf / isFailed 统一走 failureRecordMatches。上一次：接管路由（adopt）默认不写记录（recordAdoptSwitch 可恢复），空白会话也不写；路由分组同优先级选择模式与权重；只发 mode 的 PUT 不动模型清单
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -427,10 +428,45 @@ function routeKeyOf(map, provider, model, allowBareAlias) {
 }
 
 /**
+ * 一条失败类记录是否属于「provider/model 指的那条路由」。
+ *
+ * 记账键永远是**供应商 + 模型名**（见 failKey），而且供应商必须是**具体那一条路由**
+ * 的身份：caa-minimax 与 ofm-minimax 是两个插件注册的两条路由，连着两批账号、两套
+ * 额度。任一侧失败绝不能牵连另一侧——这正是用户报的「其中一个失败，两个一起失败」。
+ *
+ * 所以命中只有两条，且都要求 model 相同：
+ *
+ *  1. **同一身份**：两侧的 canonicalProvider 相等（带前缀时就是严格相等，
+ *     caa-minimax ≠ ofm-minimax）。
+ *  2. **调用方写的是裸名**（minimax，没指名哪条路由）时按裸名兜底——它指哪条路由
+ *     要等 liveProviderIdOf 才定得下来，只认裸名键会让失败的路由立刻又被选中、
+ *     再次失败，形成死循环。裸名条目认所有同名路由，是**故意的保守**。
+ *
+ * 带前缀的调用方**不会**命中裸名记录，也绝不会命中别的前缀：一个好好的模型因为
+ * 邻居失败而整天不参与路由，是没有道理的。isFailed / resetFailed / clearKeysOf
+ * 三处必须共用这一条判据，否则「界面显示失败但路由照样能选」或反过来。
+ *
+ * @param {{provider?: unknown, model?: unknown}|null|undefined} record - 失败/临时失败记录。
+ * @param {unknown} provider - 查询方给的 provider（任意写法）。
+ * @param {string} model - 查询方给的 model。
+ * @returns {boolean} 这条记录是否属于该路由。
+ */
+function failureRecordMatches(record, provider, model) {
+  if (record === null || record === undefined) return false
+  if (String(record.model ?? '') !== String(model ?? '')) return false
+  const want = canonicalProvider(provider)
+  if (canonicalProvider(record.provider) === want) return true
+  // 只有「查询方没指名具体路由」才按同名兜底；带前缀的查询只认自己那条。
+  if (want !== bareProvider(provider)) return false
+  return bareProvider(record.provider) === bareProvider(provider)
+}
+
+/**
  * 清掉一条路由在表里的所有记录：同一路由的各种写法（带前缀 / 裸名别名）一起清。
  *
- * 只按 providerEquals 命中，所以 caa-minimax 的记录不会被 ofm-minimax 的「恢复」清掉。
- * 用于「用户点恢复」「本轮成功」这类**不该关心具体写成哪种 id** 的清理动作。
+ * 判据是 {@link failureRecordMatches}，与 isFailed 完全同一套：带前缀的写法只清自己
+ * 那条（caa-minimax 的记录不会被 ofm-minimax 的「恢复」清掉），裸名写法才连带清同名
+ * 路由。用于「用户点恢复」「本轮成功」这类**不该关心具体写成哪种 id** 的清理动作。
  *
  * @param {Map<string, unknown>|null|undefined} map 以 failKey 为键的表。
  * @param {unknown} provider - 任意写法的 provider id。
@@ -443,8 +479,8 @@ function clearKeysOf(map, provider, model) {
   for (const key of [...map.keys()]) {
     const cut = key.indexOf('/')
     if (cut <= 0) continue
-    if (key.slice(cut + 1) !== model) continue
-    if (!providerEquals(key.slice(0, cut), provider)) continue
+    const record = { provider: key.slice(0, cut), model: key.slice(cut + 1) }
+    if (!failureRecordMatches(record, provider, model)) continue
     map.delete(key)
     cleared += 1
   }
@@ -587,6 +623,75 @@ function failDayKey(boundaryMinutes) {
  * @returns {number} 0..23 的小时。
  */
 function resetHourOf(boundaryMinutes) { return Math.floor(boundaryMinutes / 60) }
+
+/* ============ 切换记录：只进会话 UI，不进上下文 ============ */
+//
+// 每次切换写一条 plugin record（`plugin:model-failover/switch`）。它是带
+// `ignorable: true` 的**非 surface** 事件：落日志、随 fork/resume 保留、宿主照常经
+// session/event 转发给浏览器，但永远不会进 model-visible surface —— 既不占上下文，
+// 也不会被投影成任何消息。会话里那张卡片由 client.js 注册的 conversation node
+// definition 渲染（ui-chat 的 unknown fallback 只认 append-surface 事件，不注册就没有）。
+//
+// `appendPluginRecord` 从 `@deepseek-ai/dsh-session-store` 导出，而插件目录不在宿主的
+// node_modules 解析链上，所以按候选路径动态 import，并用 `session instanceof mod.Session`
+// 确认拿到的是**宿主正在用的那一份模块实例**：两份实例各有各的私有字段品牌，跨实例
+// 调用 `session.#appendRecord` 会直接抛 TypeError。都匹配不上就不写记录——只丢 UI
+// 卡片，切换本身照常。
+const SWITCH_RECORD_TYPE = 'plugin:model-failover/switch'
+/** 命中宿主实例后的 appendPluginRecord；null 表示已确认找不到。 */
+let switchRecordAppender = null
+/** 找不到宿主实例的次数：前几次允许重试（会话可能还没就绪），之后不再试。 */
+let switchRecordMisses = 0
+/** 只警告一次，别每次切换刷日志。 */
+let switchRecordWarned = false
+const SWITCH_RECORD_MAX_MISSES = 3
+
+/**
+ * 找到宿主正在用的 session-store 模块实例里的 appendPluginRecord。
+ *
+ * @param {object} session - 该会话的 Session 实例（用来比对模块实例）。
+ * @returns {Promise<((session: object, type: string, data: object) => unknown) | null>} 写入函数；找不到返回 null。
+ */
+async function resolveSwitchRecordAppender(session) {
+  if (switchRecordAppender !== null) return switchRecordAppender
+  if (switchRecordMisses >= SWITCH_RECORD_MAX_MISSES) return null
+  const bases = [import.meta.url]
+  for (const candidate of [join(process.cwd(), 'noop.js'), process.argv[1]]) {
+    if (typeof candidate !== 'string' || candidate === '') continue
+    try { bases.push(pathToFileURL(candidate).href) } catch { /* 非法路径：跳过这一处 */ }
+  }
+  const packageDirs = []
+  for (const base of bases) {
+    try {
+      packageDirs.push(dirname(createRequire(base).resolve('@deepseek-ai/dsh-session-store/package.json')))
+    } catch { /* 这一处解析不到不代表别处没有 */ }
+  }
+  const dshHome = process.env['DSH_HOME']
+  if (typeof dshHome === 'string' && dshHome !== '') {
+    for (const profile of ['web', 'desktop', 'headless']) {
+      const dir = join(dshHome, 'profiles', profile, 'node_modules', '@deepseek-ai', 'dsh-session-store')
+      if (existsSync(dir)) packageDirs.push(dir)
+    }
+  }
+  for (const dir of packageDirs) {
+    // lib 是产物面、src 是源码面（`pnpm dsh` 走 tsx 时宿主加载的是 src），两份都试。
+    for (const entry of ['lib/index.js', 'src/index.ts']) {
+      const file = join(dir, entry)
+      if (!existsSync(file)) continue
+      let mod
+      try { mod = await import(pathToFileURL(file).href) } catch { continue }
+      const append = mod?.appendPluginRecord
+      const SessionClass = mod?.Session
+      if (typeof append !== 'function' || typeof SessionClass !== 'function') continue
+      // 不是宿主用的那一份实例：私有字段品牌对不上，调用只会抛错。
+      if (!(session instanceof SessionClass)) continue
+      switchRecordAppender = append
+      return append
+    }
+  }
+  switchRecordMisses += 1
+  return null
+}
 
 export function apply(ctx, config = {}) {
   // cordis core 4.0.0-rc.12（dsh 0.2.2-rc.3）把 ctx.root 实例属性改成了
@@ -1007,6 +1112,20 @@ export function apply(ctx, config = {}) {
   if (capacitySwitchRevertRaw !== undefined && capacitySwitchRevertMs !== capacitySwitchRevertRaw) {
     ctx.logger.warn(`[model-failover] config.capacitySwitchRevertMs=${JSON.stringify(capacitySwitchRevertRaw)} 非法（需 >=0 的整数），回退 30000`)
   }
+
+  // 宿主自带的模型切换提示（`[model changed: …]`，packages/core/agent/src/model-selection.ts
+  // 的 installModelSelection）：每次路由变化时在 pre-step prepend 一条 user 消息进本步请求。
+  // 切换详情已经由 plugin record 在会话 UI 里显示，所以默认把它从请求里滤掉，让
+  // 「切换模型」这件事完全不进上下文。config.keepHostSwitchNotice=true 恢复宿主原样。
+  const keepHostSwitchNotice = config.keepHostSwitchNotice === true
+
+  // 空白会话（还没有任何消息）不写切换记录：新建会话一出现就冒一张「接管路由」卡片只是噪音。
+  // 记录仍然只进 UI、不进上下文；config.recordFreshSessionSwitch=true 恢复（空白会话也记）。
+  const recordFreshSessionSwitch = config.recordFreshSessionSwitch === true
+
+  // 「接管路由」（kind=adopt）默认不写：它只在会话第一次被插件接管时出现，不是一次真实切换。
+  // config.recordAdoptSwitch=true 恢复，把接管也记成卡片。
+  const recordAdoptSwitch = config.recordAdoptSwitch === true
 
   /** 生效日界线在当天的第几分钟（0..1439）；设置页改完立刻按新值算。 */
   const resetBoundaryMinutes = () => failResetAt.hour * 60 + failResetAt.minute
@@ -2819,10 +2938,11 @@ export function apply(ctx, config = {}) {
   /**
    * 该条目今天是否已被判为失败。
    *
-   * 带前缀的条目只认自己那条路由（caa-minimax 失败不影响 ofm-minimax）。
-   * **裸名条目认所有同名路由**：它指哪条路由要等 liveProviderIdOf 才定得下来，
-   * 若只认裸名键，ofm-qoder 失败后 isFailed('qoder') 仍是 false，路由立刻又选中它、
-   * 又解析回 ofm-qoder 再次失败——正是旧版注释里那个死循环。宁可保守地一起挡住。
+   * 判据是 {@link failureRecordMatches}，与 resetFailed / clearKeysOf 同一套：
+   * 带前缀的条目只认自己那条路由（caa-minimax 失败**不影响** ofm-minimax——两条路由
+   * 连的是两批账号，一个 402 不能把另一条也停用到日界）；裸名条目才认所有同名路由
+   * （它指哪条路由要等 liveProviderIdOf 才定得下来，只认裸名键会让 ofm-qoder 失败后
+   * isFailed('qoder') 仍为 false，路由立刻又选中它，形成失败死循环）。
    *
    * @param {string} provider - provider id（任意写法）。
    * @param {string} model - model id。
@@ -2830,14 +2950,24 @@ export function apply(ctx, config = {}) {
    */
   function isFailed(provider, model) {
     const d = todayKey()
-    const exact = failKey(provider, model)
-    if (failedList.some(f => f.key === exact && f.day === d)) return true
-    if (canonicalProvider(provider) !== bareProvider(provider)) return false
-    return failedList.some(f => f.day === d && f.model === model && providerEquals(f.provider, provider))
+    return failedList.some(f => f.day === d && failureRecordMatches(f, provider, model))
   }
 
+  /**
+   * 记一次当日失败。
+   *
+   * 落库的 provider **一定是具体路由身份**（canonicalProvider）：裸名只是调用方的一种
+   * 写法，写进表里会让这条记录同时指向同名的所有路由，把「到底是哪条链路坏了」抹掉。
+   * key 与 provider 因此永远同源，界面按 key 比、按 provider 显示都对得上。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @param {string} model - model id。
+   * @param {{code?: string, message?: string}|undefined} failure - 宿主给出的失败事实。
+   * @returns {void}
+   */
   function markFailed(provider, model, failure) {
-    const k = failKey(provider, model); const d = todayKey()
+    const routeId = canonicalProvider(provider)
+    const k = failKey(routeId, model); const d = todayKey()
     const idx = failedList.findIndex(f => f.key === k && f.day === d)
     const now = Date.now()
     const code = failure?.code ? String(failure.code).slice(0, 32) : null
@@ -2850,16 +2980,25 @@ export function apply(ctx, config = {}) {
       if (reason) cur.reason = reason
       cur.at = now
     } else {
-      failedList.push({ key: k, day: d, count: 1, provider, model, code, reason, at: now })
+      failedList.push({ key: k, day: d, count: 1, provider: routeId, model, code, reason, at: now })
     }
     failedList = failedList.filter(f => f.day === d)
     saveFailed()
   }
 
+  /**
+   * 恢复一条路由的当日失败。
+   *
+   * 与 isFailed 同一判据：成功轮上报的可能是注册表 id（ofm-qoder），界面来的可能是裸名。
+   * 带前缀的调用只放行自己那条，所以清 caa-minimax 不会顺手放行 ofm-minimax——这正是
+   * 「一个恢复，另一个也被放行」的翻版。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @param {string} model - model id。
+   * @returns {void}
+   */
   function resetFailed(provider, model) {
-    // 按 providerEquals 清：成功轮上报的可能是注册表 id（ofm-qoder），界面来的可能是裸名。
-    // 两个不同插件的前缀互不等价，所以清 caa-minimax 不会顺手放行 ofm-minimax。
-    failedList = failedList.filter(f => !(providerEquals(f.provider, provider) && f.model === model && f.day === todayKey()))
+    failedList = failedList.filter(f => !(f.day === todayKey() && failureRecordMatches(f, provider, model)))
     saveFailed()
   }
 
@@ -3430,7 +3569,7 @@ export function apply(ctx, config = {}) {
       ctx.logger.info(`[model-failover] 会话 ${session.id} 暂不接管：分组 ${own.groupId} 内此刻没有空闲槽位（保持宿主给的模型）`)
       return
     }
-    await applyActiveModel(agent, pick)
+    await applyActiveModel(agent, pick, { kind: 'adopt' })
   }
 
   /**
@@ -3445,15 +3584,20 @@ export function apply(ctx, config = {}) {
    * hasApiSessionSubagentOwner，文案 "owned by subagent routing"），
    * 而 agent.model 是 Agent 自己的，没有那个限制。
    *
+   * @param {any} agent - 该会话的 Agent。
+   * @param {{provider: string, model: string, effort?: string}} target - 要切到的模型。
+   * @param {{kind?: string, reason?: {code?: string|null, message?: string}|null, turn?: number|null}} [info] - 写进切换记录（只进 UI）的分类与原因。
    * @returns {Promise<boolean>} 是否已写入（用于失败日志的 switched/switch-failed）
    */
-  async function applyActiveModel(agent, target) {
+  async function applyActiveModel(agent, target, info) {
     const id = String(agent.session.id)
     const model = agent?.model
     if (typeof model?.select !== 'function') {
       ctx.logger.warn(`[model-failover] 会话 ${id} 的 agent.model 不可用，无法切换模型`)
       return false
     }
+    // 切换前的模型要在 select 之前读：写完就只剩新模型了。
+    const from = currentModelOf(agent, id)
     // 空 effort 必须**删掉**该键：铺 reasoningEffort: undefined 会被 session 的
     // JSON 守卫拒绝；而沿用上一个模型的 effort 可能不被目标模型支持
     // （prepareCall 抛 UNSUPPORTED_REASONING_EFFORT）。
@@ -3471,8 +3615,125 @@ export function apply(ctx, config = {}) {
     // overrides 存**路由身份**（保留前缀）：/status 的 activeModels 要能看出会话此刻用的
     // 是 caa-minimax 还是 ofm-minimax，否则两条同名路由在界面上永远分不开。
     overrides.set(id, { ...target, provider: canonicalProvider(target.provider) })
+    // 同模型重选不写记录：没有「切换」可言，写了只是噪音。
+    if (!(from && providerEquals(from.provider, target.provider) && from.model === target.model)) {
+      recordModelSwitch(agent, from, {
+        provider: canonicalProvider(target.provider),
+        model: target.model,
+        effort: target.effort ?? null,
+      }, info ?? {})
+    }
     ctx.logger.info(`[model-failover] ${isSubagentSession(agent.session) ? '子代理' : '会话'} ${id} 切换至 ${target.provider}/${target.model}${target.effort ? ' (effort=' + target.effort + ')' : ''}`)
     return true
+  }
+
+  /**
+   * 把一次切换写成只进会话 UI 的 plugin record（`plugin:model-failover/switch`）。
+   *
+   * 写失败只影响 UI 卡片：切换本身已经落地（model.select 已提交），绝不能因为记不上
+   * 记录就让调用方以为切换失败。
+   *
+   * @param {any} agent - 该会话的 Agent。
+   * @param {{provider: string, model: string}|null} from - 切换前的模型；读不到时为 null。
+   * @param {{provider: string, model: string, effort?: string|null}} to - 切换后的模型。
+   * @param {{kind?: string, reason?: {code?: string|null, message?: string}|null, turn?: number|null}} info - 分类与原因。
+   * @returns {void} 无返回值。
+   */
+  /**
+   * 会话是否还没有任何消息（新建出来的空白会话）。
+   *
+   * 读的是会话实时投影（`deriveMessages()`，与 agent-loop 组请求用的是同一个面）；
+   * 读不到就退回日志长度 `session.seq === 0`。判断失败时按「不是空白会话」处理——
+   * 宁可多写一条记录，也不吞掉一次真实切换。
+   *
+   * @param {any} session - 该会话的 Session。
+   * @returns {boolean} 是否尚未产生任何消息。
+   */
+  function sessionIsFresh(session) {
+    // 首选活动面：`surface.nodes` 是「会产生消息的事件」序列，空白会话是 0 条。
+    // 它不读消息内容，新建会话里立刻读也不会像 deriveMessages 那样在会话未就绪时抛错。
+    try {
+      const nodes = session?.surface?.nodes
+      if (nodes !== undefined && typeof nodes.length === 'number') return nodes.length === 0
+    } catch { /* 活动面读不到，再看消息投影 */ }
+    try {
+      if (typeof session?.deriveMessages === 'function') {
+        const messages = session.deriveMessages()
+        if (Array.isArray(messages)) {
+          // 只看对话内容：还没有 user/assistant 消息就算空白（system 投影不算）。
+          return messages.every((m) => m?.role !== 'user' && m?.role !== 'assistant')
+        }
+      }
+    } catch { /* 两面都读不到就按「不是空白会话」处理：宁可多记，不吞真实切换 */ }
+    return false
+  }
+
+  function recordModelSwitch(agent, from, to, info) {
+    const session = agent?.session
+    if (!session) return
+    const kind = typeof info?.kind === 'string' ? info.kind : 'route'
+    // 「接管路由」是会话第一次被插件接管时写的，不是用户看得见的一次切换：
+    // 新会话一建出来就冒一张卡片只是噪音，默认不写。config.recordAdoptSwitch=true 恢复。
+    if (kind === 'adopt' && recordAdoptSwitch !== true) return
+    // 空白会话（还没有任何消息）同样不记。
+    if (!recordFreshSessionSwitch && sessionIsFresh(session)) return
+    const reason = info?.reason
+    const payload = {
+      v: 1,
+      at: Date.now(),
+      kind: typeof info?.kind === 'string' ? info.kind : 'route',
+      from: from ? { provider: String(from.provider), model: String(from.model) } : null,
+      to: { provider: String(to.provider), model: String(to.model), effort: to.effort ?? null },
+      reason: reason ? {
+        code: reason.code == null ? null : String(reason.code),
+        message: String(reason.message ?? '').slice(0, 300),
+      } : null,
+      turn: Number.isInteger(info?.turn) ? info.turn : null,
+    }
+    resolveSwitchRecordAppender(session).then((append) => {
+      if (append === null) {
+        if (switchRecordWarned) return
+        switchRecordWarned = true
+        ctx.logger.warn('[model-failover] 找不到宿主正在用的 session-store 模块实例，切换记录写不进会话（会话里不显示切换卡片，切换本身不受影响）')
+        return
+      }
+      try {
+        append(session, SWITCH_RECORD_TYPE, payload)
+      } catch (e) {
+        ctx.logger.debug?.(`[model-failover] 写切换记录失败：${e?.message || e}`)
+      }
+    }).catch(() => { /* 解析失败按「写不了记录」处理，不影响切换 */ })
+  }
+
+  /**
+   * 去掉宿主 pre-step prepend 的模型切换提示，让它不进上下文。
+   *
+   * 宿主那条监听在 agent 的 setup 阶段以 `{ prepend: true }` 注册；这里在 `agent/created`
+   * 里再 prepend 一次，cordis 的 prepend 是 unshift，所以本监听在**最外层**：先 `next()`
+   * 让宿主把提示插进 `decision.messages`，再把它滤掉。此时消息还没被 append，
+   * 滤掉即不入日志、不进请求。
+   *
+   * 监听注册在 agent 自己的 ctx 上，随 agent 销毁自动卸载。
+   *
+   * @param {any} agent - 该会话的 Agent。
+   * @returns {void} 无返回值。
+   */
+  function installHostNoticeFilter(agent) {
+    if (keepHostSwitchNotice) return
+    const agentCtx = agent?.ctx
+    if (typeof agentCtx?.on !== 'function') return
+    try {
+      agentCtx.on('agent/pre-step', async (_payload, next) => {
+        const decision = await next()
+        if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+        const kept = decision.messages.filter(m => !(
+          m?.source?.kind === 'model-selection' && m?.source?.form === 'notice'
+        ))
+        return kept.length === decision.messages.length ? decision : { ...decision, messages: kept }
+      }, { prepend: true })
+    } catch (e) {
+      ctx.logger.warn(`[model-failover] 安装宿主切换提示过滤器失败（宿主提示仍会进上下文）：${e?.message || e}`)
+    }
   }
 
   /**
@@ -3481,11 +3742,17 @@ export function apply(ctx, config = {}) {
    * 为什么必须换轮而不是同一步 retry：宿主在 pre-step 就把本步 selection 冻结，
    * agent/request 已废弃、改模型直接抛错。所以只能结束本轮，让下一轮重新 pre-step。
    *
+   * 正文照旧写明「谁失败/被打断、现在换到谁」：这条消息是**唯一**能告诉模型切换
+   * 细节的通道（宿主自带的 `[model changed: …]` 提示已被 installHostNoticeFilter
+   * 滤掉，plugin record 只进 UI）。删掉这些细节模型就不知道上一轮为什么断、
+   * 也不利于跨 provider 时调整行为。
+   *
    * source 用 `model-failover` 这个自有 kind（MessageSourceMap 是可合并扩展的，
    * 消费方对未知 kind 会自然落空），而不是伪装成 `user`——用户没发过这句话。
    * @param {string} fromProvider - 失败请求实际用的 provider。
    * @param {string} fromModel - 失败请求实际用的 model。
    * @param {{provider: string, model: string}} target - 即将生效的新模型。
+   * @param {string} [kind] - 失败性质：`interrupted` 表示被打断，其余按彻底失败措辞。
    * @returns {{id: string, role: 'user', content: {type: 'text', text: string}[], source: object}}
    */
   function createContinuationMessage(fromProvider, fromModel, target, kind = 'failed') {
@@ -3511,6 +3778,7 @@ export function apply(ctx, config = {}) {
   /* ============ 会话创建：默认分组 + 持久化绑定在会话一出现时就生效 ============ */
   const disposeCreated = ctx.on('agent/created', async ({ agent, source }) => {
     if (disposed || !agent?.session) return
+    installHostNoticeFilter(agent)
     try {
       await applyDefaultBinding(agent.session, source)
       await adoptRoute(agent.session)
@@ -3669,7 +3937,7 @@ export function apply(ctx, config = {}) {
     }
     const pick = firstFreeInGroup(group.id, id)
     if (!pick) return
-    const ok = await applyActiveModel(agent, pick)
+    const ok = await applyActiveModel(agent, pick, { kind: 'route' })
     if (!ok) return
     const why = cur && slotBusy
       ? `${cur.provider}/${cur.model} 并发已满（此刻占不到槽位）`
@@ -3703,7 +3971,7 @@ export function apply(ctx, config = {}) {
     const target = groupMember(group.id, prev.provider, prev.model)
     if (!target || !routable(target)) return
     if (!hasFreeSlot(prev.provider, prev.model, id)) return
-    const ok = await applyActiveModel(agent, candidateOf(target))
+    const ok = await applyActiveModel(agent, candidateOf(target), { kind: 'capacity-revert' })
     if (ok) ctx.logger.info(`[model-failover] 会话 ${id} 并发已恢复，切回 ${prev.provider}/${prev.model}`)
   }
 
@@ -5064,7 +5332,18 @@ export function apply(ctx, config = {}) {
       ctx.logger.info(`[model-failover] 子代理 ${id} 按继承的分组 ${binding.groupId}（来自 ${inherited.viaSessionId}）切换`)
     }
 
-    const ok = await applyActiveModel(agent, target)
+    const ok = await applyActiveModel(agent, target, {
+      kind: capacityFailure ? 'capacity'
+        : requestRejected ? 'rejected'
+          : degenerateFailure ? 'degenerate'
+            : interruptedFailure ? 'interrupted'
+              : 'failure',
+      reason: {
+        code: failure?.code ?? null,
+        message: String(failure?.message ?? ''),
+      },
+      turn: Number.isInteger(turn) ? turn : null,
+    })
     // 并发切换要记住「原来用的是什么」，rerouteForNewTurn 才能在执行期过后切回去。
     if (ok && capacityFailure) capacitySwitches.set(id, { provider, model, at: Date.now() })
     // 切成功就清空本轮的被拒名单：已经离开那个模型了，下一轮从干净的候选集开始。
@@ -6543,7 +6822,7 @@ export function apply(ctx, config = {}) {
           // 时不切，保持会话原来的模型（闸门与失败路由照常接手）。
           picked = firstFreeInGroup(body.groupId, String(body.sessionId))
           const agent = findAgent(ctx, body.sessionId)
-          if (picked && agent?.session) await applyActiveModel(agent, picked)
+          if (picked && agent?.session) await applyActiveModel(agent, picked, { kind: 'bind' })
           // overrides 存路由身份（保留前缀，与 /status 的分组条目同形）
           else if (picked) overrides.set(String(body.sessionId), { ...picked, provider: canonicalProvider(picked.provider) })
           else ctx.logger.warn(`[model-failover] 分组 ${body.groupId} 内此刻没有可用的模型（全部当日失败/不在时段/已禁用，或并发已满），暂不切换`)
@@ -6593,7 +6872,7 @@ export function apply(ctx, config = {}) {
         if (!agent?.session) { sendJson(res, 409, { ok: false, error: '会话当前不活跃，无法直接设置模型' }); return }
         const target = { provider: String(body.provider), model: String(body.model) }
         if (body.reasoningEffort) target.effort = String(body.reasoningEffort)
-        const ok = await applyActiveModel(agent, target)
+        const ok = await applyActiveModel(agent, target, { kind: 'manual' })
         sendJson(res, 200, {
           ok,
           sessionId: body.sessionId,

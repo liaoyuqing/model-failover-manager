@@ -1529,7 +1529,6 @@ const drainStream = async (it) => { const out = []; for await (const c of it) ou
 await api('POST', '/model-concurrency', { provider: 'psh', model: 'sh', concurrency: null })
 await api('DELETE', '/groups/gsh')
 
-
 // ⑭ 数据看板：首字延迟与输出速度
 const metrics = (await api('GET', '/metrics')).body
 ok('⑭ /metrics 返回分组内模型的看板行', Array.isArray(metrics?.rows) && metrics.rows.length > 0,
@@ -2210,7 +2209,6 @@ ok('㉗ 单模型结果与整组同一份字段（首字/速度/token 都在）�
 ctx.get = baseGet
 globalThis.fetch = baseFetch
 
-
 // ㉔ 请求根本没发出去就抛的失败（UNKNOWN_MODEL）只在 agent/error 上可见：
 //     用户报的 `pi-ai provider "codearts" has no configured model "glm-5.3-flash"`
 //     就是这一条（prepareCall 同步抛，不进 agent/request-error 的 waterfall）。
@@ -2281,7 +2279,6 @@ if (typeof agentErrorHandler !== 'function') throw new Error('agent/error 没有
   ok('㉕ 同一个 turn 的第二次进入（agent/error）被跳过，不连跳两个模型',
     switchOf('err-only-2') === 'm2', `→ ${switchOf('err-only-2')}`)
 }
-
 
 // ㉖ agent/error 那条入口也要保住目标：goal-round-driver 与我们在同一个 emit 里，
 //     它在我们的监听器之后同步 disarm；所以 ref 必须在第一个 await 之前抓下来，
@@ -3141,7 +3138,6 @@ ok('㊵ 注册表的值就是 adapter 本身（不带 .adapter 包装）时同�
   if (prevVerdict === undefined) delete globalThis[BILI_KEY]
   else globalThis[BILI_KEY] = prevVerdict
 }
-
 
 // 插件市场详情页渲染 locale meta.detail 指到的文档，图片按文档所在目录解析
 // （packages/util/plugin-detail/src/document.ts 的 detailImage）：所以详情文档写在
@@ -4931,6 +4927,39 @@ ok('㊸ 自检用的临时分组已清掉',
   ok('㊽ 裸名条目认同名路由的失败（避免「失败后立刻又被选中」的死循环）',
     (await bareRowOf())?.failed === true, JSON.stringify(await bareRowOf()))
 
+  // (2b) 反向与隔离：任一条失败都不牵连另一条，恢复其中一条也不放行另一条。
+  // 这是用户那句「只要有其中一个失败了两个就一起失败了」的正反两面。
+  await mkGroup('gmm-iso', [
+    { provider: 'caa-mm', model: 'mm9', priority: 1 },
+    { provider: 'ofm-mm', model: 'mm9', priority: 2 },
+  ])
+  const isoRowOf = async (provider) => (await api('GET', '/status')).body.groups
+    .find(g => g.id === 'gmm-iso').models.find(m => m.provider === provider && m.model === 'mm9')
+  const isoAgent = makeAgent('mm-iso', {}, 'mm9')
+  agents.push(isoAgent)
+  await api('POST', '/session-group', { sessionId: 'mm-iso', groupId: 'gmm-iso', mode: 'route' })
+  isoAgent.status = 'running'
+  await errHandler(
+    { agent: isoAgent, turn: 211, provider: 'ofm-mm', failure: { code: 'QUOTA_EXCEEDED', message: 'minimax: HTTP 402 — insufficient_balance_error', status: 402 } },
+    () => Promise.resolve(undefined),
+  )
+  isoAgent.status = 'idle'
+  ok('㊽ ofm-mm 失败时 caa-mm 不受牵连（反向：谁坏挡谁）',
+    (await isoRowOf('ofm-mm'))?.failed === true && (await isoRowOf('caa-mm'))?.failed !== true,
+    JSON.stringify({ ofm: (await isoRowOf('ofm-mm'))?.failed, caa: (await isoRowOf('caa-mm'))?.failed }))
+  const isoRec = (await api('GET', '/status')).body.failed.filter(f => f.model === 'mm9')
+  ok('㊽ 失败记录的 key 与 provider 同源（都是「供应商 + 模型名」的具体路由身份）',
+    isoRec.length === 1 && isoRec[0].key === 'ofm-mm/mm9' && isoRec[0].provider === 'ofm-mm',
+    JSON.stringify(isoRec.map(f => ({ key: f.key, provider: f.provider }))))
+  await api('POST', '/failed/reset', { provider: 'caa-mm', model: 'mm9' })
+  ok('㊽ 恢复其中一条不会顺手放行另一条',
+    (await isoRowOf('ofm-mm'))?.failed === true,
+    JSON.stringify((await api('GET', '/status')).body.failed.map(f => f.key)))
+  await api('POST', '/failed/reset', { provider: 'ofm-mm', model: 'mm9' })
+  ok('㊽ 恢复自己那条之后它才回到候选',
+    (await isoRowOf('ofm-mm'))?.failed !== true
+    && (await api('GET', '/status')).body.failed.every(f => f.model !== 'mm9'))
+
   // (3) 看板：两条同名路由各一行，样本各归各的
   const mmStream = async (provider) => {
     const s = await streamHandler({ provider, model: 'mm3', messages: [] }, () => fakeStream())
@@ -4984,9 +5013,61 @@ ok('㊸ 自检用的临时分组已清掉',
 
   await api('DELETE', '/groups/gmm')
   await api('DELETE', '/groups/gmm-bare')
+  await api('DELETE', '/groups/gmm-iso')
   await api('DELETE', '/groups/gmm-metric')
   await api('POST', '/failed/reset', {})
   llmStub = undefined
+}
+
+// ── ㊽b 界面侧同一套规则：带前缀的失败查询不得落到同名路由上 ───────────────────
+//
+// Host 的 isFailed 只认自己那条路由，但浏览器半曾经一律按裸名兜底：caa-minimax 失败后，
+// ofm-minimax 在模型选择器里也显示「当日失败」、点也点不动——用户看到的就是「其中一个
+// 失败，两个一起失败」。这里把 client.js 里那几个纯函数原样取出来求值，钉住行为，
+// 免得以后再被「顺手加一条兜底」改回去。
+{
+  function extractFn(text, name) {
+    const at = text.indexOf('function ' + name + '(')
+    if (at < 0) throw new Error('client.js 里找不到 ' + name)
+    let depth = 0
+    let i = text.indexOf('{', at)
+    for (; i < text.length; i++) {
+      if (text[i] === '{') depth++
+      else if (text[i] === '}' && --depth === 0) return text.slice(at, i + 1)
+    }
+    throw new Error('client.js 里 ' + name + ' 的大括号不配对')
+  }
+  const prefixesDecl = /var PROVIDER_PREFIXES = \[[^\]]*\]/.exec(clientText)
+  if (prefixesDecl === null) throw new Error('client.js 里找不到 PROVIDER_PREFIXES')
+  const clientHelpers = new Function([
+    prefixesDecl[0],
+    extractFn(clientText, 'providerPrefixOf'),
+    extractFn(clientText, 'bareProviderOf'),
+    extractFn(clientText, 'failedIndexOf'),
+    'return { providerPrefixOf: providerPrefixOf, bareProviderOf: bareProviderOf, failedIndexOf: failedIndexOf }',
+  ].join('\n'))()
+
+  const mm = 'MiniMax-M3.1-Flash'
+  const caaOnly = clientHelpers.failedIndexOf([
+    { key: 'caa-minimax/' + mm, provider: 'caa-minimax', model: mm, code: 'QUOTA_EXCEEDED' },
+  ])
+  ok('㊽b 界面：caa-minimax 失败时 ofm-minimax 不再跟着显示成当日失败',
+    caaOnly('ofm-minimax', mm) === null)
+  ok('㊽b 界面：真正失败的那条自己仍然显示为当日失败',
+    caaOnly('caa-minimax', mm) !== null)
+  ok('㊽b 界面：裸名条目仍认同名路由的失败（与 Host 同一套，防失败死循环）',
+    caaOnly('minimax', mm) !== null)
+  const both = clientHelpers.failedIndexOf([
+    { key: 'caa-minimax/' + mm, provider: 'caa-minimax', model: mm, code: 'A' },
+    { key: 'ofm-minimax/' + mm, provider: 'ofm-minimax', model: mm, code: 'B' },
+  ])
+  ok('㊽b 界面：两条都失败时各读各的记录（不互相顶替）',
+    both('caa-minimax', mm)?.code === 'A' && both('ofm-minimax', mm)?.code === 'B',
+    JSON.stringify({ caa: both('caa-minimax', mm)?.code, ofm: both('ofm-minimax', mm)?.code }))
+  ok('㊽b 界面：模型名不同就不命中（键是「供应商 + 模型名」，两半缺一不可）',
+    caaOnly('ofm-minimax', 'MiniMax-M3.1-Other') === null)
+  ok('㊽b 界面：源码里留着那条守卫（带前缀的查询不回落到裸名索引）',
+    clientText.includes("if (providerPrefixOf(prov) !== '') return null"))
 }
 
 // ── ㊾ 临时失败：渠道插件说「账号均在限流中，将于 X 解禁」时按临时失败处理 ──────────
@@ -5238,7 +5319,6 @@ ok('㊸ 自检用的临时分组已清掉',
   await api('DELETE', '/groups/gslot')
   llmStub = undefined
 }
-
 
 // ── 选 同优先级模式与权重（同层内怎么选，跨层仍按 priority）──────────────────
 // 模式只在同 priority 的层内生效；并发上限是按模型的全局配置，分组条目只回传生效值。

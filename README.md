@@ -62,6 +62,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 - **会话没跑完就收尾也换模型**（`ofmSwitchOnTurnEnd`，默认开）：病态重复（模型陷进复读，机器码 `REASONING_LOOP`，也会认「病态重复 / 思考陷入重复」这类文案）、输出打到 token 上限（`turn/end` 的 `max-tokens` 收尾）、以及**非用户主动**的中断（`ABORTED`），都算「这一轮没跑完」，按与失败相同的路径切到组内下一个模型并续跑。病态重复会**先让内层表态**：装了 llm-error-retry 且开着 `reasoningLoop` 时，它先注入一条「换一种思路」的提示并按规则重试一次，用完注入上限才轮到这里换模型；输出上限仍然直接换模型（重试同一步必然再撞同一上限）。中断按取消原因区分：`user`（你按的停止）、`parent`（父会话收子代理）、`disposed`（插件卸载）留在原模型收尾，其余原因——别家插件在自己的 hook 里掐断、账号被登出后宿主自己 cancel——才换模型；原因读不出来时按「是用户停止」处理。三类都只给该模型打 `ofmDegenerateCooldownMs`（默认 10 分钟）的临时冷却——不记当日失败、不算积分耗尽，避免一次复读就把模型挡掉一整天。
 - **失败模型记录**：按「使用日」记录失败模型（北京时间，日界线默认早上 8:00，可用 `failResetHour` / `failResetMinute` 或界面上的「失败整体重置时刻」改成任意时:分），同时保存失败原因（错误码 + 最近一次错误信息）。在弹窗的「失败模型」页签里可展开查看原因，也可逐个或一键全部恢复，或当场改重置时刻。到日界线自动过期；会话成功完成一轮也会立即恢复对应模型。所有时间口径固定按北京时间计算，与宿主机时区无关。
 - **压缩旁路守卫（`compactionGuard`）**：`billion-context` 生效时，`qoder` / `qodercn` 这类走 WASM 加密端点的 provider 拿不到任何上下文压缩；插件把这类 provider 降为分组里的兜底候选，并在 `/status` 里标出被降级的模型与此刻正跑在无压缩链路上的会话。见「与 billion-context 的配合」一节。
+- **会话里的切换卡片**：每次换模型（失败切换、并发已满切走、绑定分组、手动指定）都在会话里留一行灰字卡片，写明从谁换到谁、为什么换、什么时刻。它是**只进 UI、不进上下文**的：切换这件事不占模型的 token，也不会被模型读成一条指令。宿主自带的 `[model changed: …]` 提示默认被滤掉（`keepHostSwitchNotice`），换模型的细节由本插件自己写的续跑消息告诉模型（那条才是模型唯一能读到的切换说明）。「接管路由」与空白会话默认不记（`recordAdoptSwitch` / `recordFreshSessionSwitch`）。
 - **交还控制权**：你手选模型、解绑分组或删除分组后，插件即不再接管该会话的模型。
 - **换账号只对 Our Free Model 的模型生效**：少数历史上的渠道退役后账号还留在该插件的池里，因此「池里有这个 provider 的账号」不等于「这个 provider 归它管」。`codearts`（由 `dsh-codearts` 提供、账号由它自己的池管理）默认不在换号范围内，失败直接走分组路由，见 `ofmHandoffExcludeProviders`。
 
@@ -775,7 +776,7 @@ token 列的排序键跟大字是同一个数（区间内总量），不按历�
 
 顶部有日期筛选：两个 `YYYY-MM-DD` 输入框 +「今天」「近 7 天」「本月」「全部」快捷项，按北京时间整天、两端包含。**默认区间是今天**：打开看板要回答的是「这会儿跑得怎么样」，累计几个月的数据会把当天的状况摊平（尤其是 token 与成功率）。想看全部点「全部」，清掉筛选即回到不限区间。「已筛选」的灰字只在离开默认视角时出现，默认状态下不提示。筛选在宿主侧做：成功率、分位数、token 合计都要按所选区间算，不能先在界面里取一段缓冲再汇总。
 
-筛选条右侧常驻一个**区间总 token** 块：把当前筛选区间内**所有模型**的 token 用量加总，口径与每行 token 大字完全一致（输入 + 输出 + 缓存命中 + 缓存写入），所以「表里每行的大字加起来」就等于这个数；鼠标悬停可看区间内输入 / 缓存命中 / 缓存写入 / 输出的拆分，以及有几个模型报了用量。它跟着日期筛选走——换一天、切到近 7 天、本月或「全部」，这个数立即重算。一个报了 `usage` 的样本都没有时整块不显示，不显示成 0（0 会被读成「这个区间确实没用」，而实际是没记）。一行按「渠道 + 模型」去重，同一份样本只出一行，所以加总不会把同一批调用算两次。
+操作条右侧常驻一个**区间总 token** 块（就在「实时总并发」左边）：把当前筛选区间内**所有模型**的 token 用量加总，口径与每行 token 大字完全一致（输入 + 输出 + 缓存命中 + 缓存写入），所以「表里每行的大字加起来」就等于这个数；鼠标悬停可看区间内输入 / 缓存命中 / 缓存写入 / 输出的拆分，以及有几个模型报了用量。它跟着日期筛选走——换一天、切到近 7 天、本月或「全部」，这个数立即重算。一个报了 `usage` 的样本都没有时整块不显示，不显示成 0（0 会被读成「这个区间确实没用」，而实际是没记）。一行按「渠道 + 模型」去重，同一份样本只出一行，所以加总不会把同一批调用算两次。紧挨着它右边、「一键测速」按钮左边常驻一个**实时总并发**块：它是采样时刻所有路由行正在进行的请求数（`inflight`）之和，与日期筛选无关、跟着在跑请求实时涨落，所以一条 `usage` 都没报时它仍会显示。
 
 采样**不设条数上限**：每个模型保留启动以来的全部调用样本。条数上限会把「所选区间」偷换成「最近 N 条」——筛选早一点的日期、或模型一天里跑上万次，成功率和 token 合计就只是最后一段的和。单条样本只有几十字节，按条数砍掉的是用户要看的历史。
 
@@ -795,10 +796,12 @@ token 列的排序键跟大字是同一个数（区间内总量），不按历�
 - **同一路由挂在两个分组**（「免费」与「DeepSeek V4.1分组」）→ 只出**一行**，副行列出它所属的全部分组（多于两个收敛成「A、B +N」，完整名单在悬停提示里）。闸门、失败表、采样桶按的都是同一个身份，分成两行会让同一批样本被算两次，看起来像两个模型各跑了一半。
 - **同名但不同插件的两条路由**（`caa-minimax` 属 dsh-providers-hub 的 MinimaxAuth 池、`ofm-minimax` 属 dsh-our-free-model 的 channel-pack 池）→ **各出一行**。它们是两批账号、两套额度、两条链路，合并记账会让任一条 402 把两条一起判成当日失败，看板也只剩一行——看不出到底哪条坏了。
 
-所以记账键（失败键、并发表键、采样桶键、看板行键）是「**路由身份 + 模型**」，路由身份由 `canonicalProvider()` 给出：带前缀的原样保留，裸 id 由 `resolveRouteId()` 解析成它此刻实际指向的那条路由（`qoder` → `ofm-qoder`）。四个后果值得记住：
+所以记账键（失败键、并发表键、采样桶键、看板行键）是「**路由身份 + 模型**」，路由身份由 `canonicalProvider()` 给出：带前缀的原样保留，裸 id 由 `resolveRouteId()` 解析成它此刻实际指向的那条路由（`qoder` → `ofm-qoder`）。六个后果值得记住：
 
 - 读表走 `routeKeyOf()`，裸名与带前缀两种写法互为兜底：条目写裸 `trae`、注册表里是 `ofm-trae` 时先按解析出的路由身份查（`ofm-trae/…`），条目写 `ofm-trae`、历史桶却停在裸名（旧版记账一律剥前缀）时反过来认领 `trae/…`。两个方向都要通，否则升级后老模型会在看板上集体变成「一次都没跑过」——`metrics.json` 里明明躺着几万条样本。
 - 写永远用带前缀的身份。`isFailed()` 对**裸名条目**放宽：它认所有同名路由的失败记录——裸名指哪条路由要解析后才知道，只认裸名键会让 `ofm-qoder` 失败后 `isFailed('qoder')` 仍为 false，路由立刻又选中它、再次失败，形成死循环。
+- **这条放宽只对裸名方向开**：带前缀的查询永不回落到裸名桶，恢复（`resetFailed`）、清表（`clearKeysOf`）同理，只放行自己那条。`caa-minimax` 402 之后 `ofm-minimax` 必须照常参与路由——这正是用户报的「一个失败两个一起失败」。浏览器半（`client.js` 的 `failedIndexOf()`）各有一份同样的判定：模型选择器里的「当日失败」角标与点击守卫、看板行的报错文案，带前缀查询都不许落到同名路由上，只有裸名条目才回落到裸名索引。
+- `markFailed()` 落库时 `provider` 存的就是 `canonicalProvider(provider)`（与 `key` 同源），不再是调用方随便传进来的原样 id：`/status` 回传的 `provider` 与 `key` 必须能对上，否则界面按 provider 比对时又会串行。
 - 并发上限按路由身份生效：给 `caa-minimax/MiniMax-M3.1-Flash` 设 8 只影响这一条，`ofm-minimax` 那条各有一份。但**用户手写的裸名键是同名所有路由的共同别名**：旧版一律按裸名记（`minimax/MiniMax-M3.1-Flash: 15`），那条配置在升级后要两条路由都读到——用户配的是「这个模型」，不该因为解析顺序只落到其中一条、让另一条静默回默认值。记账表没有这个口子：那里的裸名桶是历史遗留、来源不纯，只归一条路由。
 - 历史 `metrics.json` 里的桶**不跨路由合并**：早期用注册表 id 当键、后来一度用裸名，两种桶现在都原样保留，各由自己的条目读到。裸名桶是历史遗留、来源不纯，只归「裸名此刻解析到的那条路由」（`ownsBareBucket()`），不会被两条路由各算一遍；同名不同插件的另一条从自己的新样本开始计数。
 
@@ -913,7 +916,7 @@ curl http://192.168.0.100:47021/v1/responses \
 
 - **排序会被记住**：点表头（升序 → 降序 → 回到默认序）后写回 `settings.json`，刷新页面、换个浏览器、甚至重启宿主之后打开看板，仍是上次那一列与方向；认不出的旧值回落成默认序，不会让插件带病启动。
 - **token 列的大字是所选区间内的用量**：主行显示该模型**区间内**的输入+输出+缓存命中+缓存写入合计，**跟着日期筛选走**；副行是这段时间的**缓存命中率**（=（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）），区间内的四个拆分数放在副行的悬停提示里，**点副行则把它们展开在格子里**（手机上没有悬停），悬停大字看历史总量（不随筛选变化）与「有多少条样本带 token」。表头排序用的是同一个区间内数值。副行只写百分比数字（不写「缓存命中率」字样）。token 列 100px、成功率列 42px（只放百分比与「成功/总数」）。
-- **按当前排序重设优先级**：表格上方的操作条可选目标分组、填起始优先级，然后按当前排序把**有采样**的模型从起始序号连续编号；**没有数据的模型被排除**、保持原优先级不变（操作条上直接显示会有几个模型参与）。
+- **按当前排序重设优先级**：操作条上的「优先级设置」按钮打开一个弹窗，起始优先级与「按当前排序重设」动作都收在里面，不再占操作条的位置。目标分组仍由操作条左侧的下拉选（一键测速、恢复本组失败也用它），弹窗里只读显示当前分组。点「按当前排序重设」把**有采样**的模型从起始序号连续编号；**没有数据的模型被排除**、保持原优先级不变（弹窗里写明这次有几个模型参与）。校验不通过（起始序号不是 1..999、当前分组没有带采样的模型）时弹窗保持打开、错误回执就地显示；请求发出后弹窗关闭，最终结果回执留在看板上。
 - **一键测速**：对目标分组里未禁用的模型各发一次最小请求（真实走 `llm.stream`，所以这一次测量也会作为一条普通采样进入历史列），任务在后台执行、界面每 1.5 秒轮询进度，结果按模型显示在名称下方并注明「已计入统计」；同一时刻只允许一个测速任务——并测会把首字延迟测成排队时间。点测速时若已有任务在跑（409），界面接上那次任务的快照继续显示进度。
 - **单个模型单独测速**：每行模型名下方都有「测速」按钮，只测这一个模型，不牵连整组。它不受当前分组下拉的限制，**分组里已禁用的模型也能测**——单独点某一行的场景恰恰是排查「这个模型到底通不通」。要同时测整组还是用操作条上的「一键测速」。
 - **恢复失败模型**：当日失败的行在状态列直接给「恢复」按钮（只清这一个模型的失败记录）；操作条上的「恢复本组失败 (N)」只清当前分组里的失败模型——不带模型名的 `/failed/reset` 会清掉全天全部失败，跨了分组就是越权。
@@ -988,6 +991,9 @@ curl http://192.168.0.100:47021/v1/responses \
 | `concurrencyQueueTimeoutMs` | `180000` | 整组模型都满、路由无处可换时，等目标模型槽位释放的上限；超时记为 `all-capacity`、本轮不再切换。`0` = 无限等 |
 | `capacityCooldownMs` | `30000` | 并发类失败后的临时冷却时长：期间该模型不参与路由挑选，到期自动恢复 |
 | `capacitySwitchRevertMs` | `30000` | 因并发临时切走后，至少待这么久才允许切回原模型（防止两个模型来回抖） |
+| `keepHostSwitchNotice` | `false` | 是否保留宿主自带的模型切换提示（`[model changed: …]`，它在 pre-step 时以一条 user 消息进本步请求）。默认**滤掉**：切换详情改由会话里的「切换卡片」显示，那张卡片只进 UI、不进上下文。设 `true` 恢复宿主原样（切换提示重新进上下文） |
+| `recordFreshSessionSwitch` | `false` | 空白会话（还没有任何消息）要不要写切换记录。默认不写：新建会话一建出来就冒一张切换卡片只是噪音 |
+| `recordAdoptSwitch` | `false` | 「接管路由」（会话第一次被插件接管）要不要写成切换卡片。默认不写：它不是一次用户看得见的切换，只在会话第一次被接管时出现 |
 | `lanGateway` | `false` | 局域网转发**出厂**开关（界面上的实际状态存 `settings.json` 的 `lanEnabled`，`null` = 跟随这里）。开着才监听，关掉即停止监听 |
 | `lanGatewayPort` | `47021` | 局域网转发端口（界面覆盖存 `settings.json` 的 `lanPort`，`null` = 跟随这里）。与 qoder shim 47001 / trae shim 47011 / 豆包 shim 47031 同段。监听地址固定 `0.0.0.0` |
 | `lanCorsOrigin` | `null` | 局域网端口允许的跨站来源。默认 `null` = 一个 CORS 头都不回，浏览器里任意网页调不动这个端口；填一个来源（如 `http://localhost:3000`）才对该来源回 CORS 头，填 `'*'` 表示对任意网页开放（不建议） |
@@ -1081,6 +1087,7 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
 - Routing groups hold an ordered model list. Each model may declare multiple time gates (`gates`), and each gate bundles a set of daily windows (`windows: [{from, to}]`, inclusive ends, midnight-crossing, any window matching counts), the weekdays it applies to (`weekdays`, 0=Sunday…6=Saturday), a mode, and an enable switch (`enabled`). The mode decides what a match means: `allow` makes the model routable only inside those windows, `deny` takes it out of routing while a window covers the current hour. One gate expresses one direction; overriding another window means declaring another gate. Each enabled gate is judged on its own. The weekdays scope each gate rather than forming a second, global filter: a listed day is limited by that gate's windows, an unlisted day is not restricted by that gate at all, and an empty list makes the gate apply every day. A disabled gate takes no part, and with no gate configured the model is always routable. Everything is interpreted in Beijing time.
 - Models that share a `priority` form one **tier**: tiers are still tried by the smaller number first, and the group's **same-priority selection mode** decides the pick inside a tier — *sequence* (the first entry in registration order), *round-robin* (the tier rotates, advancing a cursor each round), or *weighted* (random by weight). The mode only governs inside a tier and never changes the order between tiers. Each model carries a **weight** (a positive integer, default 1) that is only used in weighted mode, and the weight input itself only appears while the group's mode is weighted (switching back redisplays it without losing the setting). In the routing-groups tab each model row can edit priority, weight and the concurrency cap in place and shows the live in-flight count; the group editor does the same.
 - Two binding modes per session: `route` (use the group's models) and `failover` (keep the current model, switch only after it fails completely). Bindings persist across restarts.
+- Every model change leaves a grey card in the conversation (the route it moved from, the route it moved to, why, and when). The card is **UI-only**: it costs no tokens and the model never reads it as an instruction. The host's own `[model changed: …]` notice is filtered out by default (`keepHostSwitchNotice`) — the details reach the model through the plugin's continuation message instead, which is the one channel that tells it why the previous turn was cut short. "Route adoption" and fresh sessions are not recorded by default (`recordAdoptSwitch` / `recordFreshSessionSwitch`).
 - On `agent/request-error` — prepended, and only after every inner retry policy has declined — it marks the model failed for the current day and continues the same turn on the next routable model. It also watches `agent/error` for failures that never reach a stream, and either entry recognises the turn the other one already handled, so one failure never skips two models. It therefore does not rely on being the outermost listener: an inner retry plugin that short-circuits the waterfall cannot keep the failure from being routed.
 - The switch takes effect from the next step, and the interrupted work continues on its own: the
   plugin queues a continuation message once the session is idle again. If that idle edge never

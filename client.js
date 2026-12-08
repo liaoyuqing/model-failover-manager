@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({
     ]
 
     /** 触发按钮上的系统标记：验收时一眼确认页面跑的是这一版 */
-    var BUILD_MARK = 'fsv1'
+    var BUILD_MARK = 'fsv2' // fsv2：带前缀的失败查询不再回落到裸名索引（同名路由各显示各的当日失败）
 
     // 肉眼验收用：把 false 改成 true，桌面浏览器里也按手机全屏排布，
     // 不必开设备模拟器就能对着 390px 宽的面板截图。
@@ -532,19 +532,12 @@ window.__ModuleLoader__.load({
         fontSize: '11px', lineHeight: '1.6', color: 'var(--dsw-alias-label-tertiary)',
         padding: '0 2px 8px',
       },
-      /** 日期筛选条：日期输入 + 快捷区间 + 区间合计 */
+      /** 日期筛选条：日期输入 + 快捷区间（区间合计已移到操作条右侧） */
       metricsFilter: {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
         padding: '0 2px 8px',
       },
-      /** 筛选条右侧的区间合计：标签 + 大数，与日期筛选同屏，跟着筛选走 */
-      metricsRangeTotal: {
-        display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0,
-        marginLeft: 'auto', padding: '2px 9px',
-        border: '0.5px solid var(--dsw-alias-border-l4)',
-        borderRadius: 'var(--dsw-radius-sm)',
-        background: 'var(--dsw-alias-bg-layer-2)',
-      },
+      /** 「区间总 token」/「实时总并发」共用的标签与大数：两个块同款观感 */
       metricsRangeTotalLabel: {
         fontSize: '11px', opacity: .6, flexShrink: 0,
       },
@@ -552,7 +545,16 @@ window.__ModuleLoader__.load({
         fontVariantNumeric: 'tabular-nums', fontSize: '13px', fontWeight: 600,
         letterSpacing: '-.2px', color: 'var(--dsw-alias-label-primary)',
       },
-      /** 操作条：分组选择 + 起始优先级 + 重设按钮 + 一键测速（表格正上方） */
+      /** 实时总并发块：与区间合计同款观感。它落在操作条右侧的 auto 容器里，
+       *  由外层容器把整组顶到右侧，自身不设 marginLeft。 */
+      metricsLiveConc: {
+        display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0,
+        padding: '2px 9px',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        borderRadius: 'var(--dsw-radius-sm)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+      },
+      /** 操作条：分组选择 + 优先级设置按钮 + 恢复失败，右侧是区间合计 / 实时总并发 / 一键测速 */
       metricsActions: {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
         padding: '6px 8px', marginBottom: '6px',
@@ -995,12 +997,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 失败记录索引：按「精确写法」与「裸名」两套键查。
+     * 失败记录索引：键是**供应商 + 模型名**，两套索引，一条硬规则。
      *
-     * 精确键对应同一条路由（caa-minimax 的失败只归 caa-minimax）；裸名键是给**分组里
-     * 写成裸名**的条目兜底的——`{provider:'qoder'}` 指哪条路由要宿主解析后才知道，
-     * 若只查精确键，ofm-qodercn 的失败在裸条目上就不显示，路由会立刻再选中它。
-     * 与 Host 的 isFailed 同一套语义：裸名条目认所有同名路由的失败记录。
+     * 精确索引按「记账时的路由身份」建键（caa-minimax 的失败只归 caa-minimax）；
+     * 裸名索引是给**分组里写成裸名**的条目兜底的——`{provider:'qoder'}` 指哪条路由
+     * 要宿主解析后才知道，若只查精确键，ofm-qodercn 的失败在裸条目上就不显示。
+     *
+     * **硬规则：带前缀的查询只认精确索引，绝不落到裸名索引上。** 裸名索引按
+     * bareProviderOf 建键，caa-minimax 与 ofm-minimax 在那里是同一个键——两个插件注册的
+     * 两条路由连着两批账号，任一条失败都会把另一条也标成「当日失败」，界面上两行一起
+     * 变灰、连选都选不了，这正是用户报的那个问题在浏览器侧的翻版。裸名查询保留兜底
+     * （它本来就没指名是哪条路由），与 Host 的 isFailed / failureRecordMatches 同一套语义。
      *
      * @param {Array<object>} failedList - /status 的 failed 列表。
      * @returns {(provider: string, model: string) => object|null} 查找函数（返回失败记录或 null）。
@@ -1011,15 +1018,19 @@ window.__ModuleLoader__.load({
       ;(failedList || []).forEach(function (f) {
         var prov = String(f.provider == null ? '' : f.provider)
         exact[prov + '/' + f.model] = f
+        // Host 的 key 才是记账时的路由身份，provider 只是同一段身份的拆写；
+        // 两者都收，历史记录（写成裸名）也能被精确命中。
+        if (typeof f.key === 'string' && f.key !== '') exact[f.key] = f
         var bk = bareProviderOf(prov) + '/' + f.model
         if (bare[bk] === undefined) bare[bk] = []
         bare[bk].push(f)
       })
-      /** 精确命中优先；否则按裸名命中（裸条目只认同名路由的失败）。 */
+      /** 精确命中优先；只有裸名查询才回落到同名路由（带前缀的查询已指名某一条）。 */
       function lookup(provider, model) {
         var prov = String(provider == null ? '' : provider)
         var hit = exact[prov + '/' + model]
         if (hit !== undefined) return hit
+        if (providerPrefixOf(prov) !== '') return null
         var list = bare[bareProviderOf(prov) + '/' + model]
         return list !== undefined && list.length > 0 ? list[0] : null
       }
@@ -1387,6 +1398,8 @@ window.__ModuleLoader__.load({
       var groupNoticePair = React.useState(null); var groupNotice = groupNoticePair[0]; var setGroupNotice = groupNoticePair[1]
       /** 数据看板的指标说明是否展开：默认收起，把高度留给表格 */
       var metricsHelpPair = React.useState(false); var metricsHelp = metricsHelpPair[0]; var setMetricsHelp = metricsHelpPair[1]
+      /** 看板「优先级设置」弹窗：把起始优先级与重设动作收进一层，操作条只留一个入口 */
+      var prioDialogPair = React.useState(false); var prioDialog = prioDialogPair[0]; var setPrioDialog = prioDialogPair[1]
       /**
        * 看板日期筛选：{ since, until } 均为 YYYY-MM-DD（北京时间整天）；空串 = 不限。
        *
@@ -3066,6 +3079,12 @@ window.__ModuleLoader__.load({
           && !(range.since === today && range.until === today)
         // 区间合计：把各行「区间内用量」加总，与每行 token 大字同口径，改日期即跟着变。
         var rangeTotals = rangeTokensTotal(rows)
+        // 实时总并发：把各行当前正在进行的请求数（inflight）加总。它是采样时刻的
+        // 现场快照，与日期筛选无关、跟着在跑请求实时涨落，所以不跟区间合计一起隐藏
+        // ——一条 usage 都没报时区间合计整块不画，实时并发仍要能看。
+        var liveConcTotal = rows.reduce(function (acc, r) {
+          return acc + (Number(r.inflight) || 0)
+        }, 0)
 
         // ---- 「按当前排序重设优先级」与「一键测速」共用的一份目标清单 ----
         //
@@ -3157,25 +3176,27 @@ window.__ModuleLoader__.load({
 
         /**
          * 按当前排序重设优先级：把 orderTargets 的先后顺序写回 priority。
-         * 起始序号由输入框给，缺省 1；Host 侧再校验一次（1..999）。
+         * 起始序号由弹窗给，缺省 1；Host 侧再校验一次（1..999）。
+         * 返回 false = 本地校验未过（回执已写进 orderNotice，弹窗保持打开）；
+         * 返回 true = 请求已发出，结果异步回到 orderNotice。
          */
         function applyReorderPriority() {
           var start = parseInt(String(orderStart).trim(), 10)
           if (!isFinite(start) || start < 1 || start > 999) {
             setOrderNotice({ ok: false, text: '起始序号需为 1..999 的整数' })
-            return
+            return false
           }
-          if (!effOrderGroupId) { setOrderNotice({ ok: false, text: '先选一个分组' }); return }
+          if (!effOrderGroupId) { setOrderNotice({ ok: false, text: '先选一个分组' }); return false }
           if (orderTargets.length === 0) {
             setOrderNotice({ ok: false, text: '当前分组里没有带采样的模型，无法按排序重设' })
-            return
+            return false
           }
           // 只送这个分组里确实有条目的行：跨分组的一行在别的组里也有一份，
           // 但这次只重排当前组。提示里的数字也用这份清单，与实际 applied 对得上。
           var order = reorderPayloadFor(effOrderGroupId)
           if (order.length === 0) {
             setOrderNotice({ ok: false, text: '当前分组里没有带采样的模型，无法按排序重设' })
-            return
+            return false
           }
           setOrderNotice({ ok: true, text: '正在重设 ' + order.length + ' 个模型的优先级…' })
           apiSend(API + '/groups/reorder-priority', 'POST', {
@@ -3191,6 +3212,8 @@ window.__ModuleLoader__.load({
           }).catch(function (e) {
             setOrderNotice({ ok: false, text: '重设失败：' + String(e && e.message ? e.message : e) })
           })
+          // 校验通过、请求已发出：调用方（弹窗）据此关闭；异步结果仍走 orderNotice。
+          return true
         }
 
         /**
@@ -3334,7 +3357,78 @@ window.__ModuleLoader__.load({
             on && e('span', { style: S.metricsSortMark }, sort.dir === 'desc' ? '▼' : '▲'))
         }
 
+        /**
+         * 优先级设置弹窗：把「起始优先级 + 按当前排序重设」收进一层。
+         *
+         * 操作条只留一个入口按钮，参数在弹窗里改。分组仍由操作条那个 select 决定
+         * （一键测速、恢复失败也用它），弹窗里只读展示，避免两处各改一份。
+         * 校验失败时 applyReorderPriority 返回 false，弹窗保持打开，回执就地显示。
+         */
+        function priorityModal() {
+          var curGroupName = '—'
+          for (var gi = 0; gi < groupOptions.length; gi++) {
+            if (groupOptions[gi].id === effOrderGroupId) { curGroupName = groupOptions[gi].name; break }
+          }
+          var canApply = orderTargets.length > 0
+          var apply = function () {
+            if (applyReorderPriority() !== false) setPrioDialog(false)
+          }
+          var panel = e('div', {
+            style: S.modalBg,
+            // 点遮罩空白处关闭；点弹窗本体不关（只有 currentTarget 是遮罩）
+            onClick: function (ev) { if (ev.target === ev.currentTarget) setPrioDialog(false) },
+            // Esc 关闭：焦点在起始序号输入框里，按键会冒泡到这里
+            onKeyDown: function (ev) { if (ev.key === 'Escape') setPrioDialog(false) },
+          },
+            e('div', { style: Object.assign({}, S.modal, { maxWidth: '420px' }) },
+              e('div', { style: { fontSize: '13px', fontWeight: 600, marginBottom: '2px' } }, '优先级设置'),
+              e('div', { style: { fontSize: '11px', opacity: .55, marginBottom: '12px' } },
+                '当前分组：' + curGroupName + '（在操作条左侧切换）'),
+              e('div', { style: { fontSize: '11px', opacity: .7, marginBottom: '4px' } }, '起始优先级'),
+              e('input', {
+                type: 'number', min: 1, max: 999, step: 1,
+                style: Object.assign({}, S.input, { width: '96px' }),
+                value: orderStart,
+                autoFocus: true,
+                title: '1..999；当前排序里有采样的模型从它开始依次占用',
+                onChange: function (ev) { setOrderStart(ev.target.value) },
+                onKeyDown: function (ev) {
+                  if (ev.key === 'Enter' && canApply) apply()
+                },
+              }),
+              e('div', { style: { fontSize: '11px', opacity: .6, lineHeight: 1.7, marginTop: '10px' } },
+                '按看板当前的排序，把当前分组里带采样的模型从起始序号起依次加一。'
+                + (canApply
+                  ? '这次会重排 ' + orderTargets.length + ' 个模型；'
+                  : '当前分组里没有带采样的模型，先跑一次会话或点「一键测速」。')
+                + '跨分组的同一模型在别的分组里保持原优先级。'),
+              orderNotice && e('div', {
+                style: {
+                  fontSize: '11px', marginTop: '10px', lineHeight: 1.6,
+                  color: orderNotice.ok
+                    ? 'var(--dsw-alias-label-secondary)'
+                    : 'var(--dsw-alias-state-warn-label)',
+                },
+              }, orderNotice.text),
+              e('div', { style: S.foot },
+                e('button', {
+                  style: S.btn,
+                  onClick: function () { setPrioDialog(false) },
+                }, '关闭'),
+                e('button', {
+                  style: Object.assign({}, S.btnPrimary, canApply ? {} : { opacity: .5, cursor: 'not-allowed' }),
+                  disabled: !canApply,
+                  title: canApply
+                    ? '把 ' + orderTargets.length + ' 个模型的优先级从 ' + (orderStart || '1') + ' 起依次重排'
+                    : '当前分组里没有带采样的模型',
+                  onClick: apply,
+                }, '按当前排序重设'))))
+          return createPortal(panel, document.body)
+        }
+
         return e('div', { style: S.pane },
+          // 优先级设置弹窗：portal 到 body，放在 pane 根节点下不占布局
+          prioDialog && priorityModal(),
           e('div', { style: S.metricsHead },
             e('span', { style: { fontSize: '12px', fontWeight: 600 } }, '数据看板'),
             // 默认并发：直接在这里改（存 Host 的 settings.json，所有没单独设上限的
@@ -3406,19 +3500,6 @@ window.__ModuleLoader__.load({
             // 默认视角（换了日期或点了全部）时才有信息量。
             rangeFiltered && e('span', { style: { fontSize: '11px', opacity: .5 } },
               '已筛选，结果不含区间外的样本'),
-            // 区间合计：与每行 token 大字同一口径，跟着日期筛选走；区间内一条报了
-            // usage 的样本都没有时整块不显示，不拿 0 冒充「这个区间确实没用」。
-            rangeTotals && e('span', {
-              style: S.metricsRangeTotal,
-              title: '所选区间内所有模型的 token 合计（与每行大字同口径：输入 + 输出，含缓存命中 / 缓存写入）\n'
-                + '区间输入 ' + fmtTokens(rangeTotals.in)
-                + ' / 缓存命中 ' + fmtTokens(rangeTotals.cacheRead)
-                + ' / 缓存写入 ' + fmtTokens(rangeTotals.cacheWrite)
-                + ' / 输出 ' + fmtTokens(rangeTotals.out)
-                + '\n共 ' + rangeTotals.rows + ' 个模型报了用量',
-            },
-              e('span', { style: S.metricsRangeTotalLabel }, '区间总 token'),
-              e('span', { style: S.metricsRangeTotalNum }, fmtTokens(rangeTotals.total))),
           ),
           // 口径说明默认收起：表头已经写着列名，说明只在真要抠口径时展开，
           // 否则它占掉的两三行正好是表格最需要的空间
@@ -3435,7 +3516,8 @@ window.__ModuleLoader__.load({
             + '小字是该模型活跃并发区间内的合计速度——这批在跑请求从最早开始产出的那一刻算到现在，总输出字符 ÷ 4 ÷ 区间秒数）；'
             + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用），'
             + '副行是这段时间的缓存命中率 =（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）；'
-            + '筛选条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
+            + '操作条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
+            + '操作条右侧「一键测速」左边的「实时总并发」是采样时刻所有模型正在进行的请求数之和，与日期筛选无关、跟着请求实时涨落；'
             + '并发 = 正在进行的请求 / 生效上限（模型自己的上限直接在「并发」列改，按模型持久化、对所有分组统一生效；'
             + '没单独设上限的模型跟随标题栏的「默认并发」，那里改一次就全表生效；达到上限时立刻换组内其它模型，不排队）。'),
           metricsHelp && e('div', { style: S.metricsNote },
@@ -3472,29 +3554,15 @@ window.__ModuleLoader__.load({
               : e('span', { style: { fontSize: '11px', opacity: .8 } },
                 groupOptions.length === 1 ? groupOptions[0].name : '—'),
             e('span', { style: { opacity: .3, fontSize: '11px' } }, '|'),
-            e('span', {
-              style: { fontSize: '11px', opacity: .6, flexShrink: 0 },
-              title: '重设优先级时从这个序号开始，依次加一',
-            }, '起始优先级'),
-            e('input', {
-              type: 'number', min: 1, max: 999, step: 1,
-              style: Object.assign({}, S.metricsDate, { width: '58px' }),
-              value: orderStart,
-              title: '1..999；当前排序里有采样的模型从它开始依次占用',
-              onChange: function (ev) { setOrderStart(ev.target.value) },
-            }),
             e('button', {
               style: S.btn,
-              disabled: orderTargets.length === 0,
-              title: orderTargets.length === 0
-                ? '当前分组里没有带采样的模型，先跑一次会话或点右侧「一键测速」'
-                : '按看板当前排序，把 ' + orderTargets.length + ' 个有数据的模型的优先级从 '
-                  + (orderStart || '1') + ' 起依次重排（只动这个分组里的条目；'
-                  + '跨分组的同一模型在别的分组里保持原优先级）',
-              onClick: applyReorderPriority,
-            }, '按当前排序重设优先级'),
-            e('span', { style: { fontSize: '10px', opacity: .45 } },
-              orderTargets.length > 0 ? orderTargets.length + ' 个有数据' : '无带数据模型'),
+              title: '打开优先级设置：选择起始序号，把当前排序里的模型按顺序重排'
+                + (orderTargets.length > 0
+                  ? '（当前 ' + orderTargets.length + ' 个有数据）'
+                  : '（当前分组没有带采样的模型）'),
+              // 打开时清掉上一条回执，免得弹窗里先显示「正在重设…」这类旧状态
+              onClick: function () { setOrderNotice(null); setPrioDialog(true) },
+            }, '优先级设置'),
             e('span', { style: { opacity: .3, fontSize: '11px' } }, '|'),
             e('button', {
               style: S.btn,
@@ -3513,6 +3581,30 @@ window.__ModuleLoader__.load({
                 '测速完成 '
                 + (speedTest.results || []).filter(function (p) { return p && p.ok }).length
                 + '/' + (speedTest.total || 0)),
+              // 区间合计：与每行 token 大字同一口径，跟着日期筛选走；一条 usage 都没报
+              // 时整块不画，不拿 0 冒充「这个区间确实没用」。与「实时总并发」同排：
+              // 一个看历史累计、一个看在跑请求，口径分开但位置相邻好对照。
+              rangeTotals && e('span', {
+                style: S.metricsLiveConc,
+                title: '所选区间内所有模型的 token 合计（与每行大字同口径：输入 + 输出，含缓存命中 / 缓存写入）\n'
+                  + '区间输入 ' + fmtTokens(rangeTotals.in)
+                  + ' / 缓存命中 ' + fmtTokens(rangeTotals.cacheRead)
+                  + ' / 缓存写入 ' + fmtTokens(rangeTotals.cacheWrite)
+                  + ' / 输出 ' + fmtTokens(rangeTotals.out)
+                  + '\n共 ' + rangeTotals.rows + ' 个模型报了用量',
+              },
+                e('span', { style: S.metricsRangeTotalLabel }, '区间总 token'),
+                e('span', { style: S.metricsRangeTotalNum }, fmtTokens(rangeTotals.total))),
+              // 实时总并发：采样时刻所有路由行正在进行的请求数之和。放在操作条右侧、
+              // 「一键测速」左边，与日期筛选无关、跟着在跑请求实时涨落。
+              e('span', {
+                style: S.metricsLiveConc,
+                title: '当前实时总并发：采样时刻所有路由行正在进行的请求数之和。'
+                  + '与日期筛选无关，跟着在跑请求实时涨落；区间合计只是历史累计。\n'
+                  + '共 ' + rows.length + ' 个路由行。',
+              },
+                e('span', { style: S.metricsRangeTotalLabel }, '实时总并发'),
+                e('span', { style: S.metricsRangeTotalNum }, String(liveConcTotal))),
               e('button', {
                 style: S.btn,
                 disabled: !!(speedTest && speedTest.running),
@@ -5317,6 +5409,131 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    /* ------------------------------------------- switch record (UI-only) -- */
+    // 切换记录是 Host 半写的 plugin record（`plugin:model-failover/switch`）：
+    // 带 ignorable、非 surface，所以**不进模型上下文**，只落日志并随 session/event
+    // 送到浏览器。这里注册一个 conversation node definition 把它渲染成会话里的
+    // 一行卡片——ui-chat 的 unknown fallback 只认 append-surface 事件，不注册就
+    // 什么都不显示。
+    var SWITCH_RECORD_TYPE = 'plugin:model-failover/switch'
+    var SWITCH_NODE_KIND = 'model-failover-switch'
+    /** 是否把「接管路由」（kind=adopt）也画成卡片；默认 false（新建会话里不该有这条）。 */
+    var SHOW_ADOPT_SWITCH = false
+    var SWITCH_KIND_LABELS = {
+      adopt: '接管路由',
+      route: '路由切换',
+      bind: '绑定分组',
+      manual: '手动指定',
+      capacity: '并发已满',
+      'capacity-revert': '并发恢复回切',
+      rejected: '请求被拒',
+      degenerate: '输出退化',
+      interrupted: '被打断',
+      failure: '模型失败',
+    }
+
+    /** 取出一条切换记录事件的数据；不是本插件的记录返回 null。 */
+    function switchRecordOf(event) {
+      if (!event || event.type !== SWITCH_RECORD_TYPE) return null
+      var data = event.data
+      if (!data || typeof data !== 'object') return null
+      // 「接管路由」（kind=adopt）是会话第一次被插件接管时写的，不是一次用户看得见的切换，
+      // 新建的空白会话会被宿主复用来当创建界面，旧记录留在里面就成了噪音。
+      // Host 半已经不再写它；这里连历史记录也不渲染。
+      if (data.kind === 'adopt' && SHOW_ADOPT_SWITCH !== true) return null
+      return data
+    }
+
+    var switchNodeDefinition = {
+      kind: SWITCH_NODE_KIND,
+      target: 'chat',
+      match: function (event) {
+        if (switchRecordOf(event) === null) return null
+        return { id: 'ofm-switch-' + event.seq, role: 'start' }
+      },
+      start: function (_context, match) { return switchRecordOf(match.event) },
+      update: function (context) { return context.state },
+      buildViewNode: function (context) {
+        var start = context.start != null ? context.start : (context.matches && context.matches[0])
+        if (!start) return null
+        var data = context.state != null ? context.state : switchRecordOf(start.event)
+        if (data == null) return null
+        return {
+          key: context.key,
+          kind: SWITCH_NODE_KIND,
+          id: context.id,
+          target: 'chat',
+          anchorSeq: start.event.seq,
+          location: start.location,
+          visibility: 'visible',
+          data: data,
+        }
+      },
+    }
+
+    /** 会话里的切换卡片：来源是 plugin record，纯展示。 */
+    function ModelFailoverSwitchView(props) {
+      var node = props && props.node
+      var data = (node && node.data) || {}
+      var to = data.to || {}
+      var from = data.from || null
+      var fromLabel = from ? from.provider + '/' + from.model : '未知'
+      var toLabel = (to.provider || '?') + '/' + (to.model || '?') + (to.effort ? ' (effort=' + to.effort + ')' : '')
+      var reason = data.reason
+      var reasonText = reason && (reason.code || reason.message)
+        ? (reason.code ? reason.code + (reason.message ? ' · ' + reason.message : '') : reason.message)
+        : ''
+      var timeText = typeof data.at === 'number' ? new Date(data.at).toLocaleTimeString() : ''
+      var muted = { fontSize: '12px', color: 'rgba(128, 134, 145, 0.9)' }
+      var children = [
+        e('span', {
+          key: 'tag',
+          style: {
+            fontSize: '11px',
+            padding: '1px 6px',
+            borderRadius: '4px',
+            background: 'rgba(128, 134, 145, 0.16)',
+            color: 'rgba(128, 134, 145, 0.95)',
+            whiteSpace: 'nowrap',
+          },
+        }, SWITCH_KIND_LABELS[data.kind] || '路由切换'),
+        e('span', { key: 'route', style: { fontSize: '12px' } }, fromLabel + ' → ' + toLabel),
+      ]
+      if (reasonText) {
+        children.push(e('span', { key: 'reason', style: Object.assign({}, muted, { maxWidth: '40em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, reasonText))
+      }
+      if (timeText) children.push(e('span', { key: 'time', style: muted }, timeText))
+      return e('div', {
+        'data-ofm-switch': data.kind || 'route',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          flexWrap: 'wrap',
+          padding: '4px 0',
+          opacity: '0.85',
+        },
+      }, children)
+    }
+
+    /**
+     * 注册切换记录的定义与渲染器。uiConversation 是核心 client 服务，用 inject
+     * 等它就绪再注册，不把它写进 exports.inject（缺了它整个插件界面都不该起不来）。
+     */
+    function registerSwitchNode(innerCtx) {
+      try {
+        innerCtx.uiConversation.events.register(switchNodeDefinition)
+      } catch (error) { console.error('[model-failover] switch node definition registration failed', error) }
+      try {
+        innerCtx.slots.inject('conversation.chat.node', function () {
+          return innerCtx.slots.register(
+            { name: 'conversation.chat.node', key: SWITCH_NODE_KIND },
+            ModelFailoverSwitchView,
+          )
+        })
+      } catch (error) { console.error('[model-failover] switch node renderer registration failed', error) }
+    }
+
     /* --------------------------------------------------------- register -- */
     // directoryFor() 内部读取 ctx.remote.session，且服务方法运行在调用方 ctx
     // 追踪器下，因此必须声明 remote 与 remote.session（与内置 ui-model-selection 一致）。
@@ -5324,6 +5541,15 @@ window.__ModuleLoader__.load({
     exports.apply = function (ctx) {
       runtimeCtx = ctx
       subscribeModelsRemote(ctx)
+      // 切换记录卡片：等 uiConversation 就绪后注册（缺这个服务时只是没有卡片）。
+      try {
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiConversation'], function (innerCtx) { registerSwitchNode(innerCtx) })
+        } else {
+          var uiConversation = ctx.get && ctx.get('uiConversation')
+          if (uiConversation) registerSwitchNode(ctx)
+        }
+      } catch (error) { console.error('[model-failover] switch node registration failed', error) }
       try {
         ctx.slots.inject('settings.section', function () {
           return ctx.slots.register(
