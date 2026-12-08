@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({
     ]
 
     /** 触发按钮上的系统标记：验收时一眼确认页面跑的是这一版 */
-    var BUILD_MARK = 'fsv2' // fsv2：带前缀的失败查询不再回落到裸名索引（同名路由各显示各的当日失败）
+    var BUILD_MARK = 'fsv3' // fsv3：弹窗左栏加了提供商搜索框（手机上是胶囊条上方那一个）
 
     // 肉眼验收用：把 false 改成 true，桌面浏览器里也按手机全屏排布，
     // 不必开设备模拟器就能对着 390px 宽的面板截图。
@@ -108,6 +108,11 @@ window.__ModuleLoader__.load({
         borderBottom: '1px solid var(--dsw-alias-border-l2)',
         background: 'var(--dsw-alias-bg-base)',
       },
+      // 全屏（手机）时提供商的搜索框：压在胶囊条上方那一行里，与胶囊条同一块底色
+      fsProviderBar: {
+        flexShrink: 0, background: 'var(--dsw-alias-bg-base)',
+      },
+      fsProviderSearch: { padding: '8px 10px 0' },
       chip: {
         flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: '4px',
         padding: '5px 10px', borderRadius: '999px', whiteSpace: 'nowrap',
@@ -154,6 +159,23 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-base)',
       },
       leftTitle: { padding: '8px 12px 4px', fontSize: '11px', color: 'var(--dsw-alias-label-caption)', letterSpacing: '.4px' },
+      // 左栏的提供商搜索框：窄栏里只放一行，框占满、清除按钮贴在右边
+      leftSearch: { padding: '0 8px 6px', flexShrink: 0 },
+      providerSearchRow: { display: 'flex', alignItems: 'center', gap: '4px' },
+      providerSearchInput: {
+        flex: '1 1 auto', minWidth: 0, boxSizing: 'border-box',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        borderRadius: 'var(--dsw-radius-sm)', padding: '4px 8px', fontSize: '12px',
+        color: 'var(--dsw-alias-label-primary)', outline: 'none',
+      },
+      providerSearchClear: {
+        flex: '0 0 auto', width: '18px', height: '18px', display: 'inline-flex',
+        alignItems: 'center', justifyContent: 'center', padding: 0,
+        border: '0.5px solid var(--dsw-alias-border-l4)', borderRadius: 'var(--dsw-radius-sm)',
+        background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+        fontSize: '11px', lineHeight: 1, cursor: 'pointer',
+      },
       leftList: { flex: 1, overflowY: 'auto', padding: '0 6px 8px' },
       providerRow: {
         display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 8px',
@@ -1335,6 +1357,7 @@ window.__ModuleLoader__.load({
       function openDashboard() {
         setOpen(true)
         setQuery('')
+        setProviderQuery('')
         setTab('dashboard')
         setForceDialog(true)
       }
@@ -1342,16 +1365,23 @@ window.__ModuleLoader__.load({
       function closeOverlay() {
         setOpen(false)
         setQuery('')
+        setProviderQuery('')
         setForceDialog(false)
       }
       /** 打开选型浮层：分区弹框就停在模型页签，紧凑下拉没有页签概念 */
       function openModelPicker() {
         setOpen(true)
         setQuery('')
+        setProviderQuery('')
         if (dialogMode || forceDialog) setTab('models')
       }
       var provPair = React.useState(null); var provider = provPair[0]; var setProvider = provPair[1]
       var qPair = React.useState(''); var query = qPair[0]; var setQuery = qPair[1]
+      /**
+       * 提供商搜索词：左栏（桌面）与胶囊条（手机）各有一份输入框，共用这个状态。
+       * 与右栏那个「搜索模型…」分开存——两个框互不干扰，也不互相清空。
+       */
+      var pqPair = React.useState(''); var providerQuery = pqPair[0]; var setProviderQuery = pqPair[1]
       var stPair = React.useState(statusCache); var status = stPair[0]; var setStatus = stPair[1]
       var editPair = React.useState(null); var editing = editPair[0]; var setEditing = editPair[1]
       /**
@@ -1892,6 +1922,77 @@ window.__ModuleLoader__.load({
             : g.models
           return { id: g.id, name: g.name, models: models }
         }).filter(function (g) { return g.models.length > 0 })
+      }
+
+      /**
+       * 提供商搜索：按显示名或 provider id 匹配（两个都试，因为界面显示的是
+       * 「DeepSeek 账号」这类友好名，用户脑子里记的却常是 id）。
+       */
+      function providerMatches(group, needle) {
+        if (!needle) return true
+        var hay = (providerName(group) + ' ' + group.id).toLowerCase()
+        return hay.indexOf(needle) >= 0
+      }
+
+      /**
+       * 左栏（桌面）与胶囊条（手机）要显示的提供商：先过一遍模型搜索
+       * （visibleGroups 已经做过），再过一遍提供商搜索。
+       */
+      function visibleProviders() {
+        var needle = providerQuery.trim().toLowerCase()
+        var list = visibleGroups()
+        if (!needle) return list
+        return list.filter(function (g) { return providerMatches(g, needle) })
+      }
+
+      /**
+       * 当前该显示哪个提供商：优先用选中的那个；它被提供商搜索筛掉了（或者本来
+       * 就没选）就落到第一个命中的——否则右栏会停在「没有匹配的模型」的空页上，
+       * 看着像模型列表空了。
+       */
+      function activeProviderId(list) {
+        if (provider && list.some(function (g) { return g.id === provider })) return provider
+        return list[0] && list[0].id
+      }
+
+      /**
+       * 空的提示文案：提供商名单空掉有两个原因——提供商搜索没命中，或者模型搜索
+       * 把每个提供商的模型都筛光了。两种说法不一样，不能一律写「没有匹配的」。
+       */
+      function emptyProviderText() {
+        if (providerQuery.trim()) return '没有匹配的提供商。'
+        if (query.trim()) return '没有匹配的模型。'
+        return '暂无提供商。'
+      }
+
+      /**
+       * 提供商搜索框：左栏（桌面）与胶囊条（手机）共用同一个状态与同一份逻辑，
+       * 只是外层留白不同。
+       *
+       * 回车 = 选中第一个命中项并跳到模型页，省得再点一次胶囊。
+       */
+      function providerSearchBox(padStyle) {
+        var hits = visibleProviders()
+        return e('div', { style: padStyle },
+          e('div', { style: S.providerSearchRow },
+            e('input', {
+              type: 'text',
+              style: Object.assign({}, S.providerSearchInput, layout.touch ? { fontSize: '16px' } : {}),
+              placeholder: '搜索提供商…',
+              value: providerQuery,
+              'aria-label': '搜索提供商',
+              onChange: function (ev) { setProviderQuery(ev.target.value) },
+              onKeyDown: function (ev) {
+                if (ev.key !== 'Enter') return
+                ev.preventDefault()
+                if (hits[0]) { setProvider(hits[0].id); setTab('models') }
+              },
+            }),
+            providerQuery.length > 0 && e('button', {
+              type: 'button', style: S.providerSearchClear,
+              title: '清除提供商搜索', 'aria-label': '清除提供商搜索',
+              onClick: function () { setProviderQuery('') },
+            }, '✕')))
       }
 
       /**
@@ -4158,7 +4259,9 @@ window.__ModuleLoader__.load({
       /* ---- 弹窗 / 下拉 ---- */
       function dialog() {
         var visible = visibleGroups()
-        var activeId = provider || (visible[0] && visible[0].id)
+        // 提供商名单：visibleGroups 过了模型搜索，再过一遍提供商搜索
+        var providerList = visibleProviders()
+        var activeId = activeProviderId(providerList)
         var active = visible.find(function (g) { return g.id === activeId })
         var right
         if (tab === 'models') {
@@ -4167,7 +4270,8 @@ window.__ModuleLoader__.load({
             e('input', { style: searchStyle, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
             effortRow(),
             active && modelRows(active),
-            (!active || active.models.length === 0) && e('div', { style: S.hint }, query.trim() ? '没有匹配的模型。' : '该提供商暂无可用模型。')))
+            (!active || active.models.length === 0) && e('div', { style: S.hint },
+              providerQuery.trim() ? '没有匹配的提供商。' : (query.trim() ? '没有匹配的模型。' : '该提供商暂无可用模型。'))))
         } else if (tab === 'groups') {
           right = e('div', { style: sheetArea() }, groupTab())
         } else if (tab === 'dashboard') {
@@ -4203,7 +4307,10 @@ window.__ModuleLoader__.load({
                     type: 'button', style: S.iconBtn, 'aria-label': '关闭',
                     onClick: function () { closeOverlay() },
                   }, '✕')),
-                showChips && e('div', { style: S.chips }, visible.map(function (g) {
+                // 提供商搜索：全屏时搜索框压在胶囊条上方（胶囊条横滑，藏不下输入框）
+                showChips && e('div', { style: S.fsProviderBar },
+                  providerSearchBox(S.fsProviderSearch)),
+                showChips && e('div', { style: S.chips }, providerList.map(function (g) {
                   var isActive = g.id === activeId
                   return e('button', {
                     key: g.id, type: 'button',
@@ -4214,6 +4321,9 @@ window.__ModuleLoader__.load({
                     e('span', null, providerName(g)),
                     e('span', { style: S.chipCount }, String(g.models.length)))
                 })),
+                showChips && providerList.length === 0 && e('div', {
+                  style: { padding: '8px 12px', fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' },
+                }, emptyProviderText()),
                 tabsBar(),
                 e('div', { style: Object.assign({}, S.right, { flex: 1, minHeight: 0 }) },
                   e('div', { style: Object.assign({}, S.pane, { height: '100%', boxSizing: 'border-box' }) }, right))),
@@ -4234,18 +4344,22 @@ window.__ModuleLoader__.load({
               // 错误重试页由重试插件自己的页面渲染，规则表格更吃宽度，左栏让位
               (tab === 'retry' || tab === 'channels' || tab === 'lan') ? null : e('div', { style: S.left },
                 e('div', { style: S.leftTitle }, '提供商'),
-                e('div', { style: S.leftList }, visible.map(function (g) {
-                  var isActive = g.id === activeId
-                  return e('div', {
-                    key: g.id, style: Object.assign({}, S.providerRow, isActive ? S.providerActive : {}),
-                    // 左栏是「按提供商挑模型」的入口：在任何页签点它都回到模型页，
-                    // 否则点了供应商却看不到它的模型（改动落在别的页签里）。
-                    title: '查看 ' + providerName(g) + ' 的模型',
-                    onClick: function () { setProvider(g.id); setTab('models') },
-                  },
-                    e('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, providerName(g)),
-                    e('span', { style: S.count }, String(g.models.length)))
-                }))),
+                providerSearchBox(S.leftSearch),
+                e('div', { style: S.leftList },
+                  providerList.map(function (g) {
+                    var isActive = g.id === activeId
+                    return e('div', {
+                      key: g.id, style: Object.assign({}, S.providerRow, isActive ? S.providerActive : {}),
+                      // 左栏是「按提供商挑模型」的入口：在任何页签点它都回到模型页，
+                      // 否则点了供应商却看不到它的模型（改动落在别的页签里）。
+                      title: '查看 ' + providerName(g) + ' 的模型',
+                      onClick: function () { setProvider(g.id); setTab('models') },
+                    },
+                      e('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, providerName(g)),
+                      e('span', { style: S.count }, String(g.models.length)))
+                  }),
+                  // 空态提示放在名单里：leftList 是 flex:1，提示若排在它下面会掉到列底
+                  providerList.length === 0 && e('div', { style: S.hint }, emptyProviderText()))),
               e('div', { style: S.right },
                 tabsBar(),
                 right))),

@@ -5473,6 +5473,65 @@ for (const id of [wId, badW.group.id, seqGroup.id, rrGroup.id, wtGroup.id, tierG
 ok('选 本段临时分组已清掉',
   (await api('GET', '/status')).body.groups.every(g => !['zz-weight-mode','zz-weight-bad','zz-seq-mode','zz-rr-mode','zz-wt-mode','zz-tier-mode'].includes(g.name)))
 
+// ── 搜 弹窗左栏的提供商搜索 ────────────────────────────────────────────────
+//
+// 提供商多了以后，左栏那一列只能靠滚动去找。这里给左栏（桌面）与胶囊条（手机）
+// 各加一个搜索框：按显示名或 provider id 匹配。三个纯函数原样取出来求值，钉住
+// 「匹配名 / 匹配 id / 不命中」「搜索到空名单时当前选中项怎么算」这几件事。
+{
+  function extractFn(text, name) {
+    const at = text.indexOf('function ' + name + '(')
+    if (at < 0) throw new Error('client.js 里找不到 ' + name)
+    let depth = 0
+    let i = text.indexOf('{', at)
+    for (; i < text.length; i++) {
+      if (text[i] === '{') depth++
+      else if (text[i] === '}' && --depth === 0) return text.slice(at, i + 1)
+    }
+    throw new Error('client.js 里 ' + name + ' 的大括号不配对')
+  }
+  const clientSearch = new Function([
+    'var providerQuery = ""',
+    'var provider = null',
+    'function providerName(group) {',
+    '  return group.id === "deepseek-account" ? "DeepSeek 账号" : (group.name || group.id)',
+    '}',
+    extractFn(clientText, 'providerMatches'),
+    extractFn(clientText, 'activeProviderId'),
+    'return { providerMatches: providerMatches, activeProviderId: activeProviderId }',
+  ].join('\n'))()
+
+  const deepseek = { id: 'deepseek-account', name: 'DeepSeek 账号' }
+  const qoder = { id: 'ofm-qoder', name: 'Qoder' }
+  ok('搜 界面：提供商搜索按显示名命中（显示的是「DeepSeek 账号」这类友好名）',
+    clientSearch.providerMatches(deepseek, 'deepseek 账')
+    && clientSearch.providerMatches(deepseek, 'deepseek')
+    && !clientSearch.providerMatches(qoder, 'deepseek'))
+  ok('搜 界面：提供商搜索按 provider id 命中（用户心里记的常是 id 而不是显示名）',
+    clientSearch.providerMatches(qoder, 'ofm-qoder')
+    && clientSearch.providerMatches(qoder, 'qoder')
+    && !clientSearch.providerMatches(deepseek, 'qoder'))
+  ok('搜 界面：搜索词为空时不过滤（所有提供商都在）',
+    clientSearch.providerMatches(qoder, ''))
+  ok('搜 界面：选中的提供商被筛掉时，当前显示项落到第一个命中的',
+    clientSearch.activeProviderId([qoder]) === 'ofm-qoder'
+    && clientSearch.activeProviderId([]) === undefined)
+  // 接线：左栏与全屏胶囊条都要有那个输入框，且共用同一个状态
+  ok('搜 界面：左栏（桌面）与胶囊条（手机）各有一个提供商搜索框，共用一份状态',
+    clientText.includes("placeholder: '搜索提供商…'")
+    && clientText.includes('providerSearchBox(S.leftSearch)')
+    && clientText.includes('providerSearchBox(S.fsProviderSearch)')
+    && clientText.includes("var pqPair = React.useState(''); var providerQuery = pqPair[0]")
+    // 左栏那份清单走的是过滤后的名单，不是原名单
+    && clientText.includes("e('div', { style: S.leftList },")
+    && clientText.includes('providerList.map(function (g) {')
+    && clientText.includes("e('div', { style: S.chips }, providerList.map(function (g) {")
+    // 打开/关闭浮层时两个搜索框一起清空（三条打开/关闭路径各清一次）
+    && clientText.includes('function openDashboard() {\n        setOpen(true)\n        setQuery(\'\')\n        setProviderQuery(\'\')')
+    && clientText.includes('function closeOverlay() {\n        setOpen(false)\n        setQuery(\'\')\n        setProviderQuery(\'\')')
+    && clientText.includes('function openModelPicker() {\n        setOpen(true)\n        setQuery(\'\')\n        setProviderQuery(\'\')'))
+}
+
 const failed = checks.filter(c => !c.pass).length
 console.log(`\n${checks.length - failed}/${checks.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)
