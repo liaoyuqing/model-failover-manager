@@ -11,7 +11,7 @@
 
 import http from 'node:http'
 import assert from 'node:assert/strict'
-import { startTraeCompressShim, soloBodyToOpenAi, openAiBodyToSolo, soloSseFrameToOpenAi, openAiSseFrameToSolo } from './trae-compress-shim.mjs'
+import { startTraeCompressShim, soloBodyToOpenAi, openAiBodyToSolo, soloSseFrameToOpenAi, openAiSseFrameToSolo, portCandidates } from './trae-compress-shim.mjs'
 
 /** 判断普通对象（自检脚本自带，不依赖 shim 内部实现）。 */
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -290,11 +290,16 @@ const runBypass = async () => {
 }
 
 /**
- * 端口被占：必须以**可捕获的拒绝**退场，而不是让宿主进程崩掉。
+ * 端口被占：**换端口继续**，而不是整个 shim 死掉。
  *
  * listen 的失败在 Node 里是异步 'error' 事件：没有监听器时它会成为未捕获异常，
  * 直接结束进程。本 shim 的承诺是「装不上只告警、TRAE 照常直发」，所以这条路径
- * 必须 reject，且已经装上的 fetchImpl 包装要还原，不留半接管状态。
+ * 绝不能崩进程。
+ *
+ * 但「照常直发」对 TRAE 恰恰是**最坏**的结局：bili 一旦生效就会关掉宿主的
+ * compaction-basic，于是 TRAE 会话完全没有压缩，历史只涨不降——实测输入冲到
+ * 1,026,719 token（该模型窗口 200K），上游持续报 `code=4026`（上下文超限）。
+ * 所以首选端口被占时必须**换端口继续压缩**。
  */
 const runPortConflict = async () => {
   const taken = await new Promise((resolve) => {
@@ -305,17 +310,43 @@ const runPortConflict = async () => {
   const original = async () => new Response('{}', { status: 200 })
   const adapter = { fetchImpl: original }
   adapters.set('ct-trae', { adapter })
+  let handle = null
   let rejected = null
   try {
-    await startTraeCompressShim({ port: taken.port, ctx: { get: (name) => (name === 'llm' ? { adapters } : undefined) }, logger: { info: () => {}, warn: () => {} } })
+    handle = await startTraeCompressShim({ port: taken.port, ctx: { get: (name) => (name === 'llm' ? { adapters } : undefined) }, logger: { info: () => {}, warn: () => {} } })
   } catch (err) {
     rejected = err
   }
-  assert.equal(rejected?.code, 'EADDRINUSE', '端口冲突必须 reject 成 EADDRINUSE')
-  // 半接管检查：失败的启动不能把 adapter 的 fetchImpl 留在包装上。
-  assert.equal(adapter.fetchImpl, original, '启动失败必须还原已装的包装')
+  // 首选端口被占时不该整体失败：它换端口继续了。
+  assert.equal(rejected, null, '首选端口被占时必须换端口继续，而不是让 shim 整体失败')
+  assert.ok(handle !== null, '换端口后必须给出句柄')
+  const st = handle.status()
+  assert.notEqual(st.port, taken.port, '必须换一个端口（首选那个还占着）')
+  assert.equal(st.effective, true, '换端口后仍要接管 adapter——压缩不能因为端口冲突而失效')
+  assert.ok(Array.isArray(st.targets) && st.targets.includes('ct-trae'), '接管清单里要有 ct-trae')
+  // 半接管检查：换端口后包装**必须还在**（装上了），否则压缩等于没接上。
+  assert.notEqual(adapter.fetchImpl, original, '换端口后包装必须仍在（压缩要真正生效）')
+  assert.equal(adapter.fetchImpl?.__mfTraeShimPortal, true, '装上的必须是本 shim 的 portal 包装')
+  await handle.stop()
   await new Promise((resolve) => taken.blocker.close(resolve))
-  console.log('  ok   e2e 端口被占时只 reject，不崩进程、不留半接管')
+  console.log('  ok   e2e 端口被占时换端口继续，压缩不失效')
+  passed += 1
+}
+
+/**
+ * 端口候选序列：首选 + 若干连号，且不越界。
+ */
+const runPortCandidates = async () => {
+  const list = portCandidates(47011)
+  assert.equal(list[0], 47011, '候选的第一个必须是首选端口')
+  assert.equal(list.length, 4, '候选数与 PORT_FALLBACKS 一致')
+  assert.equal(new Set(list).size, list.length, '候选不能有重复')
+  assert.ok(list.every((p) => p > 0 && p < 65536), '候选必须在合法端口范围内')
+  assert.ok(list[1] > list[0], '备用端口必须往后排')
+  // 越界保护：首选端口很靠后时不能产出越界端口。
+  const edge = portCandidates(65535)
+  assert.ok(edge.every((p) => p < 65536), '不能产出越界端口')
+  console.log('  ok   端口候选：首选 + 连号，越界被裁掉')
   passed += 1
 }
 
@@ -454,6 +485,7 @@ await runE2e()
 await runErrorPath()
 await runBypass()
 await runPortConflict()
+await runPortCandidates()
 await runCompressionRefusal()
 await runUpstreamErrorNotRefused()
 await runStreamRefusal()

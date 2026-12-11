@@ -151,9 +151,15 @@ export function askToOpenAiBody(ask) {
 }
 
 /**
- * 用压缩后的 OpenAI body 重建 ask：只替换 messages/tools/maxTokens 三项，
+ * 用压缩后的 OpenAI body 重建 ask：替换 messages / tools / 输出预算 / reasoningEffort，
  * 其余（modelKey、isReasoning、isVl、displayName、business、contextWindow…）
  * 沿用原 ask —— 那些是协议字段，压缩不该动。
+ *
+ * ⚠️ 除 messages 之外，**bili 还会改写请求的其它部分**，还原时必须听它的：
+ *  · `tools`：它会注入/改写工具表（ACP 通道的压缩工具就靠这个让模型认识契约）；
+ *    返回**空数组**表示「这一轮不给工具」，要删掉而不是把原工具表发回去；
+ *  · 输出预算：它会按窗口夹紧，可能写成 `max_tokens` 或 `max_completion_tokens`；
+ *  · `reasoning_effort`：上行时带过去了，回来要听它的。
  *
  * @param ask 原 ask
  * @param body shim 收到的（可能已被压缩的）OpenAI body
@@ -178,8 +184,19 @@ export function applyCompressedBody(ask, body) {
   }
   if (history.length === 0) return null
   const next = { ...ask, systemText, history }
-  if (Array.isArray(body.tools) && body.tools.length > 0) next.tools = body.tools
-  if (typeof body.max_tokens === 'number' && body.max_tokens > 0) next.maxTokens = body.max_tokens
+  if (Array.isArray(body.tools)) {
+    // 非空：以 bili 的工具表为准（它可能注入/改写）；空数组：这轮不给工具，删掉而不是
+    // 把原表发回去 —— 「声明了工具但一个都没给」比缺席更含糊（与 trae shim 同口径）。
+    if (body.tools.length > 0) next.tools = body.tools
+    else delete next.tools
+  }
+  // 两者都在时以 `max_completion_tokens` 为准：它只在 bili 主动夹紧时出现。都必须 > 0
+  // 才采信 —— 0 / 负数会把请求写坏，那不是 bili 的本意。
+  const budget = typeof body.max_completion_tokens === 'number' && body.max_completion_tokens > 0
+    ? body.max_completion_tokens
+    : typeof body.max_tokens === 'number' && body.max_tokens > 0 ? body.max_tokens : undefined
+  if (budget !== undefined) next.maxTokens = budget
+  if (body.reasoning_effort !== undefined) next.reasoningEffort = body.reasoning_effort
   return next
 }
 

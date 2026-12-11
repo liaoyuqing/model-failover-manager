@@ -34,9 +34,13 @@
  *   a real 4.2M-token session never converged.
  * - `/__bili/plugin/register` is fanned out to the home instance and every lane,
  *   so each instance knows the plugin; the home instance's answer is returned.
- * - A lane that refuses the connection before any byte is sent falls back home.
- *   Once bytes are in flight the request is never replayed: a model call is not
- *   idempotent.
+ * - A lane that refuses the connection before any byte is sent is retried, and
+ *   what happens then depends on whether the conversation has state anywhere: a
+ *   conversation pinned to that lane fails honestly (503) and the pool is told to
+ *   repair the lane — forwarding it elsewhere would give it a second copy of its
+ *   fold state — while a conversation that has no state yet moves to the default
+ *   instance and is re-pinned there. Once bytes are in flight the request is
+ *   never replayed: a model call is not idempotent.
  *
  * Bodies are streamed, never buffered, except for small control JSON whose
  * conversation id only exists in the body (`/__bili/plugin/tool` sends
@@ -91,6 +95,41 @@ const FORK_PEEK_BYTES = 64 * 1024
 export const DEFAULT_HOME_MAX_BYTES = 1_048_576
 
 /**
+ * Largest model body kept in memory so an egress identity fault can be retried.
+ *
+ * The retry needs the exact bytes that were sent, so the body has to be retained
+ * while it is forwarded. Above this ceiling the router still clears the ledger
+ * (so the client's own retry gets through) but does not replay the request itself.
+ *
+ * 32 MiB covers the largest conversations seen here (~12 MiB of request body);
+ * the copy lives only until the turn's answer starts, so the cost is a few tens
+ * of MiB while a big turn is in flight, not a per-instance resident ceiling.
+ */
+export const RETRY_CAPTURE_BYTES = 32 * 1024 * 1024
+
+/** How much of a 400 answer is read to tell an egress identity fault from other rejections. */
+const FAULT_PEEK_BYTES = 256 * 1024
+
+/** Minimum gap between two ledger resets for the same conversation. */
+const EGRESS_RESET_COOLDOWN_MS = 60_000
+
+/**
+ * How often a pinned conversation retries its own instance before giving up.
+ *
+ * A lane that is being restarted refuses connections for a few seconds; one or
+ * two retries ride that out without touching any other instance.
+ */
+const OWNER_RETRY_ATTEMPTS = 3
+/** Gap between those retries. */
+const OWNER_RETRY_DELAY_MS = 400
+
+/** How long a ledger reset may take before the router stops waiting for it. */
+const EGRESS_RESET_TIMEOUT_MS = 2_000
+
+/** bili's own endpoint that drops one conversation's egress op log. */
+const EGRESS_RESET_PATH = '/__bili/egress/reset'
+
+/**
  * Bumped whenever persisted conversation→lane assignments stop being trustworthy.
  *
  * v4: sticky entries may now name bili's own instance, and an entry is never
@@ -104,7 +143,30 @@ const STICKY_VERSION = 4
 const SLOT_COUNT = 16
 
 const INDEX_TTL_MS = 5_000
-const INDEX_TIMEOUT_MS = 800
+/**
+ * How stale the ownership scan may be before a `status()` call refreshes it.
+ *
+ * Deliberately much longer than {@link INDEX_TTL_MS}: the settings page polls
+ * `/status` every few seconds and only wants conversation titles, while every
+ * scan makes each instance answer its session index from synchronous storage
+ * work — measured 2026-12-10: the default instance's health endpoint goes from
+ * 1 ms to a 156 ms p50 for the whole ~250 ms a scan takes. Status polling must
+ * not buy that with every refresh, so it waits for a much older scan.
+ */
+const STATUS_REFRESH_MS = 60_000
+/**
+ * How long one instance gets to answer the ownership scan.
+ *
+ * bili answers `/__bili/sessions` from synchronous storage work on its own event
+ * loop, and a lane that is folding a multi-megabyte conversation regularly needs
+ * more than a second (`slow-ingest: took=3685ms`). Measured 2026-12-10: home's
+ * 79-session index answers 893ms cold / ~300ms warm, and a lane busy on a 5 MiB
+ * request took 1648ms — the query queues behind the fold. Too short a deadline
+ * makes a busy lane look unreadable, which then cascades: the scan counts as
+ * incomplete (new conversations stop being distributed) and the pool's health
+ * tick starts counting the lane as failing.
+ */
+const INDEX_TIMEOUT_MS = 5_000
 /** Consecutive unreadable scans after which an unpublished lane leaves the scan targets. */
 const RETIRE_AFTER = 3
 /** How often a retired lane is probed for coming back. */
@@ -119,6 +181,9 @@ const HOP_HEADERS = new Set([
 ])
 
 const LOOPBACK = '127.0.0.1'
+
+/** @param {number} ms Delay. @returns {Promise<void>} Resolves after the delay. */
+const sleep = (ms) => new Promise((done) => { setTimeout(done, ms) })
 
 /** @param {string} path URL pathname. @returns {boolean} True for a model endpoint. */
 export function isModelPath(path) {
@@ -160,6 +225,26 @@ function cleanId(value) {
  */
 function bareId(id) {
   return id.startsWith('session-') ? id.slice('session-'.length) : id
+}
+
+/**
+ * Every spelling one conversation id is known by.
+ *
+ * bili stores the same conversation as `session-<uuid>` (plugin lane) and as the
+ * bare `<uuid>` (model lane), and a request may carry either. Looking a
+ * conversation up by the exact string therefore misses half of the traffic: a
+ * request whose spelling differs from the indexed one looks like a brand-new
+ * conversation, and a new conversation is either assigned to a fresh lane or —
+ * when its body is over `homeMaxBytes` — parked on the default instance. Both
+ * outcomes give the conversation a **second** copy of state, which is exactly
+ * the split-brain bili refuses to work with.
+ *
+ * @param {string} id Conversation id in any spelling.
+ * @returns {string[]} Distinct spellings, the given one first.
+ */
+function spellings(id) {
+  const bare = bareId(id)
+  return [...new Set([id, bare, `session-${bare}`])]
 }
 
 /**
@@ -220,6 +305,8 @@ export function detectBiliInstall(configured, ambient = {}) {
  * @param {string} [options.stateDir] Where the sticky map is persisted.
  * @param {number} [options.homeMaxBytes] Largest first-sight model body allowed onto a lane.
  * @param {number} [options.indexTtlMs] How long an ownership scan stays fresh.
+ * @param {number} [options.statusRefreshMs] How stale a scan may be before `status()` refreshes it.
+ * @param {number} [options.retryCaptureBytes] Largest model body kept for an egress-ledger replay.
  * @param {boolean} [options.refreshOnStatus] Let `status()` start a background
  *   ownership scan when the last one is stale. The settings page reads status
  *   without sending traffic, and conversation titles come from that scan.
@@ -233,6 +320,8 @@ export function startBiliRouter({
   stateDir,
   homeMaxBytes = DEFAULT_HOME_MAX_BYTES,
   indexTtlMs = INDEX_TTL_MS,
+  statusRefreshMs = STATUS_REFRESH_MS,
+  retryCaptureBytes = RETRY_CAPTURE_BYTES,
   refreshOnStatus = false,
   log = () => {},
   onBindError = () => {},
@@ -255,6 +344,12 @@ export function startBiliRouter({
     controlHome: 0,
     fanout: 0,
     fallbackHome: 0,
+    ownerTried: 0,
+    ownerDown: 0,
+    egressResets: 0,
+    egressRetries: 0,
+    egressResetSkipped: 0,
+    splits: 0,
     unmatched: 0,
     errors: 0,
     lastError: /** @type {string|null} */ (null),
@@ -263,6 +358,15 @@ export function startBiliRouter({
   }
   /** @type {number[]} */
   let lanes = []
+  /**
+   * Called with a lane port when a conversation pinned to it could not be reached.
+   *
+   * The router deliberately does not move such a conversation (see `forward`);
+   * the pool is the only side that can bring the instance back, so it gets told
+   * immediately instead of waiting for the next health tick.
+   * @type {((port: number) => void)|null}
+   */
+  let ownerDownHandler = null
   /**
    * Bytes of stored state per lane port, published by the pool host.
    *
@@ -326,10 +430,16 @@ export function startBiliRouter({
    * a lane that missed one health probe used to make every conversation pinned to
    * it look unknown, and the next request re-assigned it somewhere else.
    *
-   * @param {string} id Conversation id.
+   * @param {string} id Conversation id, in either spelling.
    * @returns {number|undefined} Owner port (a lane, or bili's own instance).
    */
-  const stickyPort = (id) => sticky.get(id)
+  const stickyPort = (id) => {
+    for (const spelling of spellings(id)) {
+      const port = sticky.get(spelling)
+      if (port !== undefined) return port
+    }
+    return undefined
+  }
 
   /**
    * Whether an instance may take traffic at this moment.
@@ -406,6 +516,39 @@ export function startBiliRouter({
     req.end()
   })
 
+  /**
+   * POST a small JSON document to a loopback port with a hard deadline.
+   *
+   * @param {number} target Port to write to.
+   * @param {string} path Request path.
+   * @param {object} payload JSON body.
+   * @param {number} timeoutMs Deadline.
+   * @returns {Promise<{status: number, headers: object, body: Buffer}>} Response.
+   */
+  const readJsonPost = (target, path, payload, timeoutMs) => new Promise((resolve, reject) => {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8')
+    const req = httpRequest({
+      host: LOOPBACK,
+      port: target,
+      method: 'POST',
+      path,
+      headers: {
+        host: `${LOOPBACK}:${target}`,
+        'content-type': 'application/json',
+        'content-length': String(body.length),
+      },
+    }, (res) => {
+      /** @type {Buffer[]} */
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }))
+      res.on('error', reject)
+    })
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout after ${timeoutMs}ms`)))
+    req.on('error', reject)
+    req.end(body)
+  })
+
   /** @type {Map<string, {port: number, requests: number}>} */
   let ownerMap = new Map()
   /** Conversation titles from the last scan, keyed by both id spellings. */
@@ -427,6 +570,59 @@ export function startBiliRouter({
   const unreadable = new Map()
   /** Ports dropped from `seenLanes`; probed at most once per `RETIRED_PROBE_MS`. */
   const retired = new Map()
+  /**
+   * Conversations the last scan found on more than one instance.
+   *
+   * A split means two instances each hold part of the history, so neither can
+   * replay a turn byte-exactly; the router keeps sending to one of them and
+   * reports the rest instead of silently interleaving them.
+   * @type {Map<string, Array<{port: number, requests: number}>>}
+   */
+  let splitMap = new Map()
+  /** Splits already logged, so one split is reported once instead of every scan. */
+  const reportedSplits = new Set()
+  /** Last ledger reset per conversation, so a fault storm cannot rewrite it repeatedly. */
+  const egressResetAt = new Map()
+
+  /**
+   * Drop one conversation's egress op log on the instance that just rejected it.
+   *
+   * bili refuses a turn whose new rows carry content-derived ids while its ledger
+   * still holds an envelope-id row with the same content (`egress_identity`, 400,
+   * bytes not recorded). Clearing the ledger lets the next attempt bootstrap from
+   * an empty log instead of colliding again. Both id spellings are tried because
+   * plugin-lane conversations are stored as `session-<uuid>` and model-lane ones
+   * as the bare uuid.
+   *
+   * @param {number} port Instance that answered with the fault.
+   * @param {string} id Conversation id as the router knows it.
+   * @returns {Promise<boolean>} True when some spelling was accepted.
+   */
+  const resetEgress = async (port, id) => {
+    const now = Date.now()
+    const last = egressResetAt.get(id) ?? 0
+    if (now - last < EGRESS_RESET_COOLDOWN_MS) {
+      stats.egressResetSkipped += 1
+      return false
+    }
+    egressResetAt.set(id, now)
+    const bare = bareId(id)
+    const spellings = [...new Set([id, bare, `session-${bare}`])]
+    for (const sessionId of spellings) {
+      try {
+        const res = await readJsonPost(port, EGRESS_RESET_PATH, { sessionId }, EGRESS_RESET_TIMEOUT_MS)
+        if (res.status >= 200 && res.status < 300 && /"sessionLoaded"\s*:\s*true/.test(res.body.toString('utf8'))) {
+          stats.egressResets += 1
+          log(`egress 账本已清：${sessionId} @ ${port}`)
+          return true
+        }
+      } catch {
+        /* 换一种写法再试；都失败就交给日志看护兜底 */
+      }
+    }
+    log(`egress 账本清不掉：${id} @ ${port}（三种 id 写法都没被接受）`)
+    return false
+  }
 
   /**
    * Probe retired ports out of band and re-admit the ones that answer.
@@ -495,22 +691,49 @@ export function startBiliRouter({
         const next = new Map()
         /** @type {Map<string, string>} */
         const nextTitles = new Map()
+        /** Every instance that reports a conversation, keyed by the bare id. */
+        const copies = new Map()
         for (const row of readable) {
           for (const session of row.sessions) {
             const id = cleanId(session?.id)
             if (id === '') continue
+            const key = bareId(id)
             const title = typeof session?.title === 'string' ? session.title.trim() : ''
             if (title !== '') {
               nextTitles.set(id, title)
-              const bare = bareId(id)
-              if (bare !== id) nextTitles.set(bare, title)
+              if (key !== id) nextTitles.set(key, title)
             }
             const requests = Number.isFinite(Number(session?.requests)) ? Number(session.requests) : 0
-            const current = next.get(id)
+            // 归属表按裸 id 记：同一个会话在索引里可能写成 `session-<uuid>`，而请求
+            // 带的是裸 uuid。只按索引那一种写法记，另一半流量就会把它当成新会话。
+            const current = next.get(key)
             // 已经分裂过的会话认请求数最多的那台：那台才是在跑的状态。
-            if (current === undefined || requests > current.requests) next.set(id, { port: row.target, requests })
+            if (current === undefined || requests > current.requests) next.set(key, { port: row.target, requests })
+            const perPort = copies.get(key) ?? new Map()
+            perPort.set(row.target, Math.max(perPort.get(row.target) ?? 0, requests))
+            copies.set(key, perPort)
           }
         }
+        // 分裂会话：两台各持一部分历史，任何一台都拼不回字节一致的回合。挑一台当唯一归属
+        // （优先粘性里已经在喂的那台，否则请求数最多），并把两种 id 写法都钉到它上面，
+        // 否则请求带哪种写法就会喂到哪台，两份状态继续互相覆盖。副本一律不动，只认归属。
+        /** @type {Map<string, Array<{port: number, requests: number}>>} */
+        const nextSplits = new Map()
+        for (const [key, perPort] of copies) {
+          if (perPort.size < 2) continue
+          const list = [...perPort.entries()].map(([port, requests]) => ({ port, requests }))
+          const stuck = stickyPort(key)
+          const pinned = stuck !== undefined && list.some((copy) => copy.port === stuck) ? stuck : undefined
+          const owner = pinned ?? list.reduce((best, copy) => (copy.requests > best.requests ? copy : best), list[0]).port
+          const requests = Math.max(...list.map((copy) => copy.requests))
+          next.set(key, { port: owner, requests })
+          nextSplits.set(key, list)
+          if (reportedSplits.has(key)) continue
+          reportedSplits.add(key)
+          stats.splits += 1
+          log(`会话分裂：${key} 同时存在于 ${list.map((copy) => `${copy.port}(${copy.requests})`).join('、')}；只喂 ${owner}，其余副本保留但不再接收新回合`)
+        }
+        splitMap = nextSplits
         // 永久读不到、且已经不在发布列表里的 lane 移出扫描目标：留着它会让「读不全」永远成立，
         // 新会话就再也分不到 lane 了。仍在发布列表里的不归这里管——健康探测摘掉它之后才轮到退役。
         for (const row of rows) {
@@ -556,7 +779,7 @@ export function startBiliRouter({
     // `indexTtlMs: 0` means "never trust a cached scan" — a plain `<= ttl` would still
     // accept a scan taken in the same millisecond.
     if (!(ownerOk && indexTtlMs > 0 && Date.now() - ownerAt <= indexTtlMs)) await refreshOwners()
-    return { ok: ownerOk, complete: ownerComplete, port: ownerMap.get(id)?.port }
+    return { ok: ownerOk, complete: ownerComplete, port: ownerMap.get(bareId(id))?.port }
   }
 
   // ── request helpers ────────────────────────────────────────────────────────
@@ -678,10 +901,58 @@ export function startBiliRouter({
   }
 
   /**
+   * Read a bounded prefix of an upstream answer without losing the rest.
+   *
+   * @param {import('node:http').IncomingMessage} upRes Upstream answer.
+   * @param {number} limit Bytes to keep before giving up on classifying it.
+   * @returns {Promise<{body: Buffer, overflow: boolean}>} Buffered prefix; on
+   *   overflow the prefix is pushed back so the caller can still stream the whole
+   *   answer.
+   */
+  const peekUpstream = (upRes, limit) => new Promise((resolve) => {
+    /** @type {Buffer[]} */
+    const chunks = []
+    let size = 0
+    let settled = false
+    /** @param {boolean} overflow Whether the limit was hit. */
+    const finish = (overflow) => {
+      if (settled) return
+      settled = true
+      upRes.off('data', onData)
+      upRes.off('end', onEnd)
+      upRes.off('error', onError)
+      resolve({ body: Buffer.concat(chunks), overflow })
+    }
+    const onData = (chunk) => {
+      size += chunk.length
+      if (size > limit) {
+        // 超限就不当身份故障处理：先停流，再把已读的部分塞回去，调用方照常整段转发。
+        upRes.pause()
+        try {
+          upRes.unshift(Buffer.concat(chunks))
+        } catch {
+          /* 塞不回去就只丢这一段前缀，响应头仍然如实回传 */
+        }
+        finish(true)
+        return
+      }
+      chunks.push(chunk)
+    }
+    const onEnd = () => finish(false)
+    const onError = () => finish(false)
+    upRes.on('data', onData)
+    upRes.on('end', onEnd)
+    upRes.on('error', onError)
+  })
+
+  /**
    * Send one request upstream and stream the answer back.
    *
    * Rejects only when nothing was sent (the connection never came up), which is
-   * the single case where retrying elsewhere is safe.
+   * the single case where retrying elsewhere is safe. The one exception is bili's
+   * `egress_identity` 400: it refuses the turn before forwarding it upstream, so
+   * nothing was generated and the exact bytes can be replayed once after the
+   * ledger is cleared.
    *
    * @param {import('node:http').IncomingMessage} req Incoming request.
    * @param {import('node:http').ServerResponse} res Outgoing response.
@@ -690,34 +961,97 @@ export function startBiliRouter({
    * @param {Buffer|null} [prefix] Bytes already read off the request; written first,
    *   then the unread remainder is piped. The client's own content-length stays
    *   correct because every byte is still forwarded exactly once.
+   * @param {object} [options] Replay support.
+   * @param {string} [options.sessionId] Conversation id, used to clear its egress ledger.
+   * @param {boolean} [options.capture] Keep a copy of the streamed body so a ledger
+   *   fault can be replayed. Never buffers more than `RETRY_CAPTURE_BYTES`.
+   * @param {boolean} [options.retried] True on the replay itself, so it never replays twice.
    * @returns {Promise<void>} Resolves once the exchange is under way.
    */
-  const forwardOnce = async (req, res, target, body, prefix = null) => {
+  const forwardOnce = async (req, res, target, body, prefix = null, options = {}) => {
     const headers = { ...req.headers }
     for (const name of HOP_HEADERS) delete headers[name]
     headers.host = `${LOOPBACK}:${target}`
     if (body !== null) headers['content-length'] = String(body.length)
 
+    /** Set when this attempt is replaced by a replay, so its late events stop acting. */
+    let superseded = false
+    /**
+     * Copy of the streamed body, kept only when a replay is allowed.
+     * @type {{chunks: Buffer[], size: number, overflow: boolean, ended: boolean}|null}
+     */
+    let capture = null
+
+    /**
+     * Relay one upstream answer, or clear the ledger and replay the turn when bili
+     * rejected it for an egress identity collision.
+     * @param {import('node:http').IncomingMessage} upRes Upstream answer.
+     * @returns {Promise<void>} Resolves once the answer is relayed or replayed.
+     */
+    const relay = async (upRes) => {
+      const status = upRes.statusCode ?? 502
+      const outHeaders = { ...upRes.headers }
+      for (const name of HOP_HEADERS) delete outHeaders[name]
+      // writeHead(code, undefined, headers) 会把 headers 当成 statusMessage 丢掉，必须分两种写法。
+      const writeHead = () => {
+        if (typeof upRes.statusMessage === 'string' && upRes.statusMessage !== '') {
+          res.writeHead(status, upRes.statusMessage, outHeaders)
+        } else {
+          res.writeHead(status, outHeaders)
+        }
+        if (typeof res.flushHeaders === 'function') res.flushHeaders()
+      }
+      if (status !== 400 || options.sessionId === undefined) {
+        writeHead()
+        upRes.pipe(res)
+        upRes.on('error', () => res.destroy())
+        return
+      }
+      const peeked = await peekUpstream(upRes, FAULT_PEEK_BYTES)
+      if (!peeked.overflow && peeked.body.toString('utf8').includes('egress_identity')) {
+        const cleared = await resetEgress(target, options.sessionId)
+        if (cleared && options.retried !== true && capture !== null && capture.ended && !capture.overflow) {
+          superseded = true
+          stats.egressRetries += 1
+          log(`egress 身份冲突：${options.sessionId} @ ${target} 账本已清，原样字节重放一次`)
+          forwardOnce(req, res, target, Buffer.concat(capture.chunks), null, { ...options, retried: true, capture: false })
+            .catch((error) => {
+              stats.errors += 1
+              stats.lastError = String(error?.message ?? error)
+              res.destroy()
+            })
+          return
+        }
+      }
+      writeHead()
+      if (peeked.overflow) {
+        res.write(peeked.body)
+        upRes.pipe(res)
+        upRes.on('error', () => res.destroy())
+      } else {
+        res.end(peeked.body)
+      }
+    }
+
     const upstream = httpRequest(
       { host: LOOPBACK, port: target, method: req.method, path: req.url, headers },
       (upRes) => {
-        const outHeaders = { ...upRes.headers }
-        for (const name of HOP_HEADERS) delete outHeaders[name]
-        // writeHead(code, undefined, headers) 会把 headers 当成 statusMessage 丢掉，必须分两种写法。
-        if (typeof upRes.statusMessage === 'string' && upRes.statusMessage !== '') {
-          res.writeHead(upRes.statusCode ?? 502, upRes.statusMessage, outHeaders)
-        } else {
-          res.writeHead(upRes.statusCode ?? 502, outHeaders)
-        }
-        if (typeof res.flushHeaders === 'function') res.flushHeaders()
-        upRes.pipe(res)
-        upRes.on('error', () => res.destroy())
+        void relay(upRes).catch((error) => {
+          stats.errors += 1
+          stats.lastError = String(error?.message ?? error)
+          res.destroy()
+        })
       },
     )
 
     await new Promise((resolve, reject) => {
       /** @param {Error} error Connection failure. */
-      const onError = (error) => { cleanup(); reject(error) }
+      const onError = (error) => {
+        cleanup()
+        // 这次尝试已经作废（调用方会重试或改道）：留一个空监听，免得之后的 error 事件没人接。
+        upstream.on('error', () => {})
+        reject(error)
+      }
       /** @param {import('node:net').Socket} socket Upstream socket. */
       const onSocket = (socket) => {
         if (socket.connecting) socket.once('connect', () => { cleanup(); resolve() })
@@ -733,39 +1067,120 @@ export function startBiliRouter({
 
     // 连接已建立：此后任何失败都只能如实结束，重放会重复一次生成。
     upstream.on('error', (error) => {
+      if (superseded) return
       stats.errors += 1
       stats.lastError = String(error?.message ?? error)
       res.destroy()
     })
     res.on('close', () => {
-      if (!res.writableEnded) upstream.destroy()
+      if (!superseded && !res.writableEnded) upstream.destroy()
     })
-    noteServed(target)
+    if (options.retried !== true) noteServed(target)
     if (body !== null) upstream.end(body)
     else if (prefix !== null) {
       upstream.write(prefix)
       req.pipe(upstream)
-    } else req.pipe(upstream)
+    } else {
+      // 连接已建立才开始留副本：连接建不起来时 req 一个字节都没被读，回落默认实例仍能照常流式转发。
+      if (options.capture === true) {
+        capture = { chunks: [], size: 0, overflow: false, ended: false }
+        req.on('data', (chunk) => {
+          if (capture === null || capture.overflow) return
+          capture.size += chunk.length
+          if (capture.size > retryCaptureBytes) {
+            capture.overflow = true
+            capture.chunks = []
+            return
+          }
+          capture.chunks.push(chunk)
+        })
+        req.on('end', () => {
+          if (capture !== null) capture.ended = true
+        })
+      }
+      req.pipe(upstream)
+    }
   }
 
   /**
-   * Forward with a home fallback when the lane never accepted the connection.
+   * Forward, with an explicit policy for "the lane never accepted the connection".
+   *
+   * The policy is the whole point of this function. A lane refusing the
+   * connection is the one moment where it is tempting to just send the request
+   * somewhere else — and for a conversation that already has folded state on
+   * that lane, "somewhere else" means the default instance grows a **second**
+   * copy of the same conversation. bili then reports `split-brain` and, because
+   * fold decisions are invisible across instances, the next turn is forwarded
+   * with the history replayed raw: on a session that had already been folded
+   * down to a few hundred KiB that is megabytes of un-compressed context, which
+   * is exactly how a 2M-token body reaches an upstream with a 1M window and
+   * comes back as `context window exceeds limit`.
+   *
+   * So:
+   * - `fail` — the conversation is pinned to that instance (sticky, or adopted
+   *   from an index). Retry the owner, then answer 503 and tell the pool to
+   *   repair it. Never touch another instance, never rewrite the pin.
+   * - `repin` — a conversation that was *just* assigned to a lane and has no
+   *   state anywhere yet. The default instance is a safe home for it, and it is
+   *   re-pinned there so it cannot flip back later and end up on two instances.
+   * - `home` — traffic that never had an owner (control plane, unknown paths).
+   *
    * @param {import('node:http').IncomingMessage} req Incoming request.
    * @param {import('node:http').ServerResponse} res Outgoing response.
    * @param {number} target Upstream port.
    * @param {Buffer|null} body Buffered body, or null to stream.
    * @param {Buffer|null} [prefix] Bytes already read off the request.
-   * @returns {Promise<void>} Resolves once the exchange is under way.
+   * @param {object} [options] Replay support, passed through to `forwardOnce`.
+   * @param {'fail'|'repin'|'home'} [options.refusal] What to do when the lane refuses.
+   * @param {string} [options.id] Conversation id, needed by the `repin` policy.
+   * @returns {Promise<void>} Resolves once the exchange is under way (or was answered).
    */
-  const forward = async (req, res, target, body, prefix = null) => {
-    try {
-      await forwardOnce(req, res, target, body, prefix)
-    } catch (error) {
-      if (target === homePort) throw error
-      stats.fallbackHome += 1
-      log(`lane ${target} 拒连（${String(error?.message ?? error)}），这一条改回默认实例`)
-      await forwardOnce(req, res, homePort, body, prefix)
+  const forward = async (req, res, target, body, prefix = null, options = {}) => {
+    const refusal = options.refusal ?? 'home'
+    const attempts = refusal === 'fail' ? OWNER_RETRY_ATTEMPTS : 1
+    /** @type {unknown} */
+    let lastError = null
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        await forwardOnce(req, res, target, body, prefix, options)
+        return
+      } catch (error) {
+        if (target === homePort) throw error
+        lastError = error
+        if (attempt < attempts) await sleep(OWNER_RETRY_DELAY_MS)
+      }
     }
+    const detail = String(lastError?.message ?? lastError)
+    if (refusal === 'fail') {
+      stats.ownerDown += 1
+      log(`归属实例 ${target} 拒连（${detail}）：这条会话的折叠状态只在它上面，绝不改发默认实例（那会造出第二份状态）；已通知池立刻修复`)
+      if (ownerDownHandler !== null) {
+        try {
+          ownerDownHandler(target)
+        } catch {
+          /* 通知失败不影响这一条如实失败 */
+        }
+      }
+      if (!res.headersSent) {
+        res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '5' })
+        res.end(JSON.stringify({
+          error: 'bili router: no instance answered',
+          detail: `owner instance ${target} refused the connection: ${detail}`,
+          port: target,
+        }))
+      }
+      // 客户端可能还在发 body：排空它，连接才能干净收掉。
+      req.resume()
+      return
+    }
+    stats.fallbackHome += 1
+    if (refusal === 'repin' && typeof options.id === 'string' && options.id !== '') {
+      adopt(options.id, homePort)
+      log(`lane ${target} 拒连（${detail}），这条还没有状态的新会话改由默认实例接手，并改钉在默认实例`)
+    } else {
+      log(`lane ${target} 拒连（${detail}），这一条改回默认实例`)
+    }
+    await forwardOnce(req, res, homePort, body, prefix, options)
   }
 
   /**
@@ -907,14 +1322,14 @@ export function startBiliRouter({
         await forward(req, res, homePort, body)
         return
       }
-      if (!usable(owner)) {
+      // 那台没通过健康探测也先试它；连接建不起来时**如实失败**（`refusal: 'fail'`），
+      // 绝不改发默认实例——那等于给这条会话造出第二份状态。
+      if (usable(owner)) stats.controlLane += 1
+      else {
         stats.degradedHome += 1
-        stats.controlHome += 1
-        await forward(req, res, homePort, body)
-        return
+        stats.ownerTried += 1
       }
-      stats.controlLane += 1
-      await forward(req, res, owner, body)
+      await forward(req, res, owner, body, null, { refusal: 'fail', id })
       return
     }
 
@@ -930,24 +1345,29 @@ export function startBiliRouter({
       return
     }
 
+    // 模型请求带会话 id：命中 egress 身份冲突时先清账本，再决定能不能原样重放。
+    // 留副本只在声明体积放得下时开，超限的会话仍然能清账本，只是由客户端自己重试。
+    const replay = { sessionId: id, capture: hasDeclared && declared <= retryCaptureBytes }
+
     const known = stickyPort(id)
     if (known !== undefined) {
       if (known === homePort) {
         stats.modelHome += 1
         stats.keptIndexed += 1
-        await forward(req, res, homePort, body)
+        await forward(req, res, homePort, body, null, replay)
         return
       }
       if (usable(known)) {
         stats.modelRouted += 1
-        await forward(req, res, known, body)
+        await forward(req, res, known, body, null, { ...replay, refusal: 'fail' })
         return
       }
-      // 归属没变，只是那台此刻没应答：这一条交给默认实例，**绝不改写粘性**。
-      // 改写等于把会话撕成两份，两边各折一遍、前缀缓存互相作废。
+      // 归属没变，只是那台此刻没应答：仍然先试它，连接建不起来就**如实失败**，
+      // 并且**绝不改写粘性**。改发默认实例等于把会话撕成两份，两边各折一遍、
+      // 前缀缓存互相作废，而折叠状态丢了的那一轮会把整段历史原样发给上游。
       stats.degradedHome += 1
-      stats.modelHome += 1
-      await forward(req, res, homePort, body)
+      stats.ownerTried += 1
+      await forward(req, res, known, body, null, { ...replay, refusal: 'fail' })
       return
     }
 
@@ -959,17 +1379,18 @@ export function startBiliRouter({
       if (scan.port === homePort) {
         stats.modelHome += 1
         stats.keptIndexed += 1
-        await forward(req, res, homePort, body)
+        await forward(req, res, homePort, body, null, replay)
         return
       }
       if (!usable(scan.port)) {
+        // 同上：认领来的归属同样只试它，连接建不起来就如实失败。
         stats.degradedHome += 1
-        stats.modelHome += 1
-        await forward(req, res, homePort, body)
+        stats.ownerTried += 1
+        await forward(req, res, scan.port, body, null, { ...replay, refusal: 'fail' })
         return
       }
       stats.modelRouted += 1
-      await forward(req, res, scan.port, body)
+      await forward(req, res, scan.port, body, null, { ...replay, refusal: 'fail' })
       return
     }
 
@@ -978,24 +1399,27 @@ export function startBiliRouter({
     if (!scan.ok || !scan.complete || lanes.length === 0) {
       stats.modelHome += 1
       stats.keptNoIndex += 1
-      await forward(req, res, homePort, body)
+      await forward(req, res, homePort, body, null, replay)
       return
     }
     if (!hasDeclared) {
       stats.modelHome += 1
       stats.keptUnknownSize += 1
-      await forward(req, res, homePort, body)
+      await forward(req, res, homePort, body, null, replay)
       return
     }
     if (declared > homeMaxBytes) {
       stats.modelHome += 1
       stats.keptBig += 1
-      await forward(req, res, homePort, body)
+      await forward(req, res, homePort, body, null, replay)
       return
     }
 
     stats.modelRouted += 1
-    await forward(req, res, assign(id), body)
+    const target = assign(id)
+    // 新会话在哪儿都没有状态：分到的 lane 拒连时改由默认实例接手，并把它改钉在默认实例，
+    // 免得它下一轮又回到那台、两台各长出一份状态。
+    await forward(req, res, target, body, null, { ...replay, refusal: 'repin', id })
   }
 
   const server = createServer((req, res) => {
@@ -1088,6 +1512,16 @@ export function startBiliRouter({
       laneWeights = next
     },
     /**
+     * Register the callback fired when a pinned conversation's instance refused
+     * the connection. The pool uses it to repair that lane immediately instead of
+     * waiting for the next health tick.
+     * @param {((port: number) => void)|null} handler Handler, or null to clear.
+     * @returns {void}
+     */
+    setOwnerDownHandler(handler) {
+      ownerDownHandler = typeof handler === 'function' ? handler : null
+    },
+    /**
      * Per-instance index read results, refreshed when older than the index TTL.
      *
      * The pool's health check calls this instead of probing each instance itself:
@@ -1108,7 +1542,7 @@ export function startBiliRouter({
     status: () => {
       // 会话名来自归属扫描，而扫描平时只在有请求要判归属时才跑。设置页只读状态、不发流量，
       // 所以这里在扫描过期时后台补一次，下一次轮询就能显示名字；不阻塞本次返回。
-      if (refreshOnStatus && indexTtlMs > 0 && !(ownerOk && Date.now() - ownerAt <= indexTtlMs)) {
+      if (refreshOnStatus && indexTtlMs > 0 && !(ownerOk && Date.now() - ownerAt <= statusRefreshMs)) {
         void refreshOwners()
       }
       return {
@@ -1132,6 +1566,12 @@ export function startBiliRouter({
         controlHome: stats.controlHome,
         fanout: stats.fanout,
         fallbackHome: stats.fallbackHome,
+        ownerTried: stats.ownerTried,
+        ownerDown: stats.ownerDown,
+        egressResets: stats.egressResets,
+        egressRetries: stats.egressRetries,
+        egressResetSkipped: stats.egressResetSkipped,
+        splits: stats.splits,
         unmatched: stats.unmatched,
         errors: stats.errors,
         lastError: stats.lastError,
@@ -1149,6 +1589,11 @@ export function startBiliRouter({
         indexOk: ownerOk,
         indexComplete: ownerComplete,
         indexedSessions: ownerMap.size,
+        splitSessions: [...splitMap.entries()].slice(0, 50).map(([id, copies]) => ({
+          id,
+          title: titleMap.get(id) ?? titleMap.get(`session-${id}`) ?? '',
+          copies: copies.map((copy) => ({ port: copy.port, requests: copy.requests })),
+        })),
         retiredLanes: [...retired.keys()],
         startedAt: stats.startedAt,
       }

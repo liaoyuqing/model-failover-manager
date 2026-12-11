@@ -22,7 +22,7 @@
  * @module model-failover-manager/bili-lanes
  */
 
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { homedir } from 'node:os'
@@ -146,8 +146,148 @@ export async function probeLane(port, timeoutMs = 2000) {
   }
 }
 
+/**
+ * Ask an instance whether it is alive, without touching its session index.
+ *
+ * `/__bili/health` is answered from memory (measured 1–2 ms), while
+ * `/__bili/sessions` is answered from synchronous storage work on the
+ * instance's own event loop — measured 2026-12-10: the default instance's
+ * health endpoint goes from a 1 ms p50 to 156 ms for the whole ~250 ms an
+ * index read takes, i.e. an index read stalls whatever else that instance is
+ * serving. Liveness therefore never pays for an index read; only a lane that
+ * does not answer the cheap probe falls back to `probeLane`.
+ *
+ * @param {number} port Lane port.
+ * @param {number} [timeoutMs] Probe timeout.
+ * @returns {Promise<{ok: boolean, status: number, ms: number, error?: string}>} Probe result.
+ */
+export async function probeHealth(port, timeoutMs = 2000) {
+  const started = Date.now()
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/__bili/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    // 读掉响应体，否则 undici 会把连接挂住直到 GC。
+    await res.arrayBuffer().catch(() => {})
+    return { ok: res.status < 500, status: res.status, ms: Date.now() - started }
+  } catch (error) {
+    return { ok: false, status: 0, ms: Date.now() - started, error: String(error) }
+  }
+}
+
 function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
+}
+
+/**
+ * How long an instance that is merely busy is given to answer before it may be
+ * treated as wedged.
+ *
+ * bili answers `/__bili/sessions` from synchronous storage work on its own event
+ * loop, and a lane folding a multi-megabyte conversation regularly needs seconds
+ * (`slow-ingest: took=3685ms`). Killing it after a couple of 2 s misses takes
+ * down the one process that holds that conversation's fold state — and the router
+ * then refuses the connection, which is how a conversation ends up with a second
+ * copy of itself on another instance.
+ */
+const PATIENCE_PROBE_TIMEOUT_MS = 5_000
+/** How many patient probes are tried before a live instance counts as wedged. */
+const PATIENCE_PROBE_ATTEMPTS = 3
+
+/**
+ * 耐心探测一条 lane：**先打便宜端点，只有它不应答才退到索引读**。
+ *
+ * 与池的 `laneHealth` 同一口径：`/__bili/health` 从内存回答（实测 15ms；默认实例上索引读
+ * 要 ~350ms，而且会卡住实例自己的事件循环），所以存活判定不该为一次索引读买单。索引读只在
+ * 便宜探针失败时才付——它花的时间长，但能区分「忙到连 health 都答不上来」与「真的死了」，
+ * 而这两种的处置完全不同（前者继续沿用，后者才重起）。
+ *
+ * @param {number} port Lane port.
+ * @returns {Promise<{ok: boolean, status: number, ms: number, error?: string}>} Probe result.
+ */
+async function probePatiently(port) {
+  for (let attempt = 1; attempt <= PATIENCE_PROBE_ATTEMPTS; attempt += 1) {
+    const cheap = await probeHealth(port, PATIENCE_PROBE_TIMEOUT_MS)
+    if (cheap.ok) return cheap
+    if (attempt < PATIENCE_PROBE_ATTEMPTS) await sleep(1000)
+  }
+  return probeLane(port, PATIENCE_PROBE_TIMEOUT_MS)
+}
+
+/**
+ * 一条「进程活着、端口还没开」的 lane 还算不算「启动中」。
+ *
+ * 真机 lane-3 的 `index.db-wal` 有 106 MB（其它 lane 只有 26–41 MB），启动期的 WAL 恢复
+ * 满 CPU 跑十几分钟。90 秒的启动超时对它不够，而「超时 = 失败」会让上层再 spawn 一个去
+ * 抢同一个库、或让保活把它当楔死杀掉 —— 于是它每次都从头恢复，永远起不来。
+ *
+ * 所以：进程活着 + 端口未开 + 距 `startedAt` 还在宽限期内 ⇒ 按「启动中」处理，
+ * 既不杀也不重 spawn，只继续观察。超出宽限期才按「记录已失效」处理（仍然不杀，
+ * 因为 Windows 会把 pid 号发给别的进程）。
+ */
+const STARTING_GRACE_MS = 20 * 60_000
+
+/**
+ * @param {{startedAt?: string|null}} known pool.json 里的 lane 记录
+ * @returns {boolean} 还在启动宽限期内则为 true
+ */
+function withinStartingGrace(known) {
+  const raw = known?.startedAt
+  if (typeof raw !== 'string' || raw === '') return false
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return false
+  const age = Date.now() - at
+  return age >= -60_000 && age < STARTING_GRACE_MS
+}
+
+/**
+ * 读某个进程的累计 CPU 时间（秒）。拿不到时返回 null。
+ *
+ * Node 没有跨平台的「别的进程 CPU」接口，只能走系统命令：Windows 上起一个 PowerShell
+ * 约 100–300ms，所以**只在准备判它楔死这种低频时刻**调用，不要放进每个健康间隔。
+ *
+ * @param {number} pid 进程 id
+ * @returns {number|null} 累计 CPU 秒；读不到为 null
+ */
+export function processCpuSeconds(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).CPU`],
+        { encoding: 'utf8', timeout: 5000, windowsHide: true },
+      )
+      const value = Number.parseFloat(String(out).trim())
+      return Number.isFinite(value) ? value : null
+    }
+    // Linux：/proc/<pid>/stat 的第 14/15 个字段是 utime/stime（clock ticks）。
+    // 第 2 个字段（comm）可能带空格与括号，所以从最后一个 ')' 之后开始切。
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const tail = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    const ticks = Number(tail[11]) + Number(tail[12])
+    return Number.isFinite(ticks) ? ticks / 100 : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 进程是不是「在忙」：两次采样之间 CPU 时间明显在涨，就说明它在干活（启动期的 WAL 恢复、
+ * 重建索引），端口不应答是正常的，不是楔死。
+ *
+ * @param {number} pid 进程 id
+ * @param {number} [intervalMs] 两次采样的间隔
+ * @returns {Promise<boolean>} 在忙则为 true；读不到 CPU 时按「不忙」处理（保持老口径）
+ */
+export async function isProcessBusy(pid, intervalMs = 1500) {
+  const first = processCpuSeconds(pid)
+  if (first === null) return false
+  await new Promise((done) => { setTimeout(done, intervalMs) })
+  const second = processCpuSeconds(pid)
+  if (second === null) return false
+  // 采样间隔里用掉四分之一以上的单核时间，就算「在忙」
+  return second - first > (intervalMs / 1000) * 0.25
 }
 
 /**
@@ -205,6 +345,24 @@ export function createLaneSupervisor(options) {
   }
 
   /**
+   * Replace (or append) one lane's record without touching the others.
+   *
+   * Reviving a single lane must not rewrite the whole plan: the other lanes are
+   * still serving and their pids are the only handle the stop path has.
+   *
+   * @param {object} entry Lane record to store.
+   * @returns {void}
+   */
+  const saveLaneEntry = (entry) => {
+    const state = readState()
+    const lanes = Array.isArray(state.lanes) ? [...state.lanes] : []
+    const at = lanes.findIndex((row) => row?.name === entry.name)
+    if (at >= 0) lanes[at] = entry
+    else lanes.push(entry)
+    writeState(lanes)
+  }
+
+  /**
    * Spawn one lane and wait until it answers.
    * @param {{name: string, port: number}} lane Lane to start.
    * @returns {Promise<{ok: boolean, pid: number, probe?: object, error?: string}>} Outcome.
@@ -233,7 +391,19 @@ export function createLaneSupervisor(options) {
       if (probe.ok) return { ok: true, pid: child.pid, probe }
       await sleep(400)
     }
-    return { ok: false, pid: child.pid, error: `no /status within ${startTimeoutMs}ms` }
+    // ⚠️ 超时**不等于**失败：进程还活着就说明它还在启动。真机 lane-3 的 106 MB WAL 恢复
+    // 满 CPU 跑十几分钟，90 秒根本不够。把它记成 failed 会让上层再 spawn 一个去抢同一个库
+    // 与端口，或让保活把它当楔死杀掉 —— 那正是这条 lane 永远起不来的根因。
+    if (isAlive(child.pid)) {
+      return {
+        ok: true,
+        starting: true,
+        pid: child.pid,
+        probe: { ok: false, status: 0, ms: 0 },
+        error: `no /status within ${startTimeoutMs}ms（进程仍在运行，按启动中处理）`,
+      }
+    }
+    return { ok: false, pid: child.pid, error: `no /status within ${startTimeoutMs}ms（进程已退出）` }
   }
 
   /**
@@ -253,28 +423,31 @@ export function createLaneSupervisor(options) {
     for (const lane of plan) {
       const known = state.lanes.find((entry) => entry.name === lane.name)
       if (known && known.port === lane.port && isAlive(known.pid)) {
-        // 探测要重试：一个刚起来或正在压大库的实例完全可能几秒不回 /status（真机见过 13s），
-        // 一次超时就判它「楔死」并杀掉，等于在用户正用它的时候换掉进程。
-        let probe = await probeLane(lane.port)
-        for (let attempt = 0; attempt < 2 && !probe.ok; attempt += 1) {
-          await sleep(1000)
-          probe = await probeLane(lane.port)
-        }
+        // 探测要有耐心：一个刚起来或正在压大库的实例完全可能好几秒不回 /status
+        // （真机见过 13s，折叠大会话时一次 ingest 就能卡 3.6s）。按两次 2s 超时就判它
+        // 「楔死」并杀掉，等于在用户正用它的时候换掉进程——而它一重启，路由就会拒连。
+        const probe = await probePatiently(lane.port)
         if (probe.ok) {
           kept.set(lane.name, { ...known, action: 'kept', probe })
           continue
         }
         if (await portOpen(lane.port)) {
-          // 端口有人听但连续三次都不应答：这条 lane 确实楔死了。
+          // 端口有人听但耐心探完仍不应答：这条 lane 确实楔死了。
           try {
             process.kill(known.pid)
           } catch {
             /* lane exited between the liveness check and the kill */
           }
           await sleep(400)
+        } else if (withinStartingGrace(known)) {
+          // 进程还活着、端口还没开：它多半正在做启动期的重活（大 WAL 恢复会满 CPU 跑十几分钟）。
+          // **绝不能**再 spawn 一个去抢同一个库与端口 —— 两个进程抢一个 index.db 只会两败俱伤。
+          log(`${lane.name}: pid ${known.pid} 仍在运行、端口尚未打开，按启动中处理（不再拉起第二个）`)
+          kept.set(lane.name, { ...known, action: 'starting', probe: { ok: false, status: 0, ms: 0 } })
+          continue
         } else {
           // Port free → the recorded pid was recycled by an unrelated process; never kill it.
-          log(`${lane.name}: 记录的 pid ${known.pid} 仍在但端口空闲，按已失效处理（不杀进程）`)
+          log(`${lane.name}: 记录的 pid ${known.pid} 仍在但端口空闲且已过启动宽限，按已失效处理（不杀进程）`)
         }
       }
       pending.push(lane)
@@ -293,7 +466,7 @@ export function createLaneSupervisor(options) {
         dir: laneDir(lane.name),
         pid: outcome.pid,
         startedAt: new Date().toISOString(),
-        action: outcome.ok ? 'started' : 'failed',
+        action: outcome.starting === true ? 'starting' : outcome.ok ? 'started' : 'failed',
         probe: outcome.probe,
         error: outcome.error,
       }
@@ -314,6 +487,85 @@ export function createLaneSupervisor(options) {
       error: entry.error,
     })))
     return results
+  }
+
+  /**
+   * Bring one lane back after it stopped answering — the supervisor's repair path.
+   *
+   * `ensureLanes` only runs when the pool is (re)built, so a lane whose process
+   * dies afterwards stays dead for as long as the host lives: the health tick
+   * merely drops it from the published set, and the router quietly keeps sending
+   * everything to the default instance. This is the missing half — one lane at a
+   * time, reusing the exact safety rules of the full pass.
+   *
+   * ## Why liveness is judged by the port, not the recorded pid
+   *
+   * Windows recycles pids within minutes. A lane that died hours ago leaves a pid
+   * behind that now belongs to some unrelated process, so `isAlive` says "alive"
+   * while nothing listens on the lane port at all — the exact shape this machine
+   * showed (`pool.json` pid 21772 was alive, port 18800 was ECONNREFUSED). The
+   * port therefore decides, and the pid is only used to *kill* a wedged listener
+   * that the pool actually recorded (never an unrelated process: a free port means
+   * the pid was recycled, so it is left alone).
+   *
+   * @param {{name: string, port: number}} lane Lane to repair.
+   * @returns {Promise<object>} Fresh lane record (also written to pool.json).
+   */
+  const ensureLane = async (lane) => {
+    const state = readState()
+    const known = state.lanes.find((entry) => entry?.name === lane.name)
+    const probe = await probePatiently(lane.port)
+    if (probe.ok) {
+      // 端口应声就说明在服务：pid 记录可能是 recycled 的，不能凭 isAlive 反推。
+      const entry = {
+        name: lane.name,
+        port: lane.port,
+        dir: laneDir(lane.name),
+        pid: known?.pid ?? null,
+        startedAt: known?.startedAt ?? new Date().toISOString(),
+        action: 'kept',
+        probe,
+      }
+      saveLaneEntry(entry)
+      log(`${lane.name} port=${lane.port} pid=${entry.pid} kept（端口应答，按在服务处理）`)
+      return entry
+    }
+    if (known && known.port === lane.port && isAlive(known.pid)) {
+      if (await portOpen(lane.port)) {
+        // 有人听着但耐心探完仍不应答：这条 lane 确实楔死了，杀掉重起。
+        try {
+          process.kill(known.pid)
+        } catch {
+          /* lane exited between the liveness check and the kill */
+        }
+        await sleep(400)
+      } else if (withinStartingGrace(known)) {
+        // 进程还活着、端口还没开：它多半正在做启动期的重活（大 WAL 恢复）。
+        // **绝不能**再 spawn 一个去抢同一个库与端口 —— 真机 lane-3 就是被这条路径反复
+        // 重启，每次都从头恢复 106 MB WAL，永远起不来。
+        log(`${lane.name}（端口 ${lane.port}）pid ${known.pid} 仍在运行、端口尚未打开，按启动中处理（不再拉起第二个）`)
+        const entry = { ...known, action: 'starting', probe: { ok: false, status: 0, ms: 0 } }
+        saveLaneEntry(entry)
+        return entry
+      } else {
+        // Port free → the recorded pid was recycled by an unrelated process; never kill it.
+        log(`${lane.name}: 记录的 pid ${known.pid} 仍在但端口空闲且已过启动宽限，按已失效处理（不杀进程）`)
+      }
+    }
+    const outcome = await startLane(lane)
+    const entry = {
+      name: lane.name,
+      port: lane.port,
+      dir: laneDir(lane.name),
+      pid: outcome.pid,
+      startedAt: new Date().toISOString(),
+      action: outcome.starting === true ? 'starting' : outcome.ok ? 'started' : 'failed',
+      probe: outcome.probe,
+      error: outcome.error,
+    }
+    saveLaneEntry(entry)
+    log(`${lane.name} port=${lane.port} pid=${outcome.pid} ${entry.action}${outcome.error ? ` (${outcome.error})` : ''}`)
+    return entry
   }
 
   /**
@@ -435,5 +687,5 @@ export function createLaneSupervisor(options) {
     return stopped
   }
 
-  return { stateDir, laneDir, pageCacheKib, ensureLanes, ensureHome, status, stopAll, readState, writeState }
+  return { stateDir, laneDir, pageCacheKib, ensureLanes, ensureLane, ensureHome, status, stopAll, readState, writeState }
 }

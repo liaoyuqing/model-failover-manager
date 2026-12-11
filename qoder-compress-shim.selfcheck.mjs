@@ -475,6 +475,47 @@ await check('B4 applyCompressedBody 对不合法正文返回 null（调用方退
   assert.equal(applyCompressedBody({ history: [] }, { messages: [{ role: 'system', content: 'x' }] }), null, '只剩 system 应拒绝')
 })
 
+await check('B5 bili 对请求的其它改写必须听它的（工具清空 / 输出预算 / reasoning_effort）', async () => {
+  const { applyCompressedBody } = await import(pathToFileURL(SHIM).href)
+  const ask = {
+    modelKey: 'dfmodel', systemText: 'SYS', history: [{ role: 'user', content: 'a' }],
+    tools: [{ type: 'function', function: { name: 'x' } }], business: { type: 'agent' },
+    maxTokens: 4096, reasoningEffort: 'low',
+  }
+  const base = { messages: [{ role: 'user', content: 'c' }] }
+
+  // 1) bili 把工具清空（这轮不给工具）：不能再把原工具表发回去
+  const emptied = applyCompressedBody(ask, { ...base, tools: [] })
+  assert.equal('tools' in emptied, false, 'bili 清空工具时必须删掉，而不是发原表')
+
+  // 2) body 里根本没有 tools 键：bili 没碰，保持原 ask
+  const untouched = applyCompressedBody(ask, { ...base })
+  assert.equal(untouched.tools[0].function.name, 'x', 'bili 没给 tools 时保持原表')
+
+  // 3) 输出预算：max_completion_tokens 优先；0 / 负数不采信（那会把请求写坏）
+  const clamped = applyCompressedBody(ask, { ...base, max_tokens: 4096, max_completion_tokens: 25294 })
+  assert.equal(clamped.maxTokens, 25294, '两者都在时以 max_completion_tokens 为准')
+  const zero = applyCompressedBody(ask, { ...base, max_tokens: 0 })
+  assert.equal(zero.maxTokens, 4096, '0 不采信')
+
+  // 4) reasoning_effort：上行带过去了，回来要听 bili 的；没给就保持原值
+  assert.equal(applyCompressedBody(ask, { ...base, reasoning_effort: 'high' }).reasoningEffort, 'high')
+  assert.equal(applyCompressedBody(ask, { ...base }).reasoningEffort, 'low')
+})
+
+await check('B6 真实 wasm：ask 没有 tools 字段也能正常加密（删掉而不是发空数组）', async () => {
+  const { QoderEncryptedInfer } = await import(pathToFileURL(HUB_WASM).href)
+  const opts = { user: { uid: 'u', securityOauthToken: 't' }, machineId: 'm', metadata: { a: 1 }, host: 'https://qoder.com/x' }
+  const c = await QoderEncryptedInfer.create(opts)
+  try {
+    const ask = { modelKey: 'dfmodel', userText: 'hi', history: [{ role: 'user', content: 'a' }], business: { type: 'agent' } }
+    const request = c.prepareInfer(ask)
+    assert.ok(request !== null && request !== undefined, '没有 tools 字段也应能产出请求')
+  } finally {
+    c.dispose()
+  }
+})
+
 // ── 汇总 ────────────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通过')

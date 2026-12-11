@@ -1039,24 +1039,44 @@ window.__ModuleLoader__.load({
       var bare = {}
       ;(failedList || []).forEach(function (f) {
         var prov = String(f.provider == null ? '' : f.provider)
-        exact[prov + '/' + f.model] = f
+        // model 段按归一化建索引（与 Host 的 route-key.mjs 同一套）：`DeepSeek-V4.1-Flash`
+        // 与 `deepseek-v4.1-flash` 是同一个模型，逐字建索引会让界面把同一次失败显示成
+        // 「这个模型正常」——因为界面上显示的写法与失败记录里存的不一样。
+        var mkey = normalizeModelKey(f.model)
+        exact[prov + '/' + mkey] = f
         // Host 的 key 才是记账时的路由身份，provider 只是同一段身份的拆写；
         // 两者都收，历史记录（写成裸名）也能被精确命中。
         if (typeof f.key === 'string' && f.key !== '') exact[f.key] = f
-        var bk = bareProviderOf(prov) + '/' + f.model
+        var bk = bareProviderOf(prov) + '/' + mkey
         if (bare[bk] === undefined) bare[bk] = []
         bare[bk].push(f)
       })
       /** 精确命中优先；只有裸名查询才回落到同名路由（带前缀的查询已指名某一条）。 */
       function lookup(provider, model) {
         var prov = String(provider == null ? '' : provider)
-        var hit = exact[prov + '/' + model]
+        var hit = exact[prov + '/' + normalizeModelKey(model)]
         if (hit !== undefined) return hit
         if (providerPrefixOf(prov) !== '') return null
-        var list = bare[bareProviderOf(prov) + '/' + model]
+        var list = bare[bareProviderOf(prov) + '/' + normalizeModelKey(model)]
         return list !== undefined && list.length > 0 ? list[0] : null
       }
       return lookup
+    }
+
+    /**
+     * 模型名的书写归一化：转小写并去掉所有非字母数字字符。
+     *
+     * 与 Host 的 route-key.mjs 的 normalizeModel 同一套规则——两边必须一致，
+     * 否则 Host 认为「同一个模型」的两条记录，在界面上会显示成两个不同的模型。
+     *
+     * 只抹平**书写差异**（大小写、点/连字符/下划线），不抹平**模型差异**：
+     * `deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017` 归一化后仍然不同。
+     *
+     * @param {unknown} model - 模型 id（任意写法）。
+     * @returns {string} 归一化后的模型名。
+     */
+    function normalizeModelKey(model) {
+      return String(model == null ? '' : model).trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
     }
 
     function providerSame(a, b) {
@@ -1395,6 +1415,8 @@ window.__ModuleLoader__.load({
       // gateTarget 的形状：{ groupId, draft }——draft 是这条模型条目的最新副本，
       // 每次提交就地更新，弹窗与行内摘要都读它（不要再存整份 group 快照）。
       var openFailPair = React.useState({}); var openFailures = openFailPair[0]; var setOpenFailures = openFailPair[1]
+      // 自愈探测是否在跑（点了「立即探测并放行」之后到结果回来之前）
+      var selfHealPair = React.useState(false); var selfHealBusy = selfHealPair[0]; var setSelfHealBusy = selfHealPair[1]
       var addPair = React.useState(null); var addMenu = addPair[0]; var setAddMenu = addPair[1]
       var catPair = React.useState(catalogCache); var catalog = catPair[0]; var setCatalog = catPair[1]
       // 子代理会话：有效分组与当前模型由 Host 算出（继承父会话），本地拿不到
@@ -1823,7 +1845,14 @@ window.__ModuleLoader__.load({
       var currentGroup = current ? groups.find(function (g) { return g.id === current.provider }) : undefined
       var currentModel = currentGroup ? currentGroup.models.find(function (m) { return m.id === current.model }) : undefined
 
-      var failedList = (status && status.failed) || []
+      // 「失败模型」页签只列**当前确实还在挡住**的记录：失败记录带一个到期时刻
+      // （软有效期），过期的已经自动回到候选，不该继续占着这个列表让人以为它还坏着。
+      //
+      // live 字段是 Host 算好的（见 host.mjs 的 isFailureRecordLive）；旧版 Host 没给
+      // 这个字段时，一律当作还活着（保持旧行为）。
+      var failedList = ((status && status.failed) || []).filter(function (f) {
+        return f.live !== false
+      })
       var lookupFailed = failedIndexOf(failedList)
       var routeGroups = (status && status.groups) || []
       var boundGroup = binding ? routeGroups.find(function (g) { return g.id === binding }) : undefined
@@ -2740,9 +2769,29 @@ window.__ModuleLoader__.load({
                           : '禁用：在所有分组里都不再参与路由（持久，不像失败那样每天自动恢复）',
                         onClick: function (ev) {
                           ev.stopPropagation()
+                          // Host 只改**这一条路由**（严格身份匹配）。裸名条目若同时对上
+                          // 多条同名路由，Host 会回 409 并列出候选而不是默默全改——
+                          // 那种情况下必须把话说清楚，否则用户点了按钮看到没反应，
+                          // 只会以为是坏了（旧版正是「一次点击连带关掉几条」的现场）。
                           apiSend(API + '/groups/model-disabled', 'POST', {
                             provider: m.provider, model: m.model, disabled: !off,
-                          }).then(refreshStatus)
+                          }).then(function (res) {
+                            if (res && res.ok) {
+                              if (res.groups > 1) {
+                                setGroupNotice({ ok: true, text: '已' + (off ? '启用' : '禁用') + ' ' + (res.targets || []).map(function (t) { return t.provider }).join('、') })
+                              }
+                              return refreshStatus()
+                            }
+                            var cands = (res && res.candidates) || []
+                            var heads = cands.map(function (c) { return c.provider }).join('、')
+                            setGroupNotice({
+                              ok: false,
+                              text: (res && res.error ? res.error : '操作失败')
+                                + (heads ? '。点「' + (off ? '启用' : '禁用') + '」时请带上具体的提供商：' + heads : '')
+                                + '（这几条路由连着不同的账号池，不能按同一个名字一起改）',
+                            })
+                            return refreshStatus()
+                          })
                         },
                       }, off ? '启用' : '禁用'),
                       // 移出分组：与「禁用」区分开——那个留条目，这个删条目
@@ -4118,12 +4167,30 @@ window.__ModuleLoader__.load({
               title: '错误码',
             }, String(t.code)))
         })
+        var selfHeal = (status && status.selfHeal) || null
         return e('div', { style: S.pane },
           back,
           tempRows.length > 0 && e('div', { style: { marginBottom: '10px' } },
             e('div', { style: S.hint }, '上游限流退避（限流闸门、账号池说「可用账号均在限流中」等）：这类失败自带到期时刻，到时间自动恢复并重新参与路由，不计入当日失败，也不需要手动恢复。'),
             tempRows),
-          e('div', { style: S.hint }, '当日（按北京时间）彻底失败（所有重试耗尽）的模型不会参与路由；' + dayBoundaryText(status) + '，或点「恢复」立即重新启用。下面记录最近一次失败的原因（重启后保留，仅当日可见）。'),
+          e('div', { style: S.hint }, '当日（按北京时间）彻底失败（所有重试耗尽）的模型不会参与路由；' + dayBoundaryText(status) + '，或点「恢复」立即重新启用。'),
+          // 自愈说明：失败记录不是「只能等日界」。插件会每隔一会儿发一次最小探测
+          // 请求，探通了就自动放行——上游早就恢复、额度早就回来的模型不必再等一天。
+          selfHeal && e('div', { style: { margin: '0 0 10px' } },
+            e('div', { style: S.hint },
+              '自动自愈已开启：每隔约 '
+              + Math.round((selfHeal.minIntervalMs || 120000) / 1000)
+              + ' 秒探测一个失败模型，探测通过就立即放行（不限于用户手动点「恢复」）。'),
+            e('button', {
+              style: Object.assign({}, S.btn, { marginTop: '6px' }),
+              onClick: function () {
+                setSelfHealBusy(true)
+                apiSend(API + '/failed/self-heal', 'POST', {}).then(function (r) {
+                  setSelfHealBusy(false)
+                  if (r && r.ok) refreshStatus()
+                }).catch(function () { setSelfHealBusy(false) })
+              },
+            }, selfHealBusy ? '探测中…' : '立即探测并放行')),
           // 重置时刻就在这里改：用户看到失败列表想到的第一件事就是「什么时候能恢复」，
           // 让他跑到设置页去改会多一次往返。与设置页共用同一条设置（settings.failResetAt）。
           e('div', { style: { margin: '2px 0 10px' } },

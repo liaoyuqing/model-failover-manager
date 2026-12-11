@@ -80,6 +80,41 @@ const REBIND_INTERVAL_MS = 10000
 const STOP_GRACE_MS = 2000
 
 /**
+ * 端口候选：首选配置端口，被占时往后试几个。
+ *
+ * ## 为什么需要候选
+ *
+ * 端口被占是**常态**，不是异常：热重载时旧实例还没退干净、同一台机器上跑着另一份
+ * 部署、或者上一次启动失败后端口还挂在 TIME_WAIT。原实现的做法是「listen 失败 →
+ * 抛出去 → 整个 shim 死掉」，而这个 shim 的承诺是「装不上只告警、TRAE 照常直发」。
+ *
+ * 照常直发意味着**上下文完全不压缩**：bili 一旦生效就会关掉宿主的 compaction-basic，
+ * 于是历史只涨不降，实测把 TRAE 的输入推到 1,026,719 token（该模型窗口 200K），
+ * 上游随后持续报 `code=4026`（上下文超限）。这比「换个端口继续压缩」坏得多。
+ *
+ * 所以端口被占时**换端口继续**，而不是放弃。候选端口与主端口同段（47011 起的
+ * 连号），避免撞上别的插件占用的段（qoder 47001、doubao 47031）。
+ */
+const PORT_FALLBACKS = 4
+
+/**
+ * 端口候选序列：首选 port，然后 port+1、port+2…
+ *
+ * @param {number} port 首选端口。
+ * @returns {number[]} 候选端口（去重）。
+ */
+export function portCandidates(port) {
+  const first = Number.isInteger(port) && port > 0 && port < 65536 ? port : 47011
+  const out = [first]
+  for (let i = 1; i < PORT_FALLBACKS; i++) {
+    const next = first + i
+    if (next >= 65536) break
+    out.push(next)
+  }
+  return out
+}
+
+/**
  * 正文超过这个字节数时，才去探「压缩腿是否在流里报错」。
  *
  * bili 的前置压缩在正文小时不会失败（实测 1 MB 以内正常压缩），探流只是白白
@@ -1555,7 +1590,15 @@ export async function startTraeCompressShim(options) {
     warn('[model-failover] trae 压缩 shim 未接管任何 adapter：' + first.notes.join('; ') + '；会继续重试')
   }
 
-  /** 对账定时器：跨热替换共用一份，只换回调，避免层层叠加。 */
+  /**
+   * 对账定时器：跨热替换共用一份，只换回调，避免层层叠加。
+   *
+   * 它同时是「listen 失败后的重试入口」：端口全被占时本实例没有监听，但定时器仍在，
+   * 下一轮会再扫一遍注册表、再试一次监听。所以**这个定时器不能因为 listen 失败
+   * 而被清掉**——原实现在 listen 失败的分支里调 stop()，stop() 会 clearInterval，
+   * 于是「会继续重试」成了一句空话：TRAE 永远接不上压缩，上下文无限膨胀
+   * （实测输入冲到 1,026,719 token，上游持续报 code=4026）。
+   */
   const rebindState = previous !== undefined && previous.rebindState !== undefined ? previous.rebindState : { timer: null }
   if (rebindState.timer === null && typeof setInterval === 'function') {
     rebindState.timer = setInterval(() => {
@@ -1568,9 +1611,19 @@ export async function startTraeCompressShim(options) {
       try { slot.rebind() } catch (err) {
         slot.stats.lastError = '对账失败：' + describeError(err)
       }
+      // 监听还没成功（端口被占）就再试一次：首启时端口被占是常态，而压缩永久失效
+      // 的代价是上下文无限膨胀（实测 1,026,719 token）。
+      if (slot.listening !== true && typeof slot.retryListen === 'function') {
+        try { slot.retryListen() } catch (err) {
+          slot.stats.lastError = '重试监听失败：' + describeError(err)
+        }
+      }
     }, REBIND_INTERVAL_MS)
     if (typeof rebindState.timer.unref === 'function') rebindState.timer.unref()
   }
+  // 「端口全被占」时的重试入口：定时器每轮除了对账注册表，还会再试一次监听。
+  // 没有这一条，首启时端口被占就永远起不来（压缩永久失效 → 上下文无限膨胀）。
+  rebindState.retryListen = rebindState.retryListen ?? null
 
   if (previous !== undefined && previous.port === port && previous.server !== undefined) {
     previous.impl = impl
@@ -1583,11 +1636,31 @@ export async function startTraeCompressShim(options) {
   }
   if (previous !== undefined && typeof previous.stop === 'function') await previous.stop()
 
-  const server = http.createServer((req, res) => {
+  /**
+   * 本实例真正监听的端口。
+   *
+   * 与首选端口可能不同：首选被占时会往后试（见 portCandidates）。impl 里的 origin
+   * 是按首选端口算的，所以换端口后**必须重建 impl**——否则 adapter 会把请求发到
+   * 那个没人在听的端口上（表现为连接被拒，而不是「没有压缩」）。
+   */
+  let boundPort = port
+  /** 当前生效的 impl：换端口后指向重建的那份。 */
+  let activeImpl = impl
+  /** 真正在监听的 server（换端口时是另一个实例）。 */
+  let boundServer = null
+  /** 最近一次监听失败的原因（写进 /status）。 */
+  let listenError = null
+  /** 是否已经在监听（false 时定时器会继续尝试）。 */
+  let listening = false
+
+  /** 造一个 server：请求处理始终走**当前生效的** impl。 */
+  const makeServerFor = () => http.createServer((req, res) => {
     const slot = globalThis[STATE_KEY]
-    const current = slot === undefined || slot.impl === undefined ? impl : slot.impl
+    const current = slot === undefined || slot.impl === undefined ? activeImpl : slot.impl
     current.handle(req, res)
   })
+
+  const server = makeServerFor()
 
   let stopped = false
   /** 退场：还原 fetchImpl、停定时器、停监听、清状态槽。幂等。 */
@@ -1616,12 +1689,14 @@ export async function startTraeCompressShim(options) {
       if (slot !== undefined && slot.stop === stop) delete globalThis[STATE_KEY]
     } catch { /* 同上 */ }
     await new Promise((resolve) => {
+      // 关的是**真正在监听**的那个：换过端口时它不是首选端口那个实例。
+      const target = boundServer ?? server
       const timer = setTimeout(() => {
-        try { server.closeAllConnections?.() } catch { /* 老 Node 没有这个方法 */ }
+        try { target.closeAllConnections?.() } catch { /* 老 Node 没有这个方法 */ }
         resolve()
       }, STOP_GRACE_MS)
       try {
-        server.close(() => { clearTimeout(timer); resolve() })
+        target.close(() => { clearTimeout(timer); resolve() })
       } catch {
         clearTimeout(timer)
         resolve()
@@ -1633,22 +1708,99 @@ export async function startTraeCompressShim(options) {
   // 进程。端口被占（旧实例还没退、或另一份部署在同一个端口上）是最常见的触发方式，
   // 而本 shim 的承诺是「装不上只告警、TRAE 照常直发」，所以这里必须折成可捕获的失败，
   // 并且把已经装上的 fetchImpl 包装还原，不留半接管的状态。
-  try {
-    await new Promise((done, fail) => {
-      const onError = (err) => { server.removeListener('listening', onListening); fail(err) }
-      const onListening = () => { server.removeListener('error', onError); done() }
-      server.once('error', onError)
-      server.once('listening', onListening)
-      server.listen(port, '127.0.0.1')
-    })
-  } catch (err) {
-    stats.lastError = '监听 127.0.0.1:' + port + ' 失败：' + describeError(err)
-    await stop()
-    throw err
+  //
+  // 但「照常直发」对 TRAE 来说是**最坏**的结局：bili 一旦生效就会关掉宿主的
+  // compaction-basic，于是 TRAE 会话完全没有压缩，历史只涨不降——实测把输入推到
+  // 1,026,719 token（该模型窗口 200K），上游随后持续报 `code=4026`。
+  // 所以端口被占时**换端口继续压缩**，而不是放弃。
+  const candidates = portCandidates(port)
+
+  /**
+   * 试着在候选端口上监听。
+   *
+   * 换端口后必须重建 impl：它的 origin 是按首选端口算的，不重建的话 adapter 会把
+   * 请求发到那个没人在听的端口上（表现为连接被拒，而不是「没有压缩」）。
+   *
+   * @returns {Promise<boolean>} 监听成功则为 true。
+   */
+  const tryListen = async () => {
+    let lastError = null
+    for (const candidate of candidates) {
+      const serverForPort = candidate === port ? server : makeServerFor()
+      try {
+        await new Promise((done, fail) => {
+          const onError = (err) => { serverForPort.removeListener('listening', onListening); fail(err) }
+          const onListening = () => { serverForPort.removeListener('error', onError); done() }
+          serverForPort.once('error', onError)
+          serverForPort.once('listening', onListening)
+          serverForPort.listen(candidate, '127.0.0.1')
+        })
+        boundPort = candidate
+        boundServer = serverForPort
+        listening = true
+        if (candidate !== port) {
+          activeImpl = createImpl({ port: candidate, stats, pending: impl.pending })
+          stats.port = candidate
+          info('[model-failover] trae 压缩 shim 首选端口 127.0.0.1:' + port + ' 被占用，改用 127.0.0.1:' + candidate)
+        }
+        return true
+      } catch (err) {
+        lastError = err
+        try { serverForPort.close() } catch { /* 没监上就没什么可关的 */ }
+        if (candidate === port) {
+          warn('[model-failover] trae 压缩 shim 监听 127.0.0.1:' + candidate + ' 失败：' + describeError(err) + '；改用备用端口')
+        }
+      }
+    }
+    listenError = lastError
+    return false
+  }
+
+  const listening0 = await tryListen()
+  if (!listening0) {
+    stats.lastError = '监听 127.0.0.1:' + port + ' 失败：' + describeError(listenError)
+    // 注意：**不要**在这里调 stop()——它会清掉对账定时器，而定时器正是「稍后再试一次」
+    // 的依托。定时器已经启动（在 listen 之前），停掉它等于把「会继续重试」变成空话。
+    //
+    // 这里只还原包装，并把状态槽立起来：槽里有 rebind 与 retryListen，定时器下一轮
+    // 就会再扫一遍注册表（TRAE adapter 这时通常已经注册好）、再试一次监听。
+    for (const item of collectAdapters(ctx).adapters) {
+      const original = wrapped.get(item.adapter)
+      if (typeof original !== 'function') continue
+      if (item.adapter.fetchImpl?.__mfTraeShimPortal === true) item.adapter.fetchImpl = original
+      try { wrapped.delete(item.adapter) } catch { /* 同上 */ }
+    }
+    stats.targets = []
+    // 状态槽照立：定时器靠它找 rebind。没有它，下一轮会以为「槽没了」而把定时器
+    // 一起清掉——那正是原来的死结。
+    globalThis[STATE_KEY] = {
+      port: boundPort, stats, impl: activeImpl, rebind, wrapped, rebindState,
+      server: boundServer, stop, listening: false,
+      // 端口稍后会空出来（旧实例退了），这一条负责把它接上。
+      retryListen: async () => {
+        if (stopped || listening) return
+        const ok = await tryListen()
+        if (!ok) return
+        const slot = globalThis[STATE_KEY]
+        if (slot !== undefined) {
+          slot.listening = true
+          slot.port = boundPort
+          slot.impl = activeImpl
+          slot.server = boundServer
+        }
+        // 端口通了之后立刻接管一次：注册表里的 adapter 这时通常已经在了。
+        try { rebind() } catch (err) {
+          stats.lastError = '重试监听后对账失败：' + describeError(err)
+        }
+        info('[model-failover] trae 压缩 shim 已在 127.0.0.1:' + boundPort + ' 恢复监听，接管 ' + wrappedCount() + ' 条路由')
+      },
+    }
+    throw listenError
   }
   // 监听之后的运行时错误同样不能让进程崩：记进 /status，让每个请求各自失败。
-  server.on('error', (err) => { stats.lastError = '监听期间错误：' + describeError(err) })
-  globalThis[STATE_KEY] = { port, stats, impl, rebind, wrapped, rebindState, server, stop }
-  info('[model-failover] trae 压缩 shim 已监听 127.0.0.1:' + port + '（SOLO 请求经 bili 压缩后还原发往上游；接管 ' + wrappedCount() + ' 条路由）')
-  return { status: () => ({ ...stats, port, pendingCount: impl.pending.size }), stop }
+  // 挂在**真正在监听**的那个上（换过端口时不是首选端口那个）。
+  ;(boundServer ?? server).on('error', (err) => { stats.lastError = '监听期间错误：' + describeError(err) })
+  globalThis[STATE_KEY] = { port: boundPort, stats, impl: activeImpl, rebind, wrapped, rebindState, server: boundServer, stop, listening: true }
+  info('[model-failover] trae 压缩 shim 已监听 127.0.0.1:' + boundPort + '（SOLO 请求经 bili 压缩后还原发往上游；接管 ' + wrappedCount() + ' 条路由）')
+  return { status: () => ({ ...stats, port: boundPort, pendingCount: activeImpl.pending.size }), stop }
 }

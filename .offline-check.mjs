@@ -4290,10 +4290,14 @@ ok('㊸ 自检用的临时分组已清掉',
 
   // ── 分组里失败模型的压暗：失败表按裸渠道名记账，分组条目按注册表 id 存，
   // 两者必须归一成同一个键才对得上；否则分组里失败的模型会照常高亮（本次修复）。
+  //
+  // model 段现在是**归一化**的（见 route-key.mjs）：`DeepSeek-V4.1-Flash` 与
+  // `deepseek-v4.1-flash` 是同一个模型，逐字拼原文会认不出同一次失败。
   ok('㊹ 失败表查找按路由身份精确优先、裸名兜底（不残留 keyOf 拼原文）',
     clientText.includes('function failKeyOf(provider, model)')
     && clientText.includes('function failedIndexOf(failedList)')
-    && clientText.includes('var hit = exact[prov + \'/\' + model]')
+    && clientText.includes("var hit = exact[prov + '/' + normalizeModelKey(model)]")
+    && clientText.includes('function normalizeModelKey(model)')
     && !/failedMap\[/.test(clientText)
     && !/failedDetail\[keyOf\(/.test(clientText))
   ok('㊹ 分组页签认 Host 下发的 failed 标记（条目写裸名时按裸名兜底，不能漏）',
@@ -5043,6 +5047,9 @@ ok('㊸ 自检用的临时分组已清掉',
     prefixesDecl[0],
     extractFn(clientText, 'providerPrefixOf'),
     extractFn(clientText, 'bareProviderOf'),
+    // 模型名归一化：failedIndexOf 依赖它（与 Host 的 route-key.mjs 同一套规则），
+    // 这里一并取出来求值——少取一个，㊽b 的几条断言会在运行时抛「未定义」。
+    extractFn(clientText, 'normalizeModelKey'),
     extractFn(clientText, 'failedIndexOf'),
     'return { providerPrefixOf: providerPrefixOf, bareProviderOf: bareProviderOf, failedIndexOf: failedIndexOf }',
   ].join('\n'))()

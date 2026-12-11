@@ -11,14 +11,15 @@
  * Usage: node bili-pool.selfcheck.mjs
  */
 
+import { spawn } from 'node:child_process'
 import { createServer, request as httpRequest } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { detectBiliInstall, isControlPath, isModelPath, startBiliRouter } from './bili-router.mjs'
-import { createLaneSupervisor } from './bili-lanes.mjs'
+import { createLaneSupervisor, isAlive, isProcessBusy, probeLane, processCpuSeconds } from './bili-lanes.mjs'
 
 let passed = 0
 const failures = []
@@ -47,6 +48,11 @@ const routerLog = process.env.BILI_CHECK_LOG ? (line) => process.stderr.write(` 
  *
  * `state.sessions` is what its session index reports, `state.indexStatus` lets a
  * test make the index unreadable, and `state.indexDelayMs` makes it slow.
+ * `state.faults` makes the next N model requests answer bili's `egress_identity`
+ * 400, `state.resets` collects the session ids its ledger reset endpoint was
+ * asked to clear, and `state.closeOnIndex` makes it stop listening right after
+ * answering the next session-index read (a lane that dies between the ownership
+ * scan and the actual forward).
  *
  * @param {string} label Instance label echoed in every answer.
  * @param {Array<{id: string, requests?: number}>} [sessions] Index rows.
@@ -55,7 +61,7 @@ const routerLog = process.env.BILI_CHECK_LOG ? (line) => process.stderr.write(` 
 async function startFake(label, sessions = [{ id: 'indexed-1', requests: 0 }]) {
   /** @type {Array<{method: string, path: string, headers: object, body: string}>} */
   const seen = []
-  const state = { sessions, indexStatus: 200, indexDelayMs: 0 }
+  const state = { sessions, indexStatus: 200, indexDelayMs: 0, faults: 0, resets: [], closeOnIndex: false }
   const server = createServer((req, res) => {
     /** @type {Buffer[]} */
     const chunks = []
@@ -64,6 +70,16 @@ async function startFake(label, sessions = [{ id: 'indexed-1', requests: 0 }]) {
       const body = Buffer.concat(chunks).toString('utf8')
       seen.push({ method: req.method, path: req.url, headers: req.headers, body })
       if (req.url.startsWith('/__bili/sessions')) {
+        if (state.closeOnIndex) {
+          // 模拟「扫描时还在、真正转发时已经不在了」：答完这一次索引读就关掉监听，
+          // 之后的新连接一律拒连——路由在这种形状下也不能把会话撕成两份。
+          // 回包带 `connection: close`，否则路由会复用这条连接去转发，测不到拒连。
+          state.closeOnIndex = false
+          res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+          res.end(JSON.stringify({ sessions: state.sessions }))
+          server.close()
+          return
+        }
         const answer = () => {
           if (state.indexStatus !== 200) {
             res.writeHead(state.indexStatus, { 'content-type': 'application/json' })
@@ -77,16 +93,36 @@ async function startFake(label, sessions = [{ id: 'indexed-1', requests: 0 }]) {
         else answer()
         return
       }
+      if (req.url.startsWith('/__bili/egress/reset')) {
+        let sessionId = ''
+        try { sessionId = String(JSON.parse(body)?.sessionId ?? '') } catch { /* 记空串 */ }
+        state.resets.push(sessionId)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, hadLog: true, sessionLoaded: true }))
+        return
+      }
+      if (state.faults > 0 && !req.url.startsWith('/__bili/')) {
+        state.faults -= 1
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          message: 'session-x: egress_identity — content-derived id h_new re-minted over ledger row h_old (identical content, new hash id)',
+          type: 'egress_identity',
+        }))
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ label, port: server.address().port, path: req.url, body }))
+      res.end(JSON.stringify({ label, port: boundPort, path: req.url, body }))
     })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  // 关掉监听之后 `server.address()` 会变成 null，而这条替身仍可能在已有连接上答话
+  // （见 `closeOnIndex`），所以端口在绑定时就记下来。
+  const boundPort = server.address().port
   server.on('upgrade', (req, socket) => {
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
     socket.end(`upgrade:${label}`)
   })
-  return { label, port: server.address().port, seen, state, close: () => new Promise((resolve) => server.close(resolve)) }
+  return { label, port: boundPort, seen, state, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
 /**
@@ -175,6 +211,12 @@ check('新小会话分到 lane', first.json?.label === 'laneA' || first.json?.la
 const second = await call(router.port, modelCall('s-new'))
 check('同一会话粘在同一 lane', second.json?.port === pinned, `${second.json?.port} vs ${pinned}`)
 
+// 2b) 同一条会话的另一种 id 写法（bili 的插件车道用 `session-<uuid>`、模型车道用裸 uuid）
+//     必须认成同一条：认不出就会被当成新会话，重新分配或在体积超限时被丢回默认实例，
+//     两种都会让同一条会话在两台实例上各有一份状态。
+const aliased = await call(router.port, modelCall('session-s-new'))
+check('另一种 id 写法也去同一台（不当作新会话）', aliased.json?.port === pinned, JSON.stringify(aliased.json))
+
 // 3) 工具调用只在 body 里带 conversationId、没有任何会话头：必须跟着会话走
 const tool = await call(router.port, {
   method: 'POST',
@@ -236,12 +278,13 @@ check('体积未知的会话留在默认实例', chunked.json?.label === 'home',
 const unknownPath = await call(router.port, { path: '/v1/embeddings' })
 check('未知路径回默认实例', unknownPath.json?.label === 'home')
 
-// 11) 归属不变、只是那台此刻没被发布：这一条交给默认实例，**粘性不许被改写**。
-// 这是"会话被撕成两份"的根因：以前这里会把会话重新分配到别的 lane。
+// 11) 归属不变、只是那台此刻没被发布：仍然先试归属实例，**粘性不许被改写**。
+// 这是"会话被撕成两份"的根因：以前这里会把会话改发默认实例，等于让默认实例也长出一份状态。
+// 现在只有连接建不起来才回落默认实例（见第 21 段）。
 const otherLane = pinned === laneA.port ? laneB.port : laneA.port
 router.setLanes([otherLane])
 const degraded = await call(router.port, modelCall('s-new'))
-check('归属实例暂时不可用时降级到默认实例', degraded.json?.label === 'home', JSON.stringify(degraded.json))
+check('归属实例暂时不可用时仍然先试归属实例', degraded.json?.port === pinned, JSON.stringify(degraded.json))
 const stillPinned = router.status().stickyMap.find((row) => row.id === 's-new')?.port
 check('降级不改写粘性', stillPinned === pinned, `sticky=${stillPinned} 期望=${pinned}`)
 const degradedTool = await call(router.port, {
@@ -250,8 +293,8 @@ const degradedTool = await call(router.port, {
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ conversationId: 's-new', tool: 'acp_status', args: {} }),
 })
-check('工具调用同样降级且不改写粘性',
-  degradedTool.json?.label === 'home' && router.status().stickyMap.find((row) => row.id === 's-new')?.port === pinned,
+check('工具调用同样先试归属实例且不改写粘性',
+  degradedTool.json?.port === pinned && router.status().stickyMap.find((row) => row.id === 's-new')?.port === pinned,
   JSON.stringify(degradedTool.json))
 router.setLanes([laneA.port, laneB.port])
 const recovered = await call(router.port, modelCall('s-new'))
@@ -314,6 +357,18 @@ const adoptB = await call(router.port, modelCall('only-laneB'))
 check('已在某 lane 上的会话被认领', adoptB.json?.port === laneB.port, JSON.stringify(adoptB.json))
 const adoptSplit = await call(router.port, modelCall('split-1'))
 check('已分裂的会话认请求数最多的实例', adoptSplit.json?.port === laneB.port, JSON.stringify(adoptSplit.json))
+
+// 15b) 索引里写的是 `session-<uuid>`、请求带的是裸 uuid：仍然是同一条会话，必须认领
+//      同一台。按字面量查归属表会查不到，于是被当成新会话——分到别的 lane 或（体积
+//      超限时）丢回默认实例，等于给这条会话造出第二份状态。
+laneA.state.sessions = [
+  { id: 'indexed-1', requests: 0 },
+  { id: 'split-1', requests: 10 },
+  { id: 'session-prefixed-only', requests: 4 },
+]
+const adoptBare = await call(router.port, modelCall('prefixed-only'))
+check('索引用带前缀 id、请求用裸 id 时认领同一台', adoptBare.json?.port === laneA.port, JSON.stringify(adoptBare.json))
+laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'split-1', requests: 10 }]
 
 // 16) 索引读不全：新会话不分配 lane（它可能就住在那台没应答的实例上）
 laneB.state.sessions = [...laneB.state.sessions, { id: 'only-laneB-2', requests: 4 }]
@@ -387,6 +442,58 @@ let persisted = null
 try { persisted = JSON.parse(readFileSync(join(stateDir, 'sticky.json'), 'utf8')) } catch { /* 没写出来 */ }
 check('粘性表落盘且带版本号', persisted?.v === 4 && typeof persisted?.sticky?.['s-new'] === 'number', JSON.stringify(persisted))
 
+// 18c) egress 身份冲突（bili 的 400）：先清账本，再用原样字节重放一次，客户端只看到成功
+const faultLane = pinned === laneA.port ? laneA : laneB
+faultLane.state.faults = 1
+faultLane.state.resets.length = 0
+faultLane.seen.length = 0
+const replayed = await call(router.port, modelCall('s-new'))
+check('egress 400 先清那台实例的账本', faultLane.state.resets.length >= 1, JSON.stringify(faultLane.state.resets))
+check('egress 400 用原样字节重放成功', replayed.status === 200 && replayed.json?.port === pinned, `${replayed.status} ${replayed.text}`)
+const replayBody = faultLane.seen.filter((row) => row.path === modelPath).at(-1)?.body
+check('重放的字节与原请求完全一致', replayBody === smallBody, String(replayBody))
+check('状态里记到重放次数', router.status().egressRetries === 1, JSON.stringify(router.status().egressRetries))
+
+// 同一会话紧接着再冲突：账本清一次就够（限速），这一条如实回传 400，由客户端自己重试
+faultLane.state.faults = 1
+faultLane.state.resets.length = 0
+const cooled = await call(router.port, modelCall('s-new'))
+check('限速期内不再清账本', faultLane.state.resets.length === 0, JSON.stringify(faultLane.state.resets))
+check('限速期内如实回传 400', cooled.status === 400, `${cooled.status} ${cooled.text}`)
+check('状态里记到被限速的次数', router.status().egressResetSkipped >= 1, JSON.stringify(router.status().egressResetSkipped))
+faultLane.state.faults = 0
+
+// 换一条没被限速的会话：连续两次冲突也只重放一次，绝不无限重放
+laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 's-egress-2', requests: 1 }]
+laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+laneA.state.faults = 2
+laneA.state.resets.length = 0
+laneA.seen.length = 0
+const twice = await call(router.port, modelCall('s-egress-2'))
+check('重放后仍冲突就如实回传 400', twice.status === 400, `${twice.status} ${twice.text}`)
+check('只重放一次（上游只收到两条请求）',
+  laneA.seen.filter((row) => row.path === modelPath).length === 2,
+  JSON.stringify(laneA.seen.map((row) => row.path)))
+check('这条会话的账本只清一次', laneA.state.resets.length === 1, JSON.stringify(laneA.state.resets))
+laneA.state.faults = 0
+laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+
+// 18d) 会话分裂：两台各持一份时，只认一台，两种 id 写法都钉在它上面
+laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'split-bare', requests: 9 }]
+laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'session-split-bare', requests: 2 }]
+const splitPrefixed = await call(router.port, modelCall('session-split-bare'))
+const splitBare = await call(router.port, modelCall('split-bare'))
+check('分裂会话两种 id 写法都去同一台',
+  splitPrefixed.json?.port === laneA.port && splitBare.json?.port === laneA.port,
+  `${splitPrefixed.json?.port} / ${splitBare.json?.port} 期望 ${laneA.port}`)
+const splitRows = router.status().splitSessions ?? []
+check('状态里列出会话分裂及其副本',
+  splitRows.some((row) => row.id === 'split-bare' && row.copies.length === 2),
+  JSON.stringify(splitRows))
+laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+
 // 19) lane 端口没人听时，新会话留在默认实例（这一项必须放最后：路由会记住见过的端口，
 //     之后每次归属扫描都会因为这台读不到而判定"读不全"）
 const dead = createServer(() => {})
@@ -432,8 +539,51 @@ const forkDead = await call(router2.port, {
 check('fork 目标拒连时回退默认实例', forkDead.json?.label === 'home', JSON.stringify(forkDead.json))
 const childDead = await call(router2.port, modelCall('child-dead'))
 check('回退后子会话改钉在默认实例', childDead.json?.label === 'home', JSON.stringify(childDead.json))
+
+// 21a) 归属实例拒连的模型请求：**绝不**改发默认实例，如实失败并通知池。
+//      这条会话的折叠状态只在那台上面；改发别处等于让另一台也长出一份，bili 会报
+//      split-brain，随后那一轮把整段历史原样发给上游——真机 2026-12-10 就是这样把
+//      2M token 打进了 1M 的窗口，minimax 回 `context window exceeds limit (2013)`。
+const notified = []
+router2.setOwnerDownHandler((port) => { notified.push(port) })
+home.seen.length = 0
+const modelDead = await call(router2.port, modelCall('p-dead'))
+check('归属实例拒连时如实失败（503），不回落默认实例',
+  modelDead.status === 503 && /no instance answered/.test(modelDead.text), `${modelDead.status} ${modelDead.text}`)
+check('默认实例一个字节都没收到这条会话',
+  home.seen.filter((row) => row.path === modelPath).length === 0,
+  JSON.stringify(home.seen.map((row) => row.path)))
+check('拒连不改写粘性', router2.status().stickyMap.find((row) => row.id === 'p-dead')?.port === deadPort,
+  JSON.stringify(router2.status().stickyMap.find((row) => row.id === 'p-dead')))
+check('路由把拒连通知给池', notified.includes(deadPort), JSON.stringify(notified))
+check('状态里记到归属不可用的次数', router2.status().ownerDown >= 1, JSON.stringify(router2.status().ownerDown))
 router2.stop()
 rmSync(stateDir2, { recursive: true, force: true })
+
+// 21b) 还没有状态的新会话分到的 lane 拒连：默认实例接手，并且**改钉**在默认实例。
+//      不改钉的话，下一轮它又会被分回那台（那时它已经在默认实例上有状态了），于是
+//      同一条会话在两台之间来回喂，两份状态互相覆盖。
+const laneC = await startFake('laneC', [{ id: 'indexed-1', requests: 0 }])
+laneC.state.closeOnIndex = true
+const stateDir4 = mkdtempSync(join(tmpdir(), 'bili-router-check4-'))
+const router3 = startBiliRouter({
+  port: 0,
+  homePort: home.port,
+  stateDir: stateDir4,
+  homeMaxBytes: 1024,
+  indexTtlMs: 0,
+  log: routerLog,
+})
+await sleep(50)
+router3.setLanes([laneC.port])
+const repinned = await call(router3.port, modelCall('s-repin'))
+check('新会话的 lane 拒连时由默认实例接手', repinned.json?.label === 'home', JSON.stringify(repinned.json))
+check('并把它改钉在默认实例',
+  router3.status().stickyMap.find((row) => row.id === 's-repin')?.port === home.port,
+  JSON.stringify(router3.status().stickyMap.find((row) => row.id === 's-repin')))
+router3.stop()
+await Promise.race([laneC.close(), sleep(300)])
+rmSync(stateDir4, { recursive: true, force: true })
 
 // 22) 停掉路由后端口不再应答
 router.stop()
@@ -478,6 +628,113 @@ check('默认实例只是慢、没死时判为 kept（不另起一个）',
   JSON.stringify(slowHome))
 await new Promise((resolve) => slowPort.server.close(resolve))
 rmSync(stateDir3, { recursive: true, force: true })
+
+// 24) 守护：死掉的 lane 必须能被单独拉回来，端口上已有人应答的必须原样沿用
+//     真机 2026-12-09 的形状：pool.json 记着 pid 21772（进程号已被别的进程复用），
+//     端口 18800 却 ECONNREFUSED，而池只在启动时跑一次 ensureLanes，于是两条 lane
+//     停了十小时没人管。ensureLane 是补上那半边的入口。
+const reviveDir = mkdtempSync(join(tmpdir(), 'bili-lane-revive-'))
+/** 在给定端口上应答 /__bili/sessions 的最小 bili 替身。 */
+const liveLaneScript = join(reviveDir, 'live-lane.mjs')
+writeFileSync(
+  liveLaneScript,
+  [
+    "import { createServer } from 'node:http'",
+    'const argv = process.argv.slice(2)',
+    'const port = Number(argv[argv.indexOf("--port") + 1])',
+    'const server = createServer((req, res) => {',
+    '  res.writeHead(200, { "content-type": "application/json" })',
+    '  res.end(JSON.stringify({ sessions: [] }))',
+    '})',
+    'server.listen(port, "127.0.0.1")',
+    'setInterval(() => {}, 1 << 30)',
+  ].join('\n'),
+  'utf8',
+)
+/** 一个被 spawn 就立刻退出的替身：用来证明端口有人答话时不许 spawn。 */
+const exitLaneScript = join(reviveDir, 'exit-lane.mjs')
+writeFileSync(exitLaneScript, 'process.exit(1)\n', 'utf8')
+
+/** @returns {Promise<number>} A currently free loopback port. */
+const freePort = async () => {
+  const probe = createServer(() => {})
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  return port
+}
+
+const revivePort = await freePort()
+const keptPort = await freePort()
+const reviveSupervisor = createLaneSupervisor({
+  stateDir: reviveDir,
+  biliScript: liveLaneScript,
+  startTimeoutMs: 15000,
+})
+// 记录里是一个早已回收的 pid：isAlive 会说 false 且端口空闲，
+// 所以不许拿这个 pid 去 kill 任何东西（那可能是无关进程）。
+writeFileSync(join(reviveDir, 'pool.json'), JSON.stringify({
+  lanes: [{ name: 'lane-0', port: revivePort, pid: 999999, startedAt: null, action: 'started' }],
+}, null, 2), 'utf8')
+const revivedRow = await reviveSupervisor.ensureLane({ name: 'lane-0', port: revivePort })
+check('死掉的 lane 被单独拉起', revivedRow.action === 'started' && isAlive(revivedRow.pid), JSON.stringify(revivedRow))
+const revivedProbe = await probeLane(revivePort)
+check('拉起来的 lane 真的在应答', revivedProbe.ok === true, JSON.stringify(revivedProbe))
+const revivedState = JSON.parse(readFileSync(join(reviveDir, 'pool.json'), 'utf8'))
+check('只改这一条记录、不重写整份清单',
+  revivedState.lanes.length === 1 && revivedState.lanes[0].pid === revivedRow.pid,
+  JSON.stringify(revivedState))
+
+const keptServer = createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ sessions: [] }))
+})
+await new Promise((resolve) => keptServer.listen(keptPort, '127.0.0.1', resolve))
+const keptSupervisor = createLaneSupervisor({
+  stateDir: reviveDir,
+  biliScript: exitLaneScript,
+  startTimeoutMs: 5000,
+})
+const keptRow = await keptSupervisor.ensureLane({ name: 'lane-1', port: keptPort })
+check('端口已有人应答的 lane 原样沿用、不再 spawn', keptRow.action === 'kept', JSON.stringify(keptRow))
+
+// 24b) 进程还活着、端口还没开、且仍在启动宽限期内：按「启动中」处理，**绝不**再 spawn 第二个。
+//      真机 lane-3 的 index.db-wal 有 106 MB（其它 lane 只有 26–41 MB），启动期的 WAL 恢复
+//      满 CPU 跑十几分钟；90 秒超时后被反复重起，每次都从头恢复，于是永远起不来。
+const silentPort = await freePort()
+const silent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore', windowsHide: true })
+silent.unref()
+await sleep(400)
+const markerFile = join(reviveDir, 'spawned.txt')
+const markerScript = join(reviveDir, 'marker-bili.mjs')
+writeFileSync(markerScript, [
+  "import { writeFileSync } from 'node:fs'",
+  `writeFileSync(${JSON.stringify(markerFile)}, 'spawned')`,
+  'setInterval(() => {}, 1 << 30)',
+].join('\n'), 'utf8')
+const startingSupervisor = createLaneSupervisor({
+  stateDir: reviveDir,
+  biliScript: markerScript,
+  startTimeoutMs: 3000,
+})
+writeFileSync(join(reviveDir, 'pool.json'), JSON.stringify({
+  lanes: [{ name: 'lane-starting', port: silentPort, pid: silent.pid, startedAt: new Date().toISOString(), action: 'started' }],
+}, null, 2), 'utf8')
+const startingRow = await startingSupervisor.ensureLane({ name: 'lane-starting', port: silentPort })
+check('进程活着、端口未开、仍在宽限期：按启动中处理', startingRow.action === 'starting', JSON.stringify(startingRow))
+check('启动中时绝不 spawn 第二个进程', !existsSync(markerFile))
+try { process.kill(silent.pid) } catch { /* 已经退出 */ }
+
+// 24c) 忙和死是两件事：CPU 持续增长的进程不能被当成楔死杀掉。
+const burner = spawn(process.execPath, ['-e', 'const t = Date.now(); while (Date.now() - t < 6000) {}'], { stdio: 'ignore', windowsHide: true })
+await sleep(400)
+const busy = await isProcessBusy(burner.pid, 1200)
+check('满 CPU 的进程判为「忙」（不会被当楔死杀掉）', busy === true, String(busy))
+check('读不到 CPU 时返回 null（退回老口径）', processCpuSeconds(999999) === null)
+try { process.kill(burner.pid) } catch { /* 已经退出 */ }
+await new Promise((resolve) => keptServer.close(resolve))
+try { process.kill(revivedRow.pid) } catch {}
+rmSync(reviveDir, { recursive: true, force: true })
 
 await home.close()
 await laneA.close()

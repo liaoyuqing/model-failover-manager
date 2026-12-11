@@ -73,7 +73,7 @@
  * （见 doubao-compress-shim.mjs / trae-compress-shim.mjs），而不是认命降级。
  */
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
@@ -93,6 +93,20 @@ import {
   providerEquals,
   claimFreeChannels,
 } from './provider-prefix.mjs'
+// 路由识别 key：**provider + model** 组成的复合身份（见 route-key.mjs 顶部）。
+//  · model 段做归一化（大小写/分隔符），于是 `DeepSeek-V4.1-Flash` 与
+//    `deepseek-v4.1-flash` 认得出是同一个模型；
+//  · provider 段保留插件前缀，于是 `ofm-trae` 与 `ct-trae` 是两条路由、分开记账。
+// 记账（失败键、并发、容量冷却、速度采样）统一走这里，见 failKey。
+import {
+  normalizeModel,
+  routeKey,
+  bareRouteKey,
+  routeEquals,
+  routeRecordMatches,
+  routeIdentityEquals,
+  resolveGroupEntryMatch,
+} from './route-key.mjs'
 // qoder 家族的「压缩形态」判定（见 qoder-route-kind.mjs 顶部）：
 //  · native-loopback（@dmh2002/dsh-connect-qoder）的请求是明文 OpenAI 发到它自己的
 //    127.0.0.1 loopback，bili 的端点白名单只认路径后缀、不看主机名，所以它**天然**被
@@ -110,13 +124,16 @@ import { startMetricsWriter } from './metrics-writer.mjs'
 // bili 附着入口路由（见 bili-router.mjs 顶部）：只依赖 node 内置模块，静态导入不会拖垮宿主。
 // 必须静态导入——它要在 bili 的插件完成附着校验**之前**同步绑好端口并宣告
 // BILLION_CONTEXT_ATTACH，动态 import 的那一拍就可能来不及。
-import { startBiliRouter, detectBiliInstall, DEFAULT_HOME_MAX_BYTES } from './bili-router.mjs'
+import { detectBiliInstall, DEFAULT_HOME_MAX_BYTES } from './bili-router.mjs'
+// 路由本体跑在独立线程里（见 bili-router-thread.mjs 顶部）：同一个进程内换线程，
+// 静态导入同样成立，而每请求那一跳不再和宿主的事件循环抢时间。
+import { startBiliRouterThread } from './bili-router-thread.mjs'
 // 明文进 bili、密文出上游的 shim（见 qoder-compress-shim.mjs 顶部）。
 // 用带构建号的动态 import：改 shim 后重载插件即可换上新代码（ESM 按 URL 缓存），
 // 而监听端口与 prototype 补丁由 shim 的 globalThis 槽跨重载保持。
 const QODER_SHIM_MODULE = './qoder-compress-shim.mjs'
 /** shim 构建号：每次改动 qoder-compress-shim.mjs 就把它 +1，否则 ESM 仍用缓存的旧模块。 */
-const QODER_SHIM_BUILD = '67'
+const QODER_SHIM_BUILD = '68'
 /** shim 只换得掉这两家的加密端点（QoderEncryptedInfer#prepareInfer 的使用者）。 */
 const QODER_SHIM_PROVIDERS = new Set(['qoder', 'qodercn'])
 // qoder 家族的完整裸名集合（含 connect-qoder 的 qoder-global）：用于「是不是 qoder 系」
@@ -141,6 +158,17 @@ const DOUBAO_SHIM_MODULE = './doubao-compress-shim.mjs'
 const DOUBAO_SHIM_BUILD = '5'
 /** 接管的渠道（裸 id）。 */
 const DOUBAO_SHIM_PROVIDERS = new Set(['doubao'])
+// Anthropic 协议兼容层（见 minimax-compress-shim.mjs 顶部）：bili 按端点把 wire 分成
+// anthropic（/v1/messages）与 openai（/chat/completions），而折叠状态按 wire 记账——会话
+// 只要在两种 wire 之间来回切，已提交的折叠就被整体作废（wire 变了、id 重盖、ref ledger
+// 换代），那一轮整段历史原样发给上游 → 2013。这一层按**端点**接管所有 Anthropic Messages
+// 请求（minimax 只是第一个用户），折成 OpenAI 送进 bili，压缩后还原成 Anthropic 绕开 bili
+// 直发上游；回程把上游原文流式交回 adapter。
+const MINIMAX_SHIM_MODULE = './minimax-compress-shim.mjs'
+/** 构建号：改动 minimax-compress-shim.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
+const MINIMAX_SHIM_BUILD = '3'
+/** 旧配置里的「只接管 minimax」名单（新版默认接管全部渠道，按端点判定）。 */
+const MINIMAX_SHIM_PROVIDERS = new Set(['minimax'])
 // 局域网网关（见 lan-gateway.mjs）：把路由分组以 OpenAI 兼容接口开放给局域网。
 // 和两个 shim 一样用带构建号的动态 import：改网关后重载插件就能换上新代码。
 const LAN_GATEWAY_MODULE = './lan-gateway.mjs'
@@ -172,7 +200,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v158' // 失败记账按「供应商路由 + 模型名」严格隔离：带前缀的查询/恢复只认自己那条记录，只有裸名查询才回落到同名路由的裸名桶；markFailed 落库的 provider 与 key 同源（canonicalProvider）；resetFailed / clearKeysOf / isFailed 统一走 failureRecordMatches。上一次：接管路由（adopt）默认不写记录（recordAdoptSwitch 可恢复），空白会话也不写；路由分组同优先级选择模式与权重；只发 mode 的 PUT 不动模型清单
+const HOST_VERSION = 'v162' // bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -286,12 +314,24 @@ function freeChannelCards(channels, leadId = FREE_CHANNEL_LEAD_ID) {
 }
 
 /**
- * 记账键：`渠道身份/model`，渠道身份**保留插件前缀**（canonicalProvider）。
+ * 记账键：**provider 段 + model 段** 组成的复合识别 key（见 route-key.mjs 顶部）。
+ *
+ * provider 段**保留插件前缀**（canonicalProvider）：
  *
  * 为什么不能剥前缀：同一个裸名会被两个插件各注册一条真实路由——caa-minimax 属
  * dsh-providers-hub 的 MinimaxAuth 池，ofm-minimax 属 dsh-our-free-model 的 channel-pack
  * 池，两批不同账号、不同额度。旧版把前缀剥掉后它们共用 `minimax/…` 一个键，于是任一条
  * 402 会把两条一起判成当日失败，看板也只剩一行——用户看不出「到底哪条坏了」。
+ * TRAE 同理：`ofm-trae`（Our Free Model 的账号池）与 `ct-trae`（dsh-connect-trae 自己
+ * 那套账号）是两条路由、两个额度池。
+ *
+ * model 段**做归一化**（normalizeModel）：
+ *
+ * 为什么不能原样存：同一个物理模型在各处的写法不一样——TRAE 上游叫
+ * `DeepSeek-V4.1-Flash`，工作台里写 `deepseek-v4.1-flash`，CodeArts/loomy 写
+ * `deepseek-v4.1-flash-1017`。原样存的话，同一个模型会被记成好几条互不相认的失败
+ * 记录：一条挡住了模型，另一条在界面上还显示「正常」，用户的「恢复」按钮又只清得掉
+ * 其中一条。
  *
  * 裸 id 也不会被丢掉：它是「不确定指哪条路由」的写法，读表时按 providerEquals 兜一圈
  * （见 routeKeyOf），所以 groups.json 里那条裸 qoder 照样被 ofm-qoder 的失败挡住，不会
@@ -303,7 +343,7 @@ function failKey(provider, model) {
   // 记下见过的路由身份：resolveRouteId 用它回答「这个裸名底下有哪些路由」，
   // 从而决定裸名桶里的历史样本归谁（见 ownsBareBucket）。
   if (id) knownRouteIds.add(id)
-  return `${id}/${model}`
+  return `${id}/${normalizeModel(model)}`
 }
 
 /**
@@ -401,7 +441,7 @@ function routeKeyOf(map, provider, model, allowBareAlias) {
   if (map === null || map === undefined || typeof map.has !== 'function') return exact
   if (map.has(exact)) return exact
   const bare = bareProvider(provider)
-  const bareKey = `${bare}/${model}`
+  const bareKey = bareRouteKey(provider, model)
   // 用户手写的表（并发上限）：裸名键是同名所有路由的**共同别名**。
   // 记账表没有这个口子——那里的裸名桶是历史遗留、来源不纯，只归一条路由（见
   // ownsBareBucket）。这两件事必须分开判：一条 8 是用户给「minimax 这个模型」写的
@@ -415,14 +455,20 @@ function routeKeyOf(map, provider, model, allowBareAlias) {
   if (mayClaimBare) return bareKey
   if (canonicalProvider(provider) !== bare) return exact
   // 裸 id：先问「它此刻解析到哪条路由」——这比按名字猜准得多。
-  const resolvedKey = `${resolveRouteId(provider)}/${model}`
+  const resolvedKey = `${resolveRouteId(provider)}/${normalizeModel(model)}`
   if (resolvedKey !== exact && map.has(resolvedKey)) return resolvedKey
   if (mayClaimBare) return bareKey
+  // 最后一层：按 model 段归一化后逐键比对，认出「同一模型的不同写法」。
+  // provider 侧用**严格路由身份**（routeIdentityEquals）而不是 providerEquals：
+  // 后者认为裸名与任意前缀等价，于是 `ct-trae` 会读到 `ofm-trae` 的记录——两条不同
+  // 账号池、不同额度的路由被一条失败记录拴在一起（「其中一个失败，两个一起失败」）。
+  // 严格版只认「同一前缀的同裸名」与「两侧都是裸名」。
+  const wantModel = normalizeModel(model)
   for (const key of map.keys()) {
     const cut = key.indexOf('/')
     if (cut <= 0) continue
-    if (key.slice(cut + 1) !== model) continue
-    if (providerEquals(key.slice(0, cut), provider)) return key
+    if (normalizeModel(key.slice(cut + 1)) !== wantModel) continue
+    if (routeIdentityEquals(key.slice(0, cut), provider)) return key
   }
   return exact
 }
@@ -453,11 +499,32 @@ function routeKeyOf(map, provider, model, allowBareAlias) {
  */
 function failureRecordMatches(record, provider, model) {
   if (record === null || record === undefined) return false
-  if (String(record.model ?? '') !== String(model ?? '')) return false
+  // model 段按归一化比对（见 route-key.mjs）：`DeepSeek-V4.1-Flash` 与
+  // `deepseek-v4.1-flash` 是同一个模型，命中同一条记录。历史记录里存的可能是
+  // 未归一化的原始写法，两边都归一化后自然对上。
+  if (normalizeModel(record.model) !== normalizeModel(model)) return false
   const want = canonicalProvider(provider)
   if (canonicalProvider(record.provider) === want) return true
-  // 只有「查询方没指名具体路由」才按同名兜底；带前缀的查询只认自己那条。
-  if (want !== bareProvider(provider)) return false
+  // 带前缀的调用方**只**认自己那条路由：caa-minimax 的失败绝不影响 ofm-minimax，
+  // ct-trae 的失败绝不影响 ofm-trae——它们是两批账号、两套额度。
+  if (providerIdentity(provider).prefix !== '') return false
+  // 裸名调用方：解析成它**此刻指向的那条具体路由**（liveProviderIdOf → 注册表
+  // 里的真实 id），只认那条路由的记录。
+  //
+  // 为什么不能「认所有同名路由」：那会让 ofm-trae 的一条失败把 ct-trae 一起挡住
+  // ——两条链路连着不同账号池、不同额度，却因为模型名相同被拴在一起（用户报的
+  // 「其中一个失败，两个一起失败」）。
+  //
+  // 解析不出具体路由时（注册表里没有它、历史上也不唯一）才退回到保守做法：
+  // 认所有同名路由——那时「失败后立刻又被选中」的死循环比误伤更糟。
+  const resolved = resolveRouteId(provider)
+  if (resolved !== want) {
+    if (canonicalProvider(record.provider) === resolved) return true
+    // 历史记录里存的是裸名：它指的就是解析到的那条路由。
+    if (providerIdentity(record.provider).prefix === ''
+      && bareProvider(record.provider) === bareProvider(provider)) return true
+    return false
+  }
   return bareProvider(record.provider) === bareProvider(provider)
 }
 
@@ -573,6 +640,51 @@ const DEFAULT_FAIL_RESET_HOUR = 8
  * 与「挡到 9:30」的差别。缺省 0 分与旧行为完全一致。
  */
 const DEFAULT_FAIL_RESET_MINUTE = 0
+
+/**
+ * 「当日失败」的**软有效期**（毫秒）：一条失败记录最多把模型挡这么久。
+ *
+ * ## 为什么要有它
+ *
+ * 「当日失败」是运行时结论：某一轮这个模型真的失败了，先把它挡在路由之外，免得
+ * 同一轮里反复选中它、反复烧上游。但它有个**死结**——模型一旦被记成失败就不再
+ * 参与路由，于是它**再也没有机会成功一轮**，而「成功一轮」恰恰是清除失败记录的
+ * 正常途径。结果是：一条失败记录要一直挂到**下一个日界**才消失。
+ *
+ * 上游额度、账号池、本机链路都可能早就恢复了，模型却因为一条旧记录整天不参与
+ * 路由——用户看到的正是「模型明明能用，却一直失败 / 一直被禁用」。
+ *
+ * ## 为什么是 30 分钟
+ *
+ * 失败的原因大多在**分钟级**就恢复：额度刷新、限流解禁、账号冷却结束、本机进程
+ * 重启。30 分钟足够覆盖这些，又不至于让一个真坏的模型被反复重试一整天。超过这个
+ * 时长仍失败的，**自愈巡检**会主动探测（见 runSelfHealRound）：探通了立刻放行，
+ * 探不通就继续挡着——所以软有效期与自愈是互补的两道保险，不是重复。
+ *
+ * 额度耗尽这类**需要人工介入**的失败（余额、积分、订阅）不受它约束：它们的
+ * `until` 是 null，照旧挡住到日界，等用户换号或充值。
+ */
+const SOFT_FAIL_TTL_MS = 30 * 60 * 1000
+
+/**
+ * 表达「本机链路/中间层挂了」的机器码。
+ *
+ * 与 REQUEST_REJECTED_CODES 并列的第三类失败：模型没坏、请求也没坏，是本机到
+ * 账号池之间的那一段路断了（压缩旁路没起来、上游连接被拒、socket 半开）。
+ * 处置见 {@link isLocalInfraFailure}。
+ *
+ * 放在模块层（而不是 apply 闭包里）：启动时的历史失败迁移会用到它，那段代码在
+ * 闭包里这些常量初始化**之前**就跑（TDZ）。
+ */
+const INFRA_FAILURE_CODES = new Set([
+  'NETWORK',
+  'TRANSPORT',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'FETCH_FAILED',
+  'LOCAL_INFRA',
+])
 
 /**
  * 不走 Our Free Model 同模型换号的 provider，默认只有 codearts。
@@ -692,6 +804,22 @@ async function resolveSwitchRecordAppender(session) {
   switchRecordMisses += 1
   return null
 }
+
+/**
+ * 本插件写进 `BILLION_CONTEXT_ATTACH` 的值，以及接管之前的原值。
+ *
+ * 必须记在**模块级**（跨挂载），不能记在 `apply()` 里：插件被重载时，旧挂载的
+ * `void stopBiliPoolNow()` 是不等待的，它可能还没跑到「还原环境变量」那一步，新挂载
+ * 就已经在同一个端口上起路由了。新挂载若把那条**已经没人听**的宣告当成「原值」收下，
+ * 绑定失败时又原样还回去，bili 就会一直守着一个死 origin——而它对「显式附着目标不可达」
+ * 的处理是**不再派生兜底实例**，模型流量于是整片直连/不压缩。真机 2026-12-11 09:33
+ * 就是这个形状：5 条 lane 在 09:32:56 被旧挂载停掉，路由再没起来。
+ *
+ * `null` 表示当前不持有任何宣告。
+ */
+let ownedAttachValue = null
+/** @type {string|undefined} 接管之前环境里的原值；undefined = 原本没有这个变量。 */
+let ownedAttachPrevious = null
 
 export function apply(ctx, config = {}) {
   // cordis core 4.0.0-rc.12（dsh 0.2.2-rc.3）把 ctx.root 实例属性改成了
@@ -891,7 +1019,9 @@ export function apply(ctx, config = {}) {
    */
   function rowKeyOf(provider, model) {
     const resolved = String(provider ?? '') === '' ? '' : resolveRouteId(provider)
-    return `${resolved}/${model}`
+    // model 段归一化：与 failKey 同一口径，否则同一个物理模型因写法不同在看板上出
+    // 两行（其中一行显示「正常」、另一行显示「当日失败」），并发上限也写不进同一把锁。
+    return `${resolved}/${normalizeModel(model)}`
   }
 
   /** 压缩旁路守卫：关掉后这些 provider 仍按原优先级参与路由 */
@@ -973,6 +1103,30 @@ export function apply(ctx, config = {}) {
   if (doubaoShimPortRaw !== undefined && doubaoShimPort !== doubaoShimPortRaw) {
     ctx.logger.warn(`[model-failover] config.doubaoShimPort=${JSON.stringify(doubaoShimPortRaw)} 非法（需 1..65535 整数），回退 47031`)
   }
+
+  // Anthropic 协议兼容层：默认**开启**（装不上只告警，请求照常直发）。
+  // 只依赖 llm 注册表里 adapter 的取 fetcher 接缝，不碰任何第三方内部模块。
+  // 旧键 minimaxShim* 继续认（这一层最早是为 minimax 写的）。
+  const anthropicShimRaw = config.anthropicShim !== undefined ? config.anthropicShim : config.minimaxShim
+  const minimaxShimEnabled = typeof anthropicShimRaw === 'boolean' ? anthropicShimRaw : true
+  if (anthropicShimRaw !== undefined && typeof anthropicShimRaw !== 'boolean') {
+    ctx.logger.warn(`[model-failover] config.anthropicShim=${JSON.stringify(anthropicShimRaw)} 非法（需布尔值），回退 true`)
+  }
+  const anthropicShimPortRaw = config.anthropicShimPort !== undefined ? config.anthropicShimPort : config.minimaxShimPort
+  const minimaxShimPort = Number.isInteger(anthropicShimPortRaw) && anthropicShimPortRaw > 0 && anthropicShimPortRaw < 65536 ? anthropicShimPortRaw : 47041
+  if (anthropicShimPortRaw !== undefined && minimaxShimPort !== anthropicShimPortRaw) {
+    ctx.logger.warn(`[model-failover] config.anthropicShimPort=${JSON.stringify(anthropicShimPortRaw)} 非法（需 1..65535 整数），回退 47041`)
+  }
+  // 上行腿绕开 bili 直发，不经过 adapter 那个按账号选代理的隔离传输，所以只接管白名单
+  // 里的站点（默认直连站）。国际站要走账号代理 + 307 跨域保凭据，默认不接管。
+  const anthropicShimHostsRaw = config.anthropicShimHosts !== undefined ? config.anthropicShimHosts : config.minimaxShimHosts
+  const minimaxShimHosts = Array.isArray(anthropicShimHostsRaw)
+    ? anthropicShimHostsRaw.filter((host) => typeof host === 'string' && host.trim() !== '').map((host) => host.trim().toLowerCase())
+    : []
+  // 接管范围：默认**全部**渠道（判据在端点上）。要收窄就写裸 id 列表。
+  const anthropicShimProviders = Array.isArray(config.anthropicShimProviders)
+    ? config.anthropicShimProviders.filter((id) => typeof id === 'string' && id.trim() !== '')
+    : []
 
   // bili 多实例池（见 bili-pool-host.mjs / bili-router.mjs）：把 bili 的压缩代理拆成 N 个进程，
   // 由本插件在自己的端口上做会话粘性分发。
@@ -1386,6 +1540,29 @@ export function apply(ctx, config = {}) {
   })()
   /** @type {{ key: string; day: string; count: number; provider: string; model: string }[]} */
   let failedList = readJson(failedFile, [])
+  // 迁移：把失败记录的 key 归一到新格式（provider 段 + 归一化后的 model 段）。
+  //
+  // 升级前的 key 是未归一化的旧格式（`ofm-trae/deepseek-v4.1-flash`），新格式是
+  // `ofm-trae/deepseekv41flash`。两者指的是同一个模型，却逐字对不上：同一次失败
+  // 会被记成两条独立记录（失败次数分成两半、「恢复」只清得掉一条），界面上同一
+  // 个模型也可能出现两行。
+  //
+  // 迁移只改 key，**不合并记录**：两条旧记录（同一模型、不同写法）各自保留自己的
+  // 计数——它们本来就是两次失败。合并会让「失败 N 次」这个数字失真。
+  ;(() => {
+    if (!Array.isArray(failedList) || failedList.length === 0) return
+    let changed = 0
+    for (const f of failedList) {
+      if (!f || typeof f !== 'object') continue
+      const provider = canonicalProvider(f.provider)
+      const key = `${provider}/${normalizeModel(f.model)}`
+      if (f.key === key && f.provider === provider) continue
+      f.key = key
+      f.provider = provider
+      changed++
+    }
+    if (changed > 0) saveFailed()
+  })()
   // dialogMode：模型选择用左右分区弹窗（true）还是紧凑下拉（false）。
   // 出厂为 true：模型多的时候只有弹窗装得下提供商分栏与「路由分组 / 数据看板 /
   // 失败模型」页签，下拉一屏只够列十几个模型。用户在设置里关掉后写进
@@ -1542,6 +1719,10 @@ export function apply(ctx, config = {}) {
   let doubaoShimHandle = null
   /** 启动失败原因，随 /status.doubaoShim 回传 */
   let doubaoShimStartError = null
+  /** minimax 压缩 shim 的句柄（见 minimax-compress-shim.mjs） */
+  let minimaxShimHandle = null
+  /** 启动失败原因，随 /status.minimaxShim 回传 */
+  let minimaxShimStartError = null
   /** 一次性诊断：shim 装载时 llm 注册表长什么样 */
   let shimRegistryProbe = null
   /** shim 启动异常（详情进 /status，方便不翻日志） */
@@ -1580,6 +1761,20 @@ export function apply(ctx, config = {}) {
    * 不改成失败、也不写并发冷却。
    */
   const speedTestCallOptions = new WeakSet()
+
+  /**
+   * 自愈探测用的调用登记表：让 guardedStream 知道这一条是「自愈探测」。
+   *
+   * 与测速探测**分开登记**，因为两者的处置不同：
+   *  · 测速要计入看板统计（用户想看它的速度），所以记采样；
+   *  · 自愈探测只为「它是不是还坏着」，它的失败与成功都不该进看板——否则用户的
+   *    成功率会被探测拉低，「进行中」里会凭空多出一个占位。
+   *
+   * 所以自愈探测**不进** speedTestCallOptions（那会绕过并发上限并计入 inflight），
+   * 而是走自己的一张表：闸门照常按上限判断（探测不该占用户的槽位，也因此可能
+   * 拿不到槽位——那种情况就当探不通，不写失败记录）。
+   */
+  const selfHealCallOptions = new WeakSet()
 
   /**
    * provider/model -> 正在占用中的并发数。
@@ -2268,6 +2463,14 @@ export function apply(ctx, config = {}) {
   ])
 
   /**
+   * 本机链路故障的默认退避时长（毫秒）。
+   *
+   * 比退化类（ofmDegenerateCooldownMs，默认 600s）短得多：本机链路恢复通常是
+   * 秒级的（进程重启、端口恢复），没必要为一个健康模型挡掉十分钟。
+   */
+  const INFRA_FAILURE_COOLDOWN_MS = 60_000
+
+  /**
    * 这个失败是不是「这条请求本身有问题」，换账号/原地重试都不会改变结果。
    *
    * 典型是上游按参数拒绝：输入超过模型上下文上限、请求体不合法、模型不支持该模态。
@@ -2303,8 +2506,67 @@ export function apply(ctx, config = {}) {
     return false
   }
 
+  /**
+   * 这个失败是不是「本机链路/中间层挂了」——模型本身一点问题都没有。
+   *
+   * 典型场景：本机的压缩旁路（bili 路由）进程没起来或崩了，渠道插件于是报
+   * 「所有账号均不可用（bili router: no instance answered / connect ECONNREFUSED
+   * 127.0.0.1:18793）」；或者上游连接被拒、socket 半开、fetch 失败。
+   *
+   * 为什么必须单独分一类：这些报文里写着「所有账号均不可用」，字面上像「模型挂了」，
+   * 但**账号池是好的，是本机到账号池之间的那一段路断了**。按「真失败」处理就会写
+   * 当日失败，把一个完全健康的模型停用到下一个日界——实测里这一类误伤过
+   * ofm-trae、caa-minimax、dsh-opencode-go、myopencode-go、cw-workbuddy 五个模型
+   * 92 次。
+   *
+   * 处置：与「请求被拒」同一套——**不写当日失败**，只换模型续跑（换个模型仍走同一条
+   * 本机链路，但至少这一轮不会白等）；并打一段**短冷却**（默认 60s），让链路恢复
+   * 后自动回到候选。它不该被当成「这个模型坏了」。
+   *
+   * 判据（文案 + 机器码两条）：
+   *  · 机器码：NETWORK / TRANSPORT / ECONNREFUSED / ECONNRESET / EPIPE / FETCH_FAILED；
+   *  · 文案：连接被拒 / 连接被重置 / fetch failed / socket hang up / no instance answered /
+   *    所有账号均不可用 / 本机 / 127.0.0.1 之类。
+   *
+   * 注意排除：上游额度耗尽（quota / 余额 / 积分）**不是**本机问题，仍走真失败；
+   * 「所有账号均不可用」只在文案明确指向本机链路（bili router / no instance /
+   * ECONNREFUSED）时才算，否则渠道插件的「账号都被限流了」会被误伤。
+   *
+   * @param {{code?: string, status?: number, message?: string}|undefined} failure - 宿主给出的失败事实。
+   * @returns {boolean} 命中则为 true。
+   */
+  function isLocalInfraFailure(failure) {
+    if (!failure) return false
+    const code = String(failure.code ?? '').toUpperCase()
+    if (INFRA_FAILURE_CODES.has(code)) return true
+    const message = String(failure.message ?? '')
+    if (!message) return false
+    // 明确指向本机链路的措辞：bili 路由没实例、连不上 127.0.0.1、socket 断了。
+    if (/no instance answered|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|fetch failed/i.test(message)) return true
+    if (/bili router/i.test(message) && /(?:no instance|ECONNREFUSED|拒绝连接|连接失败)/i.test(message)) return true
+    if (/所有账号均不可用/.test(message) && /(?:127\.0\.0\.1|localhost|bili|router|ECONNREFUSED|no instance)/i.test(message)) return true
+    // 「连接被拒绝 / 连接被重置 / 无法连接上游」这类网络层措辞。
+    if (/(?:连接|connect).{0,8}(?:被拒绝|被重置|重置|失败|超时)/i.test(message)) return true
+    if (/本机(?:的)?(?:链路|代理|路由|中间层)/.test(message)) return true
+    return false
+  }
+
   /** 思考陷入病态重复时适配器给的机器码（dsh-providers-hub 的 sse loop guard）。 */
   const REASONING_LOOP_CODE = 'REASONING_LOOP'
+
+  /**
+   * bili 拒绝一轮请求时自报的错误类型：egress 账本里已有一行同样内容、但 id 是另一套
+   * （`egress_identity`）。它拒的是「这一份信封」而不是模型：本轮字节根本没记进账本，
+   * 也没走到上游生成，所以既不该换账号、也不该换模型、更不该排队续跑。
+   *
+   * @param {{code?: string, message?: string}|undefined} failure - 宿主给出的失败事实。
+   * @returns {boolean} 命中则为 true。
+   */
+  function isEgressIdentityFailure(failure) {
+    if (!failure) return false
+    if (String(failure.code ?? '').toUpperCase() === 'EGRESS_IDENTITY') return true
+    return /egress_identity/.test(String(failure.message ?? ''))
+  }
   /**
    * 病态重复的文案判据。
    *
@@ -2781,6 +3043,8 @@ export function apply(ctx, config = {}) {
     const limit = concurrencyLimitOf(provider, model)
     // 测速的最小请求：满了也放行（照常计数、照常记样本），见 speedTestCallOptions
     const probe = speedTestCallOptions.has(options)
+    // 自愈探测：只问「它是不是还坏着」，不记样本、不绕过并发上限（见 probeSelfHeal）。
+    const selfHeal = selfHealCallOptions.has(options)
     // 会话本轮请求：占位挂到会话上，不随这条流结束还回去。
     const sessionId = turnSessionIdOf(options)
     // 辅助调用（摘要/标题…）打在本会话已占住的那条路由上时搭现成的格子，不再另占。
@@ -2868,22 +3132,26 @@ export function apply(ctx, config = {}) {
       const speedTps = usageOut !== null && generatingMs > 0
         ? Math.round((usageOut / (generatingMs / 1000)) * 10) / 10
         : null
-      recordSpeedSample(key, {
-        ttftMs,
-        inTokens: usageIn,
-        outTokens: usageOut,
-        cacheReadTokens: usageCacheRead,
-        cacheWriteTokens: usageCacheWrite,
-        speedTps,
-        waitMs,
-        ok: settledOk,
-        errorCode: settledOk ? null : (failureCode ?? 'STREAM_ABORTED'),
-        errorMessage: settledOk ? null : failureMessage,
-        // 测速样本单独标记：看板要能说「历史列里有 N 次是测速打出来的」，
-        // 否则用户会以为是真实会话流量。
-        ...(probe ? { probe: true } : {}),
-        at: endedAt,
-      })
+      // 自愈探测**不记样本**：它只为「模型是不是还坏着」，成功与失败都不该进看板
+      // ——否则用户的成功率会被探测拉低，看板上凭空多出一堆「失败」。
+      if (!selfHeal) {
+        recordSpeedSample(key, {
+          ttftMs,
+          inTokens: usageIn,
+          outTokens: usageOut,
+          cacheReadTokens: usageCacheRead,
+          cacheWriteTokens: usageCacheWrite,
+          speedTps,
+          waitMs,
+          ok: settledOk,
+          errorCode: settledOk ? null : (failureCode ?? 'STREAM_ABORTED'),
+          errorMessage: settledOk ? null : failureMessage,
+          // 测速样本单独标记：看板要能说「历史列里有 N 次是测速打出来的」，
+          // 否则用户会以为是真实会话流量。
+          ...(probe ? { probe: true } : {}),
+          at: endedAt,
+        })
+      }
     }
   }
 
@@ -2940,9 +3208,14 @@ export function apply(ctx, config = {}) {
    *
    * 判据是 {@link failureRecordMatches}，与 resetFailed / clearKeysOf 同一套：
    * 带前缀的条目只认自己那条路由（caa-minimax 失败**不影响** ofm-minimax——两条路由
-   * 连的是两批账号，一个 402 不能把另一条也停用到日界）；裸名条目才认所有同名路由
-   * （它指哪条路由要等 liveProviderIdOf 才定得下来，只认裸名键会让 ofm-qoder 失败后
-   * isFailed('qoder') 仍为 false，路由立刻又选中它，形成失败死循环）。
+   * 连的是两批账号，一个 402 不能把另一条也停用到日界）；裸名条目解析成它此刻指向的
+   * 那条具体路由，只认那条的记录（解析不出来才退回到认所有同名路由——那时
+   * 「失败后立刻又被选中」的死循环比误伤更糟）。
+   *
+   * **到期即失效**（`until` 字段，见 {@link isFailureRecordLive}）：一条失败记录
+   * 最多把模型挡住 {@link SOFT_FAIL_TTL_MS}，不必死等日界。上游额度、账号池、本机
+   * 链路都可能早就恢复了，模型却因为一条旧记录整天不参与路由——那是「模型明明能用
+   * 却一直失败」的根因。
    *
    * @param {string} provider - provider id（任意写法）。
    * @param {string} model - model id。
@@ -2950,7 +3223,25 @@ export function apply(ctx, config = {}) {
    */
   function isFailed(provider, model) {
     const d = todayKey()
-    return failedList.some(f => f.day === d && failureRecordMatches(f, provider, model))
+    return failedList.some(f => f.day === d && failureRecordMatches(f, provider, model) && isFailureRecordLive(f))
+  }
+
+  /**
+   * 一条失败记录此刻是否还「有效」（还在挡住这个模型）。
+   *
+   * 三种情况：
+   *  · 没有 `until` 字段（升级前的旧记录）→ 按旧语义一直有效到日界；
+   *  · `until` 是 null → 额度耗尽这类**要人工介入**的失败，挡住到日界；
+   *  · `until` 是数字 → 到期即失效，模型自动回到候选。
+   *
+   * @param {{until?: number|null}|null|undefined} record - 失败记录。
+   * @returns {boolean} 还在挡住则为 true。
+   */
+  function isFailureRecordLive(record) {
+    if (record === null || record === undefined) return false
+    const until = record.until
+    if (until === undefined || until === null) return true
+    return Date.now() < until
   }
 
   /**
@@ -2966,12 +3257,28 @@ export function apply(ctx, config = {}) {
    * @returns {void}
    */
   function markFailed(provider, model, failure) {
-    const routeId = canonicalProvider(provider)
+    // 落库的 provider 必须是**具体那条路由**的身份：裸名先解析成注册表里的真实 id
+    // （resolveRouteId → liveProviderIdOf）。裸名是「不确定指哪条路由」的写法，
+    // 把它落进表里会让这条记录同时指向同名的所有路由——把「到底是哪条链路坏了」
+    // 抹掉，而其中一条可能完全健康。
+    //
+    // 解析不出来时（注册表里没有它、历史上也不唯一）保持裸名原样，并靠
+    // failureRecordMatches 的保守兜底处理。
+    const routeId = resolveRouteId(provider)
     const k = failKey(routeId, model); const d = todayKey()
-    const idx = failedList.findIndex(f => f.key === k && f.day === d)
+    // 按**同一套匹配判据**找已有记录（failureRecordMatches），而不是按 key 逐字比。
+    // 原因：升级前落盘的记录 key 是未归一化的旧格式（`ofm-trae/deepseek-v4.1-flash`），
+    // 升级后的 key 是归一化格式（`ofm-trae/deepseekv41flash`）。逐字比会认不出旧记录，
+    // 于是同一个模型被记成两条独立记录：失败次数分成两半，「恢复」也只清得掉一条，
+    // 另一条继续把模型挡在路由之外。
+    const idx = failedList.findIndex(f => f.day === d && failureRecordMatches(f, routeId, model))
     const now = Date.now()
     const code = failure?.code ? String(failure.code).slice(0, 32) : null
     const reason = failureTextOf(failure)
+    // 到期时刻：额度耗尽这类**要人工介入**的失败挡住到日界（until=null）；其余
+    // 失败给一个**软有效期**（SOFT_FAIL_TTL_MS），到期自动回到候选，不必死等日界。
+    // 见 isFailureRecordLive 与 README 的「当日失败的自愈」一节。
+    const until = isQuotaExhaustedFailure(failure) ? null : now + SOFT_FAIL_TTL_MS
     if (idx >= 0) {
       const cur = failedList[idx]
       cur.count = (cur.count || 1) + 1
@@ -2979,8 +3286,13 @@ export function apply(ctx, config = {}) {
       if (code) cur.code = code
       if (reason) cur.reason = reason
       cur.at = now
+      // 重新失败就把软有效期往后延：模型确实又坏了一次。
+      cur.until = until
+      // 顺手把 key 与 model 归一到新格式：旧记录不该永远停在旧写法上。
+      cur.key = k
+      cur.model = model
     } else {
-      failedList.push({ key: k, day: d, count: 1, provider: routeId, model, code, reason, at: now })
+      failedList.push({ key: k, day: d, count: 1, provider: routeId, model, code, reason, at: now, until })
     }
     failedList = failedList.filter(f => f.day === d)
     saveFailed()
@@ -3069,9 +3381,14 @@ export function apply(ctx, config = {}) {
       // 占得到槽位、但压缩代理看不见的 provider：只在没有更好的候选时用。直接把它们判成
       // 「不可路由」会把只配了这类 provider 的分组锁死在无模型可用；降级 + 兜底更安全，
       // 想主动用它们的用户把 config.compactionGuard 关掉即可恢复原优先级。
+      //
+      // anyCompressionGapOf = 配置声明的旁路（uncompressedProviders）∪ **协议注定的旁路**
+      // （TRAE 的 SOLO wire 不在 bili 白名单里，只有 shim 改道才有压缩）。后者尤其重要：
+      // shim 没接管时 TRAE 完全没有压缩，上下文会一路涨到上游报上下文超限（实测
+      // 1,026,719 token vs 200K 窗口），这种路由不该排在前面。
       return {
-        nonGap: slotFree.filter(m => !compressionGapOf(m.provider)),
-        gap: slotFree.filter(m => compressionGapOf(m.provider)),
+        nonGap: slotFree.filter(m => !anyCompressionGapOf(m.provider)),
+        gap: slotFree.filter(m => anyCompressionGapOf(m.provider)),
       }
     })
     // 轮询游标按分组的**登记序号**（_i）记：被 exclude / 本轮跳过过滤后的子集，
@@ -4931,6 +5248,50 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * 这个 provider 的端点**注定**拿不到 bili 压缩，且没有 shim 兜底。
+   *
+   * 与 {@link compressionGapOf} 的区别：那一条判的是「配置上声明为旁路」，只对
+   * `uncompressedProviders` 名单里的 provider 生效；这一条判的是**协议本身**——
+   * TRAE 的推理端点是 SOLO wire（`/api/agent/v3/llm_utils_chat`），不在 bili 的
+   * 端点白名单里，于是它**只能**靠 `trae-compress-shim.mjs` 改道成 OpenAI
+   * `/chat/completions` 才吃得到压缩。
+   *
+   * 为什么要在 shim 没接管时把它降级：shim 没接管 = TRAE 请求原样直发 = **完全没有
+   * 压缩**。而 bili 一旦生效就会关掉宿主的 compaction-basic，于是历史只涨不降——
+   * 实测 TRAE 的输入 token 冲到 1,026,719（该模型窗口 200K，超 5 倍），上游随后
+   * 持续报 `code=4026`（上下文超限），整条链路不可用。
+   *
+   * 所以「压缩没了」必须**看得见**：要么 shim 接上（`shimCovers` 为真），要么把这条
+   * 路由降为分组里的兜底候选，让它不至于把整轮对话拖死。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @returns {{provider: string, reason: string}|null} 是旁路则返回诊断，否则 null。
+   */
+  function protocolCompressionGapOf(provider) {
+    const id = bareProvider(provider)
+    if (!TRAE_SHIM_PROVIDERS.has(id)) return null
+    // 没开压缩代理时谈不上旁路：bili 不在，宿主自己的 compaction-basic 还在用。
+    if (!biliCompactionActive()) return null
+    // shim 接上了就不是旁路：请求已被改道成 OpenAI，压缩照常发生。
+    if (shimCovers(id)) return null
+    return {
+      provider: id,
+      reason: 'trae 压缩 shim 未接管：TRAE 的端点（SOLO wire）不在 billion-context 的白名单里，'
+        + '没有 shim 改道就没有压缩，上下文会无限膨胀直到上游报上下文超限',
+    }
+  }
+
+  /**
+   * 这个 provider 此刻是否拿不到压缩（协议注定旁路 ∪ 配置声明旁路）。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @returns {{provider: string, reason: string}|null} 是旁路则返回诊断，否则 null。
+   */
+  function anyCompressionGapOf(provider) {
+    return protocolCompressionGapOf(provider) ?? compressionGapOf(provider)
+  }
+
+  /**
    * 压缩 shim 此刻是否接管了该 provider（见 qoder-compress-shim.mjs：它换掉
    * QoderEncryptedInfer#prepareInfer，把加密请求改成明文 OpenAI 先过 bili）。
    *
@@ -5045,23 +5406,35 @@ export function apply(ctx, config = {}) {
    * @returns {object|null} 写入 /status 的诊断条目；未命中旁路时为 null。
    */
   function noteCompressionGap(provider, model, failure) {
-    const gap = compressionGapOf(provider)
+    const gap = anyCompressionGapOf(provider)
     if (!gap) return null
+    // 协议注定的旁路（TRAE）要与配置声明的旁路（qoder 的加密端点）分开说：
+    // 前者的修法是「让 shim 接上」，后者是「换个 provider 或接受无压缩」。
+    const protocolGap = gap.reason !== undefined
     if (!uncompressedWarned.has(gap.provider)) {
       uncompressedWarned.add(gap.provider)
-      ctx.logger.warn(`[model-failover] ${gap.provider} 的模型端点不在 billion-context 的端点白名单里（WASM 加密端点），它的会话没有上下文压缩：已把 ${gap.provider} 降为分组里的兜底候选。`)
-      ctx.logger.error(`[model-failover] ${gap.provider} 的请求又一次失败，而它的会话没有上下文压缩（bili 认不出它的加密端点）。`)
-      ctx.logger.error('[model-failover] 修法：把会话切到压缩代理看得见的模型，或设 config.compactionGuard=false 接受无压缩；bili 解析不了该 provider 的密文正文，所以它拿不到 bili 压缩。')
+      if (protocolGap) {
+        ctx.logger.warn(`[model-failover] ${gap.provider} 的压缩 shim 未接管：${gap.reason}。已把 ${gap.provider} 降为分组里的兜底候选。`)
+        ctx.logger.error(`[model-failover] ${gap.provider} 的请求又一次失败，而它的会话没有上下文压缩（上下文会一路涨到上游报上下文超限）。`)
+        ctx.logger.error('[model-failover] 修法：让 trae 压缩 shim 正常接管（检查 127.0.0.1:47011 端口是否被占、/status.traeShim.effective 是否为 true），或把会话切到别的 provider。')
+      } else {
+        ctx.logger.warn(`[model-failover] ${gap.provider} 的模型端点不在 billion-context 的端点白名单里（WASM 加密端点），它的会话没有上下文压缩：已把 ${gap.provider} 降为分组里的兜底候选。`)
+        ctx.logger.error(`[model-failover] ${gap.provider} 的请求又一次失败，而它的会话没有上下文压缩（bili 认不出它的加密端点）。`)
+        ctx.logger.error('[model-failover] 修法：把会话切到压缩代理看得见的模型，或设 config.compactionGuard=false 接受无压缩；bili 解析不了该 provider 的密文正文，所以它拿不到 bili 压缩。')
+      }
     }
     lastCompressionDiagnosis = {
       at: Date.now(),
       provider: gap.provider,
       model: model ?? null,
       code: failure?.code ? String(failure.code) : null,
-      hint: `billion-context（bili）现在是唯一的压缩器，但它的端点白名单里没有 ${gap.provider} 的 WASM 加密端点（/algo/api/v2/...），请求被原样直发、不压缩。`
-        + '修法（三选一）：① 把会话切到压缩代理看得见的模型（走 /chat/completions 或 /v1/messages 的 provider）；'
-        + `② 继续用 ${gap.provider} 但接受没有压缩：config.compactionGuard=false；`
-        + '③ 需要压缩时让该链路走 bili 的证书 MITM 车道（bili qoder），并确认它的协议被支持。',
+      hint: protocolGap
+        ? gap.reason + '。修法：① 看 /status.traeShim.effective 与 /status.traeShim.port（端口被占时 shim 会换端口并自动重试）；'
+          + '② 把会话切到别的 provider；③ 设 config.compactionGuard=false 接受无压缩。'
+        : `billion-context（bili）现在是唯一的压缩器，但它的端点白名单里没有 ${gap.provider} 的 WASM 加密端点（/algo/api/v2/...），请求被原样直发、不压缩。`
+          + '修法（三选一）：① 把会话切到压缩代理看得见的模型（走 /chat/completions 或 /v1/messages 的 provider）；'
+          + `② 继续用 ${gap.provider} 但接受没有压缩：config.compactionGuard=false；`
+          + '③ 需要压缩时让该链路走 bili 的证书 MITM 车道（bili qoder），并确认它的协议被支持。',
     }
     return lastCompressionDiagnosis
   }
@@ -5076,15 +5449,16 @@ export function apply(ctx, config = {}) {
     for (const g of groups) {
       if (!g.enabled) continue
       for (const m of g.models) {
-        if (!compressionGapOf(m.provider)) continue
-        downgradedModels.push({ groupId: g.id, provider: m.provider, model: m.model })
+        const gap = anyCompressionGapOf(m.provider)
+        if (!gap) continue
+        downgradedModels.push({ groupId: g.id, provider: m.provider, model: m.model, reason: gap.reason ?? null })
       }
     }
     const degradedSessions = []
     for (const [sessionId, m] of overrides.entries()) {
       // 名单按裸名配（用户写的是渠道名）：这里统一裸化一次与它同形。
       // 展示给界面的 provider 保留前缀，两条同名路由才不会在诊断里混成一条。
-      if (!compressionGapOf(bareProvider(m.provider))) continue
+      if (!anyCompressionGapOf(bareProvider(m.provider))) continue
       degradedSessions.push({ sessionId, provider: m.provider, model: m.model })
     }
     // 三家 shim 的覆盖名单合起来看：互不相交，各自一条产线。
@@ -5124,6 +5498,12 @@ export function apply(ctx, config = {}) {
       downgradedModels: downgradedModels.slice(0, 50),
       degradedSessions,
       lastDiagnosis: lastCompressionDiagnosis,
+      // **协议注定旁路**的 provider：TRAE 的端点不在 bili 白名单里，只有 shim 改道才有
+      // 压缩。shim 没接管时它已经被降为兜底候选（见 pickCandidate 的 gap 桶），
+      // 这一项让界面能说清「为什么 TRAE 被降级」以及「压缩什么时候会回来」。
+      protocolGaps: [...TRAE_SHIM_PROVIDERS]
+        .filter((id) => protocolCompressionGapOf(id) !== null)
+        .map((id) => ({ provider: id, reason: protocolCompressionGapOf(id).reason })),
     }
   }
 
@@ -5220,6 +5600,18 @@ export function apply(ctx, config = {}) {
     if (requestRejected) {
       ctx.logger.warn(`[model-failover] ${provider}/${model} 的失败是请求被拒（${failure?.code ?? 'unknown'}），换号无意义，直接换模型`)
     }
+    // 本机链路故障（压缩旁路没起来 / 连接被拒 / socket 断了）：模型与账号池都好，
+    // 坏的是本机到账号池之间的那一段路。这类失败**绝不能**写成当日失败——那会把
+    // 一个完全健康的模型停用到下一个日界（实测误伤过 5 个模型 92 次）。
+    // 处置：换模型续跑 + 一段短冷却，链路恢复后自动回到候选。
+    const infraFailure = !requestRejected && isLocalInfraFailure(failure)
+    if (infraFailure) {
+      markTemporaryFailure(provider, model, {
+        until: Date.now() + INFRA_FAILURE_COOLDOWN_MS,
+        reason: failureTextOf(failure) ?? String(failure?.code ?? ''),
+      }, failure?.code ?? 'LOCAL_INFRA')
+      ctx.logger.warn(`[model-failover] ${provider}/${model} 本机链路故障（${failure?.code ?? 'unknown'}），${Math.round(INFRA_FAILURE_COOLDOWN_MS / 1000)}s 后自动恢复（不写当日失败，模型本身没问题），换到组内其它模型续跑`)
+    }
     // 请求被拒不写当日失败：这个模型换个请求还能用，停用一整天是错的。
     // 但它必须参与「别的模型为何被跳过」的判断，所以只记 errorTurns 并继续切模型。
     //
@@ -5269,7 +5661,7 @@ export function apply(ctx, config = {}) {
         ctx.logger.warn(`[model-failover] ${provider}/${model} 本轮被打断（${failure?.code ?? 'unknown'}），不写当日失败，换到组内其它模型续跑`)
       }
     }
-    if (!capacityFailure && !requestRejected && throttleHold === null && !degenerateFailure && !interruptedFailure) {
+    if (!capacityFailure && !requestRejected && !infraFailure && throttleHold === null && !degenerateFailure && !interruptedFailure) {
       markFailed(provider, model, failure)
       ctx.logger.warn(`[model-failover] ${provider}/${model} 彻底失败（${failure?.code ?? 'unknown'}），已标记为当日失败`)
     }
@@ -5426,7 +5818,15 @@ export function apply(ctx, config = {}) {
     // 照旧当场换模型——只是多一层无副作用的调用。
     // 「输出打到 token 上限」（MAX_TOKENS_END）仍然短路：那是这一轮的窗口装不下这段回答，
     // 重试同一步必然再撞同一次上限，只有换模型才有意义。它由 turn/end 那条入口处置。
-    const action = isDegenerateFailure(failure) && !isReasoningLoopFailure(failure) ? undefined : await next()
+    //
+    // bili 的 egress 身份冲突（egress_identity 400）同样短路：它拒的是这一份信封，
+    // 本轮字节根本没进账本、也没有走到上游生成。让内层去重试，就是拿同一份字节按
+    // 10 秒 × 20 次再撞二十遍；换账号是同一份信封，换模型也是同一份信封，排队续跑
+    // 则是把同一次拒绝再排一遍。三种处置全无效，只把一次失败拖成几分钟的空白。
+    const egressIdentity = isEgressIdentityFailure(failure)
+    const action = egressIdentity
+      ? undefined
+      : (isDegenerateFailure(failure) && !isReasoningLoopFailure(failure) ? undefined : await next())
     if (action?.kind === 'retry') { noteFailure(agent, eventProvider, failure, 'inner-retry'); return action }
     if (disposed || !agent || !agent.session) return action
 
@@ -5458,6 +5858,17 @@ export function apply(ctx, config = {}) {
     if (!provider || !model) {
       noteFailure(agent, eventProvider, failure, 'provider-or-model-unknown')
       return action
+    }
+
+    // egress 身份冲突到此为止：不标模型失败（模型没坏）、不换号、不换模型、不排队续跑。
+    // 路由侧（bili-router）遇到同一个 400 会先清账本再原样重放一次，所以正常时这条
+    // 分支根本走不到；走到这里说明重放也没成，唯一有效动作是结束这一轮、让用户重发。
+    if (egressIdentity) {
+      noteFailure(agent, provider, failure, 'egress-identity', { model })
+      ctx.logger.warn(
+        `[model-failover] ${provider}/${model} 被 bili 以 egress_identity 拒绝（本轮字节未记账）：不换模型、不换账号、不续跑，直接收尾`,
+      )
+      return endTurn()
     }
 
     // dsh-codearts 的失败要分开看：那句「429 没有可用账号」既可能是上游偶发 401/403
@@ -5573,6 +5984,12 @@ export function apply(ctx, config = {}) {
       return
     }
     ctx.logger.warn(`[model-failover] ${current.provider}/${current.model} 请求未能发出（${failure.code}：${failure.message}），按模型失败路由`)
+    // 同一个 egress 身份冲突也可能从这里上来（请求没起来就抛）：同样是终态，
+    // 换模型只会拿同一份字节再撞一次，所以只记一笔就退出。
+    if (isEgressIdentityFailure(failure)) {
+      noteFailure(agent, current.provider, failure, 'egress-identity', { model: current.model })
+      return
+    }
     const compressionGap = noteCompressionGap(current.provider, current.model, failure)
     await routeAfterModelFailure(agent, current.provider, current.model, failure, turn, compressionGap, goalRef)
   }, { prepend: true })
@@ -6062,6 +6479,242 @@ export function apply(ctx, config = {}) {
     return { status: 200, body: { ok: true, ...speedTestSnapshot() } }
   }
 
+  /* ==================== 当日失败的自愈 ==================== */
+  //
+  // ## 为什么需要它
+  //
+  // 「当日失败」是**运行时结论**：某一轮这个模型真的失败了，先把它挡在路由之外，
+  // 免得同一轮里反复选中它、反复烧上游。
+  //
+  // 但它有个**死结**：模型一旦被记成失败，就不再参与路由（routable() 里
+  // isFailed 为真即不可路由），于是它**再也没有机会成功一轮**——而「成功一轮」
+  // 恰恰是清除失败记录的正常途径（见 agent/turn-stopping 那段）。
+  //
+  // 结果是：一条失败记录要一直挂到**下一个日界**才消失。上游早就恢复了、账号池早就
+  // 解冻了、额度早就回来了，模型却一直被挡住——用户看到的正是「模型明明能用，却一直
+  // 被禁用 / 一直失败」。这不是日界设计的问题，是**没有自愈回路**的问题。
+  //
+  // ## 自愈怎么做
+  //
+  // 后台巡检：对每条「当日失败」记录，隔一段时间发一次**最小探测请求**
+  // （复用测速那套 probeModel，走的是真实的 llm.stream 链路）。探测成功就清掉这条
+  // 失败记录，模型立刻回到候选。
+  //
+  // 几条纪律：
+  //  · **只清失败记录，不动用户禁用。** `disabled` 是用户的决定，自愈无权推翻。
+  //  · **不写新的失败记录。** 探测失败不加重它——否则巡检会把自己造成的失败
+  //    再记一遍，越探越坏。
+  //  · **限流退避。** 上游说「等 N 秒再来」就等 N 秒，不空转。
+  //  · **一次只探一个。** 探测要打上游，并发探太多等于自己制造压力。
+  //  · **不碰被禁用的模型。** 它不该被打扰（用户不想用它）。
+  //
+  // 自愈是**兜底**，不是唯一途径：会话成功一轮仍会立即清（那条路径更即时）。
+
+  /** 自愈巡检的最小间隔：同一模型两次探测之间至少隔这么久。 */
+  const SELF_HEAL_MIN_INTERVAL_MS = 120_000
+  /** 自愈巡检的整体节奏（毫秒）。 */
+  const SELF_HEAL_INTERVAL_MS = 60_000
+  /** 自愈探测的超时（毫秒）。 */
+  const SELF_HEAL_PROBE_TIMEOUT_MS = 30_000
+  /** 单次巡检最多探几个模型（避免一次巡检把上游打满）。 */
+  const SELF_HEAL_MAX_PROBES = 1
+
+  /** 上一次探测某个模型的时间：路由键 → 时间戳。 */
+  const selfHealLastProbe = new Map()
+  /** 自愈巡检定时器。 */
+  let selfHealTimer = null
+  /** 自愈巡检是否正在跑（避免上一轮没结束就叠一轮）。 */
+  let selfHealRunning = false
+
+  /**
+   * 这条失败记录是不是该被自愈探一探。
+   *
+   * 判据：模型没被用户禁用、失败记录是今天的、距上次探测已超过最小间隔。
+   *
+   * @param {{provider?: string, model?: string}|null|undefined} record - 失败记录。
+   * @returns {boolean} 该探则为 true。
+   */
+  function shouldSelfHeal(record) {
+    if (!record || !record.provider || !record.model) return false
+    const d = todayKey()
+    if (record.day !== d) return false
+    // 用户禁用优先：用户不想用这个模型，探它没有意义（还会白打上游）。
+    //
+    // 这里用**严格路由身份**（routeIdentityEquals）而不是 providerEquals：后者把裸名
+    // 当成任意前缀的别名，于是「用户禁用了 ofm-trae」会被读成「trae 这个模型被禁用」，
+    // 连带让 ct-trae 的失败记录也不再自愈——两条不同账号池的链路被同一个禁用标记拴住。
+    // 禁用写的是**哪一条路由**就只作用于哪一条（见 /groups/model-disabled 的说明）。
+    for (const g of groups) {
+      for (const m of g.models || []) {
+        if (m.disabled !== true) continue
+        if (!routeIdentityEquals(m.provider, record.provider)) continue
+        if (normalizeModel(m.model) !== normalizeModel(record.model)) continue
+        return false
+      }
+    }
+    const key = failKey(record.provider, record.model)
+    const last = selfHealLastProbe.get(key)
+    if (last !== undefined && Date.now() - last < SELF_HEAL_MIN_INTERVAL_MS) return false
+    return true
+  }
+
+  /**
+   * 跑一轮自愈巡检：挑至多一个该探的模型，探它，通了就清掉它的失败记录。
+   *
+   * @returns {Promise<number>} 本轮清掉的失败记录条数。
+   */
+  async function runSelfHealRound() {
+    if (disposed) return 0
+    // 顺手清扫过期记录：capacityCooldowns / temporaryFailures 的过期项原本只在
+    // **被读到**时才删——没被读到的那些会一直留在 Map 里（内存泄漏，且一直占着
+    // 「这条冷却还在」的语义）。这里每轮全表扫一遍，把过期的剔掉。
+    pruneExpiredRecords()
+    const d = todayKey()
+    // 排序：先探快到期的（软有效期先到期的那条最需要被放行），再按失败时间早的。
+    // 不用「失败次数少的先探」——失败次数多恰恰说明它反复坏过，先探它多半还是不通，
+    // 白白占掉一轮探测机会。
+    const candidates = failedList
+      .filter(f => f.day === d && shouldSelfHeal(f))
+      .sort((a, b) => (a.until ?? Number.MAX_SAFE_INTEGER) - (b.until ?? Number.MAX_SAFE_INTEGER)
+        || (a.at ?? 0) - (b.at ?? 0))
+    if (candidates.length === 0) return 0
+    const target = candidates[0]
+    const key = failKey(target.provider, target.model)
+    selfHealLastProbe.set(key, Date.now())
+    const recovered = await probeSelfHeal(target.provider, target.model)
+    if (disposed) return 0
+    if (!recovered) {
+      // 探不通就**不动**它的失败记录：探测失败不加重它，也不延长它。
+      ctx.logger.info(`[model-failover] 自愈探测 ${target.provider}/${target.model} 仍失败，保留当日失败记录`)
+      return 0
+    }
+    // 通了：清掉这条失败记录，模型立刻回到候选。
+    const provider = target.provider
+    const model = target.model
+    resetFailed(provider, model)
+    clearTemporaryFailure(provider, model)
+    ctx.logger.info(`[model-failover] 自愈探测 ${provider}/${model} 成功，已清除当日失败记录，模型重新参与路由`)
+    return 1
+  }
+
+  /**
+   * 探测一个模型是否还可用。
+   *
+   * 模型名有**多种写法**：失败记录里存的是失败当时的写法（可能是上游的
+   * `DeepSeek-V4.1-Flash`），而上游此刻只认另一种（`deepseek-v4.1-flash`）。
+   * 只用原样名去探，会得到「模型不存在」——自愈永远不成功，死锁没被打破。
+   *
+   * 所以这里按候选列表依次试：原样名 → 归一化名的常见写法变体。第一个能出字的
+   * 就算恢复（顺便记住这个写法，下次直接用它）。
+   *
+   * @param {string} provider - provider id（失败记录里的路由身份）。
+   * @param {string} model - model id（失败记录里的原样写法）。
+   * @returns {Promise<boolean>} 探通则为 true。
+   */
+  async function probeSelfHeal(provider, model) {
+    let llm
+    try { llm = ctx.get('llm') } catch { return false }
+    if (!llm || typeof llm.stream !== 'function') return false
+    const route = liveProviderIdOf(provider)
+    for (const candidate of modelNameCandidates(model)) {
+      if (disposed) return false
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), SELF_HEAL_PROBE_TIMEOUT_MS)
+      let ok = false
+      try {
+        const options = {
+          provider: route,
+          model: candidate,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+          maxTokens: 8,
+          signal: controller.signal,
+        }
+        selfHealCallOptions.add(options)
+        for await (const chunk of llm.stream(options)) {
+          // 只要链路通、模型能出字就算恢复。
+          if (chunk?.type === 'text-delta' || chunk?.type === 'reasoning-delta' || chunk?.type === 'tool-call-delta') {
+            ok = true
+            break
+          }
+        }
+      } catch {
+        ok = false
+      } finally {
+        clearTimeout(timer)
+      }
+      if (ok) {
+        if (candidate !== model) {
+          ctx.logger.info(`[model-failover] 自愈探测 ${provider}/${model} 改用写法「${candidate}」成功`)
+        }
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * 某个模型 id 的**候选写法**：原样名 + 归一化名的常见变体。
+   *
+   * 上游认哪个写法是它自己的事（TRAE 认小写、某些渠道认驼峰），插件只能挨个试。
+   * 候选集刻意很小（最多 3 个）：挨个试意味着挨个打上游，试太多既慢又扰动账号池。
+   *
+   * @param {string} model - 原始写法。
+   * @returns {string[]} 候选写法列表（去重、原样名在前）。
+   */
+  function modelNameCandidates(model) {
+    const raw = String(model ?? '')
+    const out = [raw]
+    const push = (v) => { if (v && v !== raw && !out.includes(v)) out.push(v) }
+    // 归一化名反推的常见写法：小写连字符、小写驼峰。
+    const normalized = normalizeModel(raw)
+    if (normalized !== '') {
+      push(raw.toLowerCase())
+      push(normalized)
+      // `deepseek-v4.1-flash` → `deepseek-v4-1-flash`（点换连字符）
+      push(raw.toLowerCase().replace(/\./g, '-'))
+    }
+    return out.slice(0, 3)
+  }
+
+  /**
+   * 清扫已过期的临时失败与容量冷却。
+   *
+   * 这两张表原本只在**被读到**时才删过期项：一张几十个模型的表里，那些再也不被
+   * 读到的过期记录会一直留着（内存缓慢增长，且「这条冷却还在」的语义一直挂着）。
+   * 每分钟全表扫一遍就够了——表很小，扫起来几乎不花钱。
+   *
+   * @returns {number} 剔掉的条数。
+   */
+  function pruneExpiredRecords() {
+    const now = Date.now()
+    let removed = 0
+    for (const [key, entry] of temporaryFailures) {
+      if (now >= entry.until) { temporaryFailures.delete(key); removed++ }
+    }
+    for (const [key, entry] of capacityCooldowns) {
+      if (now >= entry.until) { capacityCooldowns.delete(key); removed++ }
+    }
+    return removed
+  }
+
+  /**
+   * 启动自愈巡检定时器。
+   *
+   * @returns {void}
+   */
+  function startSelfHeal() {
+    if (selfHealTimer !== null) return
+    selfHealTimer = setInterval(() => {
+      if (disposed || selfHealRunning) return
+      selfHealRunning = true
+      void runSelfHealRound()
+        .catch((e) => { ctx.logger.warn(`[model-failover] 自愈巡检失败：${e?.message ?? e}`) })
+        .finally(() => { selfHealRunning = false })
+    }, SELF_HEAL_INTERVAL_MS)
+    // 定时器不该拖住进程退出。
+    if (typeof selfHealTimer.unref === 'function') selfHealTimer.unref()
+  }
+
   /* ==================== HTTP API ==================== */
   const readBody = (req) => new Promise((resolve, reject) => {
     let size = 0; const chunks = []
@@ -6250,7 +6903,15 @@ export function apply(ctx, config = {}) {
         })),
         // key 是这条记录的**路由身份**（带插件前缀）。provider 保留记账时的写法，两者在
         // 裸名条目上可能不同；界面要区分两条同名路由时按 key 比，别按 provider 猜。
-        failed: failedList.filter(f => f.day === todayKey()).map(f => ({ key: f.key, provider: f.provider, model: f.model, count: f.count, code: f.code ?? null, reason: f.reason ?? null, at: f.at ?? null })),
+        failed: failedList.filter(f => f.day === todayKey()).map(f => ({
+          key: f.key, provider: f.provider, model: f.model, count: f.count,
+          code: f.code ?? null, reason: f.reason ?? null, at: f.at ?? null,
+          // until：这条失败记录还挡到什么时候。null = 额度耗尽那类要人工介入的失败，
+          // 一直挡到日界；数字 = 到期自动回到候选（软有效期，见 isFailureRecordLive）。
+          until: f.until === undefined ? null : (f.until ?? null),
+          // live：此刻是否还在挡住。已过期的记录不再列进「当前不可用」。
+          live: isFailureRecordLive(f),
+        })),
         // 临时失败（bili 限流闸门等）：带到期时刻，到点自动从列表消失。与当日失败分开展示，
         // 因为「等 10 分钟」和「等明天」是两件完全不同的事，混在一张表里会误导处置。
         temporaryFailures: listTemporaryFailures().map(e => ({
@@ -6295,6 +6956,10 @@ export function apply(ctx, config = {}) {
         traeShim: describeTraeShim(),
         // 豆包压缩 shim：接管、压缩比、回程原文是否取到
         doubaoShim: describeDoubaoShim(),
+        // Anthropic 协议兼容层：接管了哪些 adapter、压缩是否真的发生、还原回退次数
+        // （minimaxShim 是它的旧键，同一份现场）
+        anthropicShim: describeMinimaxShim(),
+        minimaxShim: describeMinimaxShim(),
         // CodeArts 凭据镜像：谁被镜像到哪几个 ref、上次成功/失败在什么时候
         resignBridge: describeResignBridge(),
         // 局域网转发：监听地址、可复制给客户端的 baseUrl、各路由累计与最近请求
@@ -6305,6 +6970,15 @@ export function apply(ctx, config = {}) {
         // 这两项缺一就先在这里暴露出来，而不是等真失败时才发现救不了。
         codeartsSelfHeal: await describeCodeartsSelfHeal(),
         failureLog: failureLog.slice(-10).reverse(),
+        // 自愈巡检现场：跑了没有、上次探了哪个模型、上次探通没有。
+        // 界面据此说明「失败记录会在探通后自动放行」，不必等日界。
+        selfHeal: {
+          enabled: selfHealTimer !== null,
+          intervalMs: SELF_HEAL_INTERVAL_MS,
+          minIntervalMs: SELF_HEAL_MIN_INTERVAL_MS,
+          pending: failedList.filter(f => f.day === todayKey() && shouldSelfHeal(f)).length,
+          lastProbe: [...selfHealLastProbe.entries()].slice(-10).map(([key, at]) => ({ key, at })),
+        },
         // 生效的默认并发上限（0 = 不限）；设置入口见 settings.defaultConcurrency
         defaultConcurrency,
         // config 里的出厂值：界面据此说明「当前是跟随 config 还是被改过」
@@ -6971,19 +7645,42 @@ export function apply(ctx, config = {}) {
         const body = JSON.parse((await readBody(req)) || '{}')
         if (!body.provider || !body.model) { sendJson(res, 400, { ok: false, error: 'provider / model 必填' }); return }
         const want = body.disabled !== false
-        let touched = 0
-        for (const g of groups) {
-          for (const m of g.models || []) {
-            // providerEquals：界面可能传注册表 id（ofm-qoder），分组条目是裸 'qoder'
-            if (!providerEquals(m.provider, body.provider) || m.model !== body.model) continue
-            if (want) m.disabled = true
-            else delete m.disabled
-            touched++
-          }
+        // 命中范围必须与「记账」同一口径：**严格路由身份**，绝不跨前缀。
+        //
+        // 这里原先用 providerEquals，它把裸名当成任意前缀的别名（`trae` ≡ `ofm-trae`
+        // ≡ `ct-trae` ≡ `caa-trae`）。于是在界面上点一次「禁用 ofm-trae」，会把同名的
+        // 另外几条路由一起钳住——三条不同账号池、不同额度的链路被一次点击拴死，
+        // 用户看到的就是「一个用不了，几个一起用不了」，而且解开时也得逐条点回去。
+        // 这正是 route-key.mjs 顶部点名要避免的「一个失败，两个一起失败」。
+        //
+        // 收敛逻辑在 resolveGroupEntryMatch（纯函数，可单独自检）：
+        //  · 有严格命中 → 只改那些，绝不碰别的路由；
+        //  · 没有严格命中但裸名只兜住 1 条路由 → 当唯一解改它（老配置写裸名的情形）；
+        //  · 裸名兜住 2 条以上 → **拒绝猜测**，409 + 候选，让界面带前缀重来。
+        //    默默全改是最坏的选项：用户看不到自己连带关了哪几条。
+        const entries = []
+        for (const g of groups) for (const m of g.models || []) entries.push(m)
+        const verdict = resolveGroupEntryMatch(entries, body.provider, body.model)
+        if (verdict.status === 'none') { sendJson(res, 404, { ok: false, error: '该模型不在任何分组里' }); return }
+        if (verdict.status === 'ambiguous') {
+          sendJson(res, 409, {
+            ok: false,
+            error: `「${body.provider}」不指向具体路由，命中了 ${verdict.candidates.length} 条同名路由；请带插件前缀指定其中一条`,
+            candidates: verdict.candidates,
+          })
+          return
         }
-        if (touched === 0) { sendJson(res, 404, { ok: false, error: '该模型不在任何分组里' }); return }
+        for (const m of verdict.targets) {
+          if (want) m.disabled = true
+          else delete m.disabled
+        }
         saveGroups()
-        sendJson(res, 200, { ok: true, provider: body.provider, model: body.model, disabled: want, groups: touched })
+        sendJson(res, 200, {
+          ok: true, provider: body.provider, model: body.model, disabled: want,
+          groups: verdict.targets.length,
+          // 命中裸名兜底时把实际改的是哪条路由回报给界面，按钮状态才显示得准。
+          targets: verdict.targets.map(m => ({ provider: canonicalProvider(m.provider), model: m.model })),
+        })
       } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
       return
     }
@@ -7073,6 +7770,39 @@ export function apply(ctx, config = {}) {
 
     if (path === `${API_PATH}/speedtest` && req.method === 'GET') {
       sendJson(res, 200, speedTestSnapshot())
+      return
+    }
+
+    /* ----- 自愈：立刻探测某个模型（或全部待探的），探通就放行 ----- */
+    //
+    // 后台巡检是兜底（最多每 2 分钟探一个），用户等不及时可以用这个立刻探一次。
+    // 带 provider/model 时只探这一个；不带就探一轮（至多一个）。
+    if (path === `${API_PATH}/failed/self-heal` && req.method === 'POST') {
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}')
+        if (body.provider && body.model) {
+          const provider = String(body.provider)
+          const model = String(body.model)
+          const key = failKey(provider, model)
+          selfHealLastProbe.set(key, Date.now())
+          const probe = await probeModel({ provider, model }, SELF_HEAL_PROBE_TIMEOUT_MS, new AbortController().signal)
+          if (!probe.ok) {
+            sendJson(res, 200, {
+              ok: false, recovered: false,
+              errorCode: probe.errorCode ?? null, error: probe.error ?? null,
+              reason: '探测失败：模型仍不可用，失败记录保持不变',
+            })
+            return
+          }
+          resetFailed(provider, model)
+          clearTemporaryFailure(provider, model)
+          ctx.logger.info(`[model-failover] 手动自愈探测 ${provider}/${model} 成功，已放行`)
+          sendJson(res, 200, { ok: true, recovered: true, provider, model })
+        } else {
+          const cleared = await runSelfHealRound()
+          sendJson(res, 200, { ok: true, recovered: cleared > 0, cleared })
+        }
+      } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
       return
     }
 
@@ -7187,18 +7917,34 @@ export function apply(ctx, config = {}) {
   }
   if (traeShimEnabled) {
     void (async () => {
-      try {
-        const shimModule = await import(TRAE_SHIM_MODULE + '?v=' + TRAE_SHIM_BUILD)
-        traeShimHandle = await shimModule.startTraeCompressShim({ ctx, logger: ctx.logger, port: traeShimPort })
-        const st = traeShimHandle.status()
-        if (st.effective === true) {
-          ctx.logger.info(`[model-failover] trae 压缩 shim 就绪：127.0.0.1:${st.port} 已接管 ${(st.targets ?? []).join('/')}（明文经 bili 压缩后还原 SOLO 发往上游）`)
-        } else {
-          ctx.logger.warn(`[model-failover] trae 压缩 shim 未接管任何 adapter：${(st.notes ?? []).join('; ') || '未知原因'}（TRAE 请求仍按未压缩直发）`)
+      // 启动可能要重试：TRAE 的 adapter 是在本插件之后才注册进 llm 注册表的，而
+      // shim 要在启动那一刻就扫一遍注册表才能接管它们。首启时扫不到是常态
+      // （shim 内部有对账定时器兜底），但**端口被占**会让整个启动失败——
+      // 那种情况下必须重试，否则压缩永久失效，TRAE 的上下文会无限膨胀
+      // （实测输入冲到 1,026,719 token，上游持续报 code=4026）。
+      const MAX_ATTEMPTS = 5
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (disposed) return
+        try {
+          const shimModule = await import(TRAE_SHIM_MODULE + '?v=' + TRAE_SHIM_BUILD)
+          traeShimHandle = await shimModule.startTraeCompressShim({ ctx, logger: ctx.logger, port: traeShimPort })
+          const st = traeShimHandle.status()
+          if (st.effective === true) {
+            ctx.logger.info(`[model-failover] trae 压缩 shim 就绪：127.0.0.1:${st.port} 已接管 ${(st.targets ?? []).join('/')}（明文经 bili 压缩后还原 SOLO 发往上游）`)
+          } else {
+            ctx.logger.warn(`[model-failover] trae 压缩 shim 未接管任何 adapter：${(st.notes ?? []).join('; ') || '未知原因'}（TRAE 请求仍按未压缩直发；shim 会继续对账接管）`)
+          }
+          return
+        } catch (err) {
+          traeShimStartError = String(err && err.message ? err.message : err)
+          if (attempt >= MAX_ATTEMPTS) {
+            ctx.logger.warn(`[model-failover] trae 压缩 shim 启动失败（重试 ${MAX_ATTEMPTS} 次仍不成功）：${traeShimStartError}`)
+            return
+          }
+          ctx.logger.warn(`[model-failover] trae 压缩 shim 启动失败（第 ${attempt}/${MAX_ATTEMPTS} 次）：${traeShimStartError}；稍后重试`)
+          // 退避后重试：端口冲突通常是旧实例还没退干净，给它一点时间。
+          await new Promise(resolve => setTimeout(resolve, 2000 * attempt))
         }
-      } catch (err) {
-        traeShimStartError = String(err && err.message ? err.message : err)
-        ctx.logger.warn(`[model-failover] trae 压缩 shim 启动失败：${traeShimStartError}`)
       }
     })()
   }
@@ -7233,6 +7979,42 @@ export function apply(ctx, config = {}) {
       } catch (err) {
         doubaoShimStartError = String(err && err.message ? err.message : err)
         ctx.logger.warn(`[model-failover] 豆包压缩 shim 启动失败：${doubaoShimStartError}`)
+      }
+    })()
+  }
+
+  /** /status 用；shim 还没起来时也要能说明原因 */
+  function describeMinimaxShim() {
+    if (minimaxShimHandle !== null) return { enabled: true, ...minimaxShimHandle.status() }
+    return {
+      enabled: false, installed: false, effective: false, port: minimaxShimPort,
+      startError: minimaxShimStartError,
+      reason: minimaxShimEnabled ? '启动中或启动失败（见日志）' : 'config anthropicShim=false（旧键 minimaxShim）',
+    }
+  }
+  if (minimaxShimEnabled) {
+    void (async () => {
+      try {
+        const shimModule = await import(MINIMAX_SHIM_MODULE + '?v=' + MINIMAX_SHIM_BUILD)
+        const startShim = typeof shimModule.startAnthropicWireShim === 'function'
+          ? shimModule.startAnthropicWireShim
+          : shimModule.startMinimaxCompressShim
+        minimaxShimHandle = await startShim({
+          ctx,
+          logger: ctx.logger,
+          port: minimaxShimPort,
+          hosts: minimaxShimHosts,
+          providers: anthropicShimProviders,
+        })
+        const st = minimaxShimHandle.status()
+        if (st.effective === true) {
+          ctx.logger.info(`[model-failover] Anthropic 协议兼容层就绪：127.0.0.1:${st.port} 已接管 ${(st.targets ?? []).join('/')}（Anthropic Messages 请求按 openai wire 经 bili 压缩后还原直发上游）`)
+        } else {
+          ctx.logger.warn(`[model-failover] Anthropic 协议兼容层未接管任何 adapter：${(st.notes ?? []).join('; ') || '未知原因'}（请求仍按未压缩直发）`)
+        }
+      } catch (err) {
+        minimaxShimStartError = String(err && err.message ? err.message : err)
+        ctx.logger.warn(`[model-failover] minimax 压缩 shim 启动失败：${minimaxShimStartError}`)
       }
     })()
   }
@@ -7339,7 +8121,11 @@ export function apply(ctx, config = {}) {
    * @returns {void}
    */
   function lanNoteFailure(candidate, failure) {
-    const provider = String(candidate.provider)
+    // provider 走 resolveRouteId：局域网转发的候选来自**分组条目原文**（用户写裸名
+    // 就是裸名）。不解析的话，落库的是裸名记录，会被「认所有同名路由」的兜底命中，
+    // 于是一条失败把同名的所有路由都挡住（ofm-trae 与 ct-trae 是两批账号、两套额度）。
+    // 解析后与 lanRuntime.keyOf（用 failKey）同一口径。
+    const provider = resolveRouteId(String(candidate.provider))
     const model = String(candidate.model)
     if (isCapacityFailure(failure)) {
       markCapacity(provider, model, failure?.message ?? CAPACITY_TIMEOUT_CODE)
@@ -7348,6 +8134,16 @@ export function apply(ctx, config = {}) {
     }
     if (isRequestRejectedFailure(failure)) {
       ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 的失败是请求被拒（${failure?.code ?? 'unknown'}），不记当日失败，直接换模型`)
+      return
+    }
+    // 本机链路故障：模型与账号池都好，坏的是本机这一段路。与会话侧同一套处置——
+    // 不记当日失败，只记一段短冷却，链路恢复后自动回到候选。
+    if (isLocalInfraFailure(failure)) {
+      markTemporaryFailure(provider, model, {
+        until: Date.now() + INFRA_FAILURE_COOLDOWN_MS,
+        reason: failureTextOf(failure) ?? String(failure?.code ?? ''),
+      }, failure?.code ?? 'LOCAL_INFRA')
+      ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 本机链路故障（${failure?.code ?? 'unknown'}），${Math.round(INFRA_FAILURE_COOLDOWN_MS / 1000)}s 后自动恢复（不记当日失败）`)
       return
     }
     markFailed(provider, model, failure)
@@ -7458,16 +8254,64 @@ export function apply(ctx, config = {}) {
   let biliRouterNote = ''
   /** 最近一次 bili 安装检测结果（/status 直接回传，没装 bili 时界面要能看到原因）。 */
   let biliDetected = null
-  /** 本插件接管 BILLION_CONTEXT_ATTACH 之前的原值；停池时原样还回去。 */
-  let biliAttachEnvPrevious
-  let biliAttachEnvOwned = false
+  /**
+   * 记下「本插件接管了附着宣告」，并把原值留给还原用。
+   *
+   * @param {string} value 写进 `BILLION_CONTEXT_ATTACH` 的 origin。
+   * @returns {void}
+   */
+  function ownAttachEnv(value) {
+    const previous = process.env['BILLION_CONTEXT_ATTACH']
+    ownedAttachPrevious = previous
+    ownedAttachValue = value
+    process.env['BILLION_CONTEXT_ATTACH'] = value
+  }
 
-  /** 把环境变量恢复成本插件接管之前的样子。重复调用无害。 */
+  /**
+   * 把环境变量恢复成本插件接管之前的样子。重复调用无害。
+   *
+   * 只还原**本插件自己写过、且环境里现在还是那条**的宣告：别人后来改过就不动它。
+   *
+   * @returns {void}
+   */
   function restoreAttachEnv() {
-    if (!biliAttachEnvOwned) return
-    biliAttachEnvOwned = false
-    if (biliAttachEnvPrevious === undefined) delete process.env['BILLION_CONTEXT_ATTACH']
-    else process.env['BILLION_CONTEXT_ATTACH'] = biliAttachEnvPrevious
+    if (ownedAttachValue === null) return
+    if (process.env['BILLION_CONTEXT_ATTACH'] !== ownedAttachValue) {
+      // 不是我们写的那条了（别人覆盖过）：留着不动，只放弃归属。
+      ownedAttachValue = null
+      ownedAttachPrevious = null
+      return
+    }
+    if (ownedAttachPrevious === undefined) delete process.env['BILLION_CONTEXT_ATTACH']
+    else process.env['BILLION_CONTEXT_ATTACH'] = ownedAttachPrevious
+    ownedAttachValue = null
+    ownedAttachPrevious = null
+  }
+
+  /**
+   * 路由绑不上/已经没了时**无条件**撤回附着宣告。
+   *
+   * 留着一条指向没人听的 origin 比没有宣告糟糕得多：bili 会拒绝派生兜底实例，模型流量
+   * 整片直连且不压缩（真机 09:33:12 起连续 `proxy respawn failed`）。这里不依赖「本挂载
+   * 是否写过」——旧挂载留下的那条同样要收干净。
+   *
+   * @param {number} routerPort 本插件的路由端口。
+   * @returns {boolean} 是否真的撤掉了一条。
+   */
+  function withdrawAttachEnv(routerPort) {
+    const current = process.env['BILLION_CONTEXT_ATTACH']
+    if (typeof current !== 'string' || current === '') return false
+    if (ownedAttachValue !== null && current === ownedAttachValue) {
+      restoreAttachEnv()
+      return true
+    }
+    if (current === `http://127.0.0.1:${routerPort}`) {
+      delete process.env['BILLION_CONTEXT_ATTACH']
+      ownedAttachValue = null
+      ownedAttachPrevious = null
+      return true
+    }
+    return false
   }
 
   /**
@@ -7476,8 +8320,13 @@ export function apply(ctx, config = {}) {
    * 同步是刻意的：bili 的附着校验在它自己的 bootstrap 之后（要发几次网络请求），
    * 而 `server.listen()` 在调用内就把套接字绑好。晚一拍就可能让 bili 校验时发现目标
    * 不可达——而它对「显式附着目标不可达」的处理是**不再派生第二个实例**，模型流量会一直失败。
+   *
+   * @param {object} [options] 可选项。
+   * @param {number} [options.readyTimeoutMs] 等线程绑上端口的时限；自愈巡检要传短值，
+   *   否则每次失败都把宿主事件循环钉住 10 秒。
+   * @returns {void}
    */
-  function prepareBiliRouter() {
+  function prepareBiliRouter(options = {}) {
     const eff = biliPoolEffective()
     if (!eff.enabled) return
     biliDetected = detectBiliInstall(eff.script)
@@ -7485,16 +8334,20 @@ export function apply(ctx, config = {}) {
       biliRouterError = biliDetected.reason
       return
     }
+    // 上一次挂载可能没来得及还原环境变量（`void stopBiliPoolNow()` 不等待）。先把自己
+    // 留下的那条收干净，否则它会被当成「原值」在绑定失败时原样还回去。
+    if (ownedAttachValue !== null) restoreAttachEnv()
     const signature = `${eff.routerPort}|${eff.lanePort}|${eff.stateDir}|${eff.homeMaxBytes}`
     if (biliRouter !== null && biliRouterSig === signature) return
     const portChanged = biliRouter !== null
     if (biliRouter !== null) {
-      biliRouter.stop()
+      // 同步停：新的路由马上要在同一个端口上绑定，旧线程必须先把监听套接字放掉。
+      biliRouter.stopSync()
       biliRouter = null
       biliRouterSig = null
     }
     try {
-      biliRouter = startBiliRouter({
+      const started = startBiliRouterThread({
         port: eff.routerPort,
         homePort: eff.lanePort,
         stateDir: eff.stateDir,
@@ -7502,18 +8355,33 @@ export function apply(ctx, config = {}) {
         // 设置页要显示会话名，而名字来自归属扫描；设置页只读状态、不发流量，
         // 所以让 status() 在扫描过期时自己补一次。
         refreshOnStatus: true,
+        ...(typeof options.readyTimeoutMs === 'number' ? { readyTimeoutMs: options.readyTimeoutMs } : {}),
         log: (line) => ctx.logger.info(`[model-failover] bili 路由：${line}`),
         onBindError: (error) => {
           // 端口没拿到就必须立刻撤回宣告：让 bili 附着到一个不存在的 origin 会把模型流量打死，
-          // 而它不会自己派生兜底实例。
-          restoreAttachEnv()
+          // 而它不会自己派生兜底实例。这里必须是无条件撤回——本挂载还没写过环境变量，
+          // 旧挂载留下的那条同样要收掉。
+          withdrawAttachEnv(eff.routerPort)
           biliRouterError = `路由端口 ${eff.routerPort} 绑定失败：${String(error && error.message ? error.message : error)}`
           ctx.logger.warn(`[model-failover] bili 路由不可用：${biliRouterError}`)
         },
       })
-      biliAttachEnvPrevious = process.env['BILLION_CONTEXT_ATTACH']
-      process.env['BILLION_CONTEXT_ATTACH'] = `http://127.0.0.1:${biliRouter.port}`
-      biliAttachEnvOwned = true
+      // 线程句柄是同步等绑定之后才返回的，所以「没绑上」在这里就能判定。
+      // 绝不能带着一个没在听的端口往下走：那会把附着目标宣告给一个死 origin。
+      if (started.listening !== true) {
+        biliRouter = null
+        biliRouterSig = null
+        if (withdrawAttachEnv(eff.routerPort)) {
+          ctx.logger.warn(`[model-failover] bili 路由：已撤回指向 ${eff.routerPort} 的附着宣告（端口没在听）`)
+        }
+        if (biliRouterError === null) {
+          biliRouterError = `路由端口 ${eff.routerPort} 没有绑上`
+          ctx.logger.warn(`[model-failover] bili 路由不可用：${biliRouterError}`)
+        }
+        return
+      }
+      biliRouter = started
+      ownAttachEnv(`http://127.0.0.1:${biliRouter.port}`)
       biliRouterSig = signature
       biliRouterError = null
       biliRouterNote = portChanged
@@ -7523,6 +8391,7 @@ export function apply(ctx, config = {}) {
     } catch (err) {
       biliRouter = null
       biliRouterSig = null
+      withdrawAttachEnv(eff.routerPort)
       biliRouterError = String(err && err.message ? err.message : err)
       ctx.logger.warn(`[model-failover] bili 路由启动失败：${biliRouterError}`)
     }
@@ -7565,22 +8434,45 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  /** 关掉池：先撤分流（流量立刻回到 bili 自己的单实例），再停 lane 与路由、还回环境变量。重复调用无害。 */
+  /** 正在进行中的停/起次数：自愈巡检看到它就这一轮不插手。 */
+  let biliPoolTransitions = 0
+
+  /**
+   * 关掉池：先收路由线程并撤回宣告，再停 lane。重复调用无害。
+   *
+   * 顺序和旧版**相反**，这是刻意的：卸载/重建时新挂载会立刻在同一个端口上起新路由，
+   * 旧线程必须先把监听套接字放掉。旧版先 `await handle.stop()`（要跨线程往返撤分流）
+   * 再 `await biliRouter.stop()`，而卸载路径又是 `void stopBiliPoolNow()` 不等待——
+   * 新挂载的 `prepareBiliRouter()` 于是绑不上端口，池再也起不来（真机 09:32:56 杀光
+   * 5 条 lane 之后就是这条）。`stopSync()` 用 `Atomics.wait` 等线程放掉套接字，调用返回
+   * 时端口已经空了。
+   *
+   * @returns {Promise<void>} 池句柄收完。
+   */
   async function stopBiliPoolNow() {
-    if (biliPoolHandle !== null) {
-      const handle = biliPoolHandle
-      biliPoolHandle = null
-      try { await handle.stop() } catch (err) {
-        ctx.logger.warn(`[model-failover] bili 池停止时出错：${String(err && err.message ? err.message : err)}`)
+    biliPoolTransitions += 1
+    try {
+      if (biliRouter !== null) {
+        const router = biliRouter
+        biliRouter = null
+        biliRouterSig = null
+        try { router.stopSync() } catch (err) {
+          ctx.logger.warn(`[model-failover] bili 路由停止时出错：${String(err && err.message ? err.message : err)}`)
+        }
       }
+      // 路由已经不在了，宣告必须当场撤回：留着它等于让 bili 守着一个没人听的 origin。
+      restoreAttachEnv()
+      if (biliPoolHandle !== null) {
+        const handle = biliPoolHandle
+        biliPoolHandle = null
+        try { await handle.stop() } catch (err) {
+          ctx.logger.warn(`[model-failover] bili 池停止时出错：${String(err && err.message ? err.message : err)}`)
+        }
+      }
+      biliRouterNote = ''
+    } finally {
+      biliPoolTransitions -= 1
     }
-    if (biliRouter !== null) {
-      biliRouter.stop()
-      biliRouter = null
-      biliRouterSig = null
-    }
-    restoreAttachEnv()
-    biliRouterNote = ''
   }
 
   /**
@@ -7593,11 +8485,16 @@ export function apply(ctx, config = {}) {
    * @returns {Promise<object>} 重建后的 /status.biliPool。
    */
   async function restartBiliPoolNow() {
-    await stopBiliPoolNow()
-    const eff = biliPoolEffective()
-    if (eff.enabled) {
-      prepareBiliRouter()
-      await startBiliPoolNow()
+    biliPoolTransitions += 1
+    try {
+      await stopBiliPoolNow()
+      const eff = biliPoolEffective()
+      if (eff.enabled) {
+        prepareBiliRouter()
+        await startBiliPoolNow()
+      }
+    } finally {
+      biliPoolTransitions -= 1
     }
     return describeBiliPool()
   }
@@ -7634,7 +8531,7 @@ export function apply(ctx, config = {}) {
       routerPort: eff.routerPort,
       stateDir: eff.stateDir,
       bili: biliDetected ?? detectBiliInstall(eff.script),
-      router: biliRouter === null ? null : biliRouter.status(),
+      router: biliRouter === null ? null : await biliRouter.status(),
       routerError: biliRouterError,
       note: biliRouterNote,
       startError: biliPoolStartError,
@@ -7660,10 +8557,97 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /* ==================== bili 池自愈巡检 ==================== */
+  //
+  // 池开着但路由/池没起来时自己再试一次。旧版**没有**这条路径：路由线程一旦没绑上
+  // （端口被占、插件重载竞态）或中途退出，`startBiliPoolNow` 就停在「路由未就绪」，
+  // lane 一条都不会再拉起，界面上只剩一句红字——真机 2026-12-11 09:32 之后整整 6 分钟
+  // 就是这个状态，只能重启宿主。
+  const BILI_POOL_WATCHDOG_MS = 30_000
+  /** 自愈时等路由线程绑端口的时限：巡检不该把宿主事件循环钉住 10 秒。 */
+  const BILI_POOL_WATCHDOG_READY_MS = 2_000
+  /** 连续失败后的退避，封顶 5 分钟：端口被别人占着时不该拿 spawn 当忙等。 */
+  const BILI_POOL_WATCHDOG_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000]
+  /** @type {NodeJS.Timeout|null} */
+  let biliPoolWatchdogTimer = null
+  let biliPoolWatchdogBusy = false
+  let biliPoolWatchdogFailures = 0
+  let biliPoolWatchdogNextAt = 0
+
+  /**
+   * 记一次自愈失败并安排下次重试。
+   * @param {string} reason 为什么没成功。
+   * @returns {void}
+   */
+  const scheduleBiliPoolRetry = (reason) => {
+    const backoff = BILI_POOL_WATCHDOG_BACKOFF_MS[Math.min(biliPoolWatchdogFailures, BILI_POOL_WATCHDOG_BACKOFF_MS.length - 1)]
+    biliPoolWatchdogFailures += 1
+    biliPoolWatchdogNextAt = Date.now() + backoff
+    ctx.logger.warn(
+      `[model-failover] bili 池自愈未成功（${reason}）；${Math.round(backoff / 1000)}s 后再试（第 ${biliPoolWatchdogFailures} 次）`,
+    )
+  }
+
+  /**
+   * 一轮自愈：路由没了就整套重建，池没起来就只补池。
+   * @returns {Promise<void>} 本轮结束。
+   */
+  const healBiliPool = async () => {
+    if (disposed || biliPoolWatchdogBusy || biliPoolTransitions > 0) return
+    if (Date.now() < biliPoolWatchdogNextAt) return
+    const eff = biliPoolEffective()
+    if (!eff.enabled) return
+    // 没装 bili 就别空转：每轮都要重新探测安装。
+    if (biliDetected !== null && biliDetected.installed === false) return
+    const routerDead = biliRouter === null || biliRouter.listening === false
+    const poolMissing = biliPoolHandle === null
+    if (!routerDead && !poolMissing) {
+      biliPoolWatchdogFailures = 0
+      biliPoolWatchdogNextAt = 0
+      return
+    }
+    biliPoolWatchdogBusy = true
+    try {
+      if (routerDead) {
+        // 池句柄引用的是那个已经死了的路由线程：它既发布不出去，撤分流也会抛错，
+        // 只能整套重建（lane 会被停掉再拉起，但此刻流量本来就已经断了）。
+        ctx.logger.warn(
+          `[model-failover] bili 池自愈：路由${biliRouter === null ? '没起来' : '线程已不在'}，重建路由与池`,
+        )
+        await stopBiliPoolNow()
+        prepareBiliRouter({ readyTimeoutMs: BILI_POOL_WATCHDOG_READY_MS })
+        if (biliRouter !== null) await startBiliPoolNow()
+      } else {
+        ctx.logger.warn('[model-failover] bili 池自愈：路由在听但池没起来，重新拉起池')
+        await startBiliPoolNow()
+      }
+      if (biliRouter !== null && biliPoolHandle !== null) {
+        biliPoolWatchdogFailures = 0
+        biliPoolWatchdogNextAt = 0
+        ctx.logger.info('[model-failover] bili 池自愈成功')
+      } else {
+        scheduleBiliPoolRetry(biliRouterError ?? biliPoolStartError ?? '路由或池仍未就绪')
+      }
+    } catch (err) {
+      scheduleBiliPoolRetry(String(err && err.message ? err.message : err))
+    } finally {
+      biliPoolWatchdogBusy = false
+    }
+  }
+
+  /** 启动自愈巡检（幂等）。 */
+  function startBiliPoolWatchdog() {
+    if (biliPoolWatchdogTimer !== null) return
+    biliPoolWatchdogTimer = setInterval(() => { void healBiliPool() }, BILI_POOL_WATCHDOG_MS)
+    if (typeof biliPoolWatchdogTimer?.unref === 'function') biliPoolWatchdogTimer.unref()
+  }
+
   if (biliPoolEffective().enabled) {
     prepareBiliRouter()
     void startBiliPoolNow()
   }
+  // 巡检与总开关无关地开着：设置页稍后把池打开时也该有自愈，关闭时它自己空转返回。
+  startBiliPoolWatchdog()
   /* ==================== CodeArts 凭据镜像 ==================== */
   //
   // 把 dsh-codearts 账号库里的 AK/SK/token 持续写进 bili 重签用的 credentials ref。
@@ -7721,7 +8705,12 @@ export function apply(ctx, config = {}) {
     })()
   }
 
-  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default)`)
+  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default + route key = provider+model with model-name normalization + failure self-heal probe)`)
+
+  // 自愈巡检：模型被记成当日失败后就不再参与路由，于是它再也没机会「成功一轮」来自
+  // 己清掉那条记录——没有这条巡检，失败记录只能等日界才消失，上游早就恢复的模型
+  // 会被一直挡住。巡检发最小探测请求，探通就放行。
+  startSelfHeal()
 
   /* ==================== 清理 ==================== */
   ctx.effect(() => () => {
@@ -7735,12 +8724,15 @@ export function apply(ctx, config = {}) {
     disposeError()
     disposeAgentError()
     disposeStop()
+    // 自愈巡检定时器随插件一起结束：卸载后不该再往上游打探测请求。
+    if (selfHealTimer !== null) { clearInterval(selfHealTimer); selfHealTimer = null }
     if (qoderShimHandle) qoderShimHandle.stop()
     if (qoderImageBudgetHandle) qoderImageBudgetHandle.stop()
     if (traeShimHandle) traeShimHandle.stop()
     if (doubaoShimHandle) doubaoShimHandle.stop()
     void stopLanGatewayNow()
     void stopBiliPoolNow()
+    if (biliPoolWatchdogTimer !== null) { clearInterval(biliPoolWatchdogTimer); biliPoolWatchdogTimer = null }
     if (resignBridgeHandle) resignBridgeHandle.stop()
     if (routeDisposer) routeDisposer()
     // 兜底闹钟随插件一起结束：卸载后既没人投递，也不该再留定时器

@@ -341,7 +341,7 @@ Providers Hub 的安装 spec 用插件市场里这条的包名 `dsh-providers-hu
 上面的「路由降级」只是避让；真正的解法是把 qoder 的请求改成 bili 认识的协议跑一趟：**明文进 bili，压缩完再还原成 qoder 的加密 wire**。落地成两段：
 
 1. **换掉请求**：`QoderEncryptedInfer#prepareInfer` 被替换，不再返回 WASM 加密请求，而是返回一个明文 OpenAI 请求指向本机 shim（`http://127.0.0.1:47001/qoder/<rid>/chat/completions`）。路径以 `/chat/completions` 结尾，正是 bili 原生通道认得的那几种之一；`rid` 放在路径段而不是查询串，因为中继层可能改写或剥离查询串。
-2. **压缩后还原**：这次 `fetch` 发生在会话回合内，bili 会带上会话归属、把 `messages` 压缩，再转发回 shim。shim 用压缩后的 `messages` 重建 qoder 的 `ask`（`history` 本来就是 OpenAI 形状，映射几乎是恒等变换，系统消息、工具定义、采样参数原样带回），调用**原始** `prepareInfer` 重新加密，用 `node:https` 直连 qoder，再把上游的包装 SSE 拆成裸 OpenAI 帧穿回 adapter。凭据不需要复制——shim 复用的正是被截获的那个 WASM 上下文（`this`）。
+2. **压缩后还原**：这次 `fetch` 发生在会话回合内，bili 会带上会话归属、把 `messages` 压缩，再转发回 shim。shim 用压缩后的 `messages` 重建 qoder 的 `ask`（`history` 本来就是 OpenAI 形状，映射几乎是恒等变换，系统消息、工具定义、采样参数原样带回），调用**原始** `prepareInfer` 重新加密，用 `node:https` 直连 qoder，再把上游的包装 SSE 拆成裸 OpenAI 帧穿回 adapter。凭据不需要复制——shim 复用的正是被截获的那个 WASM 上下文（`this`）。**bili 对请求的其它改写也一律听它的**：工具表以它为准（它注入的 ACP 压缩工具就靠这个让模型认识契约；它返回空数组表示这轮不给工具，就删掉而不是把原表发回去）、输出预算以 `max_completion_tokens` 优先（它会按窗口夹紧）、`reasoning_effort` 原样回填。
 
 **响应方向为什么要拆包**：qoder 的响应是 OpenAI 形状的 SSE 外面包了一层信封（`data:{"headers":…,"body":"<真正的 JSON>"}`），adapter 自己有 `unwrapQoderEnvelopeStream` 会拆，但 bili 读的是**同一份字节**、只认裸 OpenAI 帧。包装帧里既没有 `choices` 也没有 `finish_reason`，bili 到 EOF 都等不到终止事件，判「流被截断」，于是丢掉本地的 reply 记录并塞一条 in-band error 给客户端。所以 shim 逐帧拆信封、丢掉 `firstTokenDuration`/`serverDuration` 这类计时心跳、把信封内的错误摊平成 `{code,message,type:'model_error'}`，并按 `\n\n` 分帧（**只给 `\n` 会让 bili 把多帧并成一段解不出来**，这正是「stream truncated」的真因）。拆完之后两种解析器都满意：bili 看到标准帧（含 `data: [DONE]`），adapter 的 unwrap 对裸帧原样放行。非 `text/event-stream` 的响应（错误回包）原样穿回，不拆。
 
@@ -522,12 +522,28 @@ TRAE 的推理请求走自己的 SOLO wire：`POST /api/agent/v3/llm_utils_chat`
 3. **压缩后还原 SOLO**：shim 拿到的是**已经被压过**的 OpenAI body，以**原始 SOLO body 为底**还原（只覆盖 `messages` / `tools` / 采样字段，保住 `config_name`、`function` 通道与 Max 模式那几项），再用**原始请求头**直发上游——刻意绕开 bili，免得它按 OpenAI 协议把 SOLO 请求再改写一次。
 4. **回程重建成 SOLO SSE**：实测 bili 的返回腿只透传 OpenAI `data:` 帧，SOLO 的 `event:` 行会被整段丢弃。所以 shim 把上游 SOLO SSE 转成 OpenAI SSE 写回，包装器拿到响应后再**本地**把 OpenAI SSE 重建为 SOLO 事件交给 adapter —— adapter 看到的永远是自己认识的那套事件。
 
-**任何一步失败都退回原始行为**：转换失败、body 不是字符串、shim 没起来、上游非 SSE —— 一律把原始 `fetchImpl` 的响应原样交给 adapter。回环请求本身抛错时**不吞**，原样抛回 adapter 的 `TRANSPORT` 分支（那里本来就有重试与换号）。端口被占是常见触发（旧实例没退干净、或另一份部署用了同一个端口），shim 把它折成可捕获的失败并还原已装的包装，原因进 `/status.traeShim.startError`。
+**任何一步失败都退回原始行为**：转换失败、body 不是字符串、上游非 SSE —— 一律把原始 `fetchImpl` 的响应原样交给 adapter。回环请求本身抛错时**不吞**，原样抛回 adapter 的 `TRANSPORT` 分支（那里本来就有重试与换号）。
+
+**端口被占不再等于「压缩永久失效」**。这一条改过，原因是它造成过一次真实故障：2026-12-09 的宿主启动时 `127.0.0.1:47011` 已被占（日志：`trae 压缩 shim 启动失败：listen EADDRINUSE`），于是
+
+- shim 整体启动失败 → **一条 `接管` 日志都没有** → 它从未接管任何 adapter；
+- 而原实现在 listen 失败的分支里调 `stop()`，`stop()` 会 `clearInterval` 清掉对账定时器 —— 于是那句「会继续重试」是**空话**；
+- 结果是 TRAE 全程**没有任何压缩**：`metrics.jsonl` 里 `ofm-trae` 的 20,208 个成功样本 `cacheReadTokens` **一个都没有**，输入 token 的 p90 是 122,851、峰值 1,026,719（该模型窗口 200K，超 5 倍），上游随后持续报 `code=4026`（上下文超限）。
+
+现在的处置是三条：
+
+1. **换端口继续**：首选端口被占就往后试（`portCandidates`，同段连号，最多 4 个），换端口后**重建 impl**（它的 origin 是按首选端口算的，不重建就会把请求发到没人在听的端口上，表现为连接被拒而不是「没有压缩」）。压缩因此继续生效。
+2. **定时器不再随失败而死**：listen 失败时**不**调 `stop()`，只还原包装，并把状态槽立起来（槽里有 `rebind` 与 `retryListen`）。定时器下一轮会再扫注册表、再试一次监听。
+3. **端口腾出来后自动恢复**：`retryListen` 在定时器里被调用，端口空出来就重新监听并立刻对账接管。
+
+宿主侧还有一层兜底：启动失败会**重试 5 次**（退避 2s×n），因为端口冲突通常是旧实例还没退干净。
+
+**没接管时的保护**：TRAE 的端点不在 bili 白名单里，所以「shim 没接管」= **完全没有压缩**。这时插件会把 TRAE **降为分组里的兜底候选**（`/status.compressionGuard.protocolGaps` 列出原因），而不是让它排在前面把整轮对话拖死——`compaction-basic` 被 bili 关掉后，历史只涨不降，直到上游报上下文超限。
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `traeShim` | `true` | 总开关。关掉后 TRAE 回到「DIRECT 直发、没有压缩」 |
-| `traeShimPort` | `47011` | shim 监听端口，只绑 `127.0.0.1` |
+| `traeShimPort` | `47011` | shim 首选监听端口，只绑 `127.0.0.1`；被占时自动往后试（`47012`、`47013`…），实际端口看 `/status.traeShim.port` |
 
 与 qoder shim 的差别值得知道：
 
@@ -536,6 +552,45 @@ TRAE 的推理请求走自己的 SOLO wire：`POST /api/agent/v3/llm_utils_chat`
 - **它按 adapter 实例记包装**（`WeakMap`）。adapter 被它自己的 fiber 重启换掉后，旧实例会被回收，新的那份由 10 秒一轮的对账定时器重新认领（`rebindTicks` 是已重试的拍数）。
 
 取证只看一个字段：`/status.traeShim.folded`（正文真的变短的次数）。`compacted` 会把 bili 注入系统提示也算成「变了」，涨了不等于压了；`intercepted` 只说明请求被改道，不说明压缩真的发生。`lastExchange` 给最近一次往返的 `beforeCount` / `afterCount` / `beforeContentChars` / `afterContentChars` / `contentShrank` 与逐条 `diff`；`returnLeg` 分开记「bili 回了几帧 OpenAI」（`openAiFrames`）、「我们重建出几帧 SOLO」（`soloFrames`）、「重建失败/空重建」（`rebuildErrors` / `emptyRebuilds`）——回程出问题时，看这三者就能分清是 bili 没回还是回了没转出来。
+
+**压缩有没有真的生效，看 `cacheReadTokens` 更直接**：`metrics.jsonl` 里每条采样都带它。实测 `ofm-trae` 压缩失效期间是 **0/20208**，而天然走 `/v1/messages` 的 minimax 是 **11738/11761**（见下节）。
+
+### Anthropic 协议兼容层（跨 wire 切换把折叠状态作废）
+
+bili 按端点把 wire 分成两族：`/v1/messages` ⇒ **anthropic wire**，`/chat/completions` ⇒ **openai wire**，而**折叠状态是按 wire 记账的**。minimax 是这套环境里最典型的 Anthropic 协议用户（`/mavis/api/v1/llm/v1/messages`），**任何**走 Anthropic Messages 的渠道都有同一个问题，所以这一层按**端点**接管，不按渠道名。
+
+问题出在**会话中途跨 wire 换模型**。本插件把一条已经跑了很多轮的会话从 deepseek 切到 minimax 时，`bili.log` 里是这么一条链：
+
+```
+[lane-switch] wire changed openai -> anthropic (switch #1)
+[dsh-client] msgid envelope stamped on full-resend … (2799 ids, anthropic wire)
+[msgid] aligned kept=0 appends=2799 vanished=0(compressed=0)
+[acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased
+```
+
+已提交的折叠被**整体作废**，那一轮把整段历史原样发给上游：真机 2026-12-10 是 `inbound=10.1MiB, outbound=9.1MiB`、`outbound ~2,087,660 tokens vs window 1,000,000`，minimax 回 `invalid params, context window exceeds limit (2013)`；切回 openai 模型压缩立刻恢复——这正是「同一会话用 minimax 不压缩、换别的模型就压缩」的成因。
+
+shim 的做法是**把协议差异挪到压缩的两端**，让会话在 bili 侧永远是 openai wire：
+
+1. **接管**：包住 adapter 取 fetcher 的接缝，按优先级试 `fetcherFor(accountId)` → `options.fetchImpl` → `options.fetchFor(accountId)`（三种都没有的适配器不碰，原因写进 `/status`）。接管条件很窄：URL 的 **pathname** 以 `/v1/messages` 或 `/messages` 结尾且 method 为 POST；拉目录、刷新凭据、签到、`count_tokens` 一律透传。
+2. **折成 OpenAI 进 bili**：把 Anthropic body 折成 OpenAI body，用**全局 `fetch`**（bili 的 dsh-native 补丁就挂在它上面）请求本机 `http://127.0.0.1:47041/minimax/<rid>/chat/completions`。路径以 `/chat/completions` 结尾、又是会话内发起的 POST，bili 会改写进代理并压缩。
+3. **压缩后还原 Anthropic**：shim 拿到**已压缩**的 OpenAI body，以**原始 Anthropic body 为底**还原，再用**原始请求头**经 `node:https` 直发上游——**刻意绕开 bili**，否则它会按 anthropic wire 再改写一次，等于把刚修好的 wire 又切回去。还原时逐条守住 Anthropic 的硬约束（`tool_result` 紧跟它的 `tool_use`、孤儿块两边都删、不出现连续同角色、首条必须是 user），守不住就**整轮改用原始 body 直发**（那一轮不压缩，但绝不发一个会被 400 的序列）。**除 `messages` / `system` 外，bili 对请求的其它改写也必须听它的**：`tools`（ACP 通道会往工具表里增删/改写，模型靠它认识压缩工具的契约；丢了模型就会照着系统提示猜，实测反复提交被 `no net shrink` 拒收的折叠）、`max_tokens`（bili 会按窗口夹紧）、采样参数与 `tool_choice`。同名工具以原始对象为底还原，保住 OpenAI 形状里没有的字段（如 `cache_control`）。
+4. **回程不走 bili**：bili 的返回腿只透传 OpenAI `data:` 帧，Anthropic 的 `event:` 行会被整段丢弃。所以 shim 逐帧把上游 SSE 折成 OpenAI chunk 写回（**必须逐帧流式**，攒完整段会让 bili 的 first-byte 看门狗与 adapter 的首字超时整轮收不到字节），同时把上游**逐字节原文**留在进程内；包装器拿到响应后把那份原文**流式**交回 adapter——压缩只作用于上行，下行零损耗。
+
+**任何一步失败都退回原始行为**：折不成 OpenAI、shim 没起来、回环请求失败、还原不合法——一律按原始请求直发；上游的非 2xx 与流内错误原样穿回，绝不改写成别的码。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `anthropicShim` | `true` | 总开关。关掉后回到「按 anthropic wire 直发」，会话中途跨 wire 换模型仍会丢折叠（旧键 `minimaxShim` 继续认） |
+| `anthropicShimPort` | `47041` | shim 监听端口，只绑 `127.0.0.1`（避开局域网网关 47021、豆包 47031、trae 47011；旧键 `minimaxShimPort`） |
+| `anthropicShimHosts` | `[]` | 追加允许接管的上游站点。默认只接管 `agent.minimax.cn` / `api.minimaxi.com` 这类直连站（旧键 `minimaxShimHosts`） |
+| `anthropicShimProviders` | `[]`（= 全部） | 收窄接管范围用的裸 id 列表。默认接管**全部**渠道——判据在端点上，不在渠道名上 |
+
+⚠️ **为什么默认只接管直连站**：shim 的上行腿用 `node:https` 直连，**不经过** adapter 那个按 `(channel, accountId)` 选代理的隔离传输。国际站（`agent.minimax.io`）既要走账号代理、又会对所有路径回 `307 → agent.minimaxi.com`（跨 origin 跟随会剥掉 `Authorization`），所以默认不接管；需要时把站点加进 `anthropicShimHosts`（shim 自己跟随重定向并原样保留请求头）。
+
+取证看 `/status.anthropicShim`（旧键 `minimaxShim` 是同一份）：`folded`（正文真的变短的次数）、`rebuildFallback`（还原不合法、改用原始 body 的次数）、`returnLeg.restored`（取回了几份上游原文）、`lastExchange`（最近一次往返的条数与正文字符数前后对比）、`targets` / `notes`（接管了哪些 adapter、哪些没接管及原因）。`compacted` 会被 bili 注入的提示词误导，涨了不等于压了。
+
+反过来，**路径不在白名单里的协议**才是另一类需要 shim 的：TRAE 的 SOLO wire（`/api/agent/v3/llm_utils_chat`）、豆包的 `/chat/completion`（单数）、qoder 的 WASM 加密端点——这三家各有各的原因，各有自己的 shim。
 
 ### 豆包压缩 shim
 
@@ -608,9 +663,13 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 
 **`sticky.json` 的 `v` 从 3 升到 4，旧表整表作废**：v3 的槽位算法与"探测失败就重新分配"是绑在一起的，升级后不能沿用它的映射，否则会把已经分裂的会话继续按旧映射乱派。v4 启动时粘性表为空，靠归属扫描把每条会话收回它此刻真正有状态的那台，顺带把已经分裂的状态愈合掉（一个会话只认一台）。
 
-- **粘性**：按会话 id（`x-bili-plugin-conversation`，兜底 `x-bili-session`）钉死在一个实例上；压缩状态按会话存在**各自**的 `index.db` 里，会话漂移等于丢缓存前缀、整段重发。粘性表落盘（`sticky.json`，`v:4`），重启后前缀缓存仍落在同一台。**粘性只会被"这条会话第一次被认领"写一次，之后任何健康抖动都不许改写它**：归属的那台暂时没通过探测时，这一条交给默认实例跑（`degradedHome` 计数），粘性原样留着，等那台回到健康列表就自动回去。旧版会在探测超时后把会话重新分配到别的 lane，于是同一个会话在两台实例上各有一份状态——那正是"压缩状态被撕成两份"的根因。
-- **归属扫描**：除了粘性表，路由还会扫**默认实例 + 所有见过的 lane** 的会话索引（`/__bili/sessions`，TTL 5 秒、单台超时 800 毫秒），按 `requests` 最大的那台认领"索引里已经有它"的会话（`adoptedOwner` 计数）。它与粘性表互为兜底：粘性表丢了（比如升级作废了旧表）也能靠扫描把会话收回原位，而不是当新会话重新分配。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
+- **粘性**：按会话 id（`x-bili-plugin-conversation`，兜底 `x-bili-session`）钉死在一个实例上；压缩状态按会话存在**各自**的 `index.db` 里，会话漂移等于丢缓存前缀、整段重发。粘性表落盘（`sticky.json`，`v:4`），重启后前缀缓存仍落在同一台。**粘性只会被"这条会话第一次被认领"写一次，之后任何健康抖动都不许改写它**：归属的那台暂时没通过探测时，这一条仍然先发给它；连接建不起来时**如实失败**（503，`ownerDown` 计数）并通知池立刻修复那台，粘性原样留着。改发默认实例等于让默认实例也长出一份状态，那正是"压缩状态被撕成两份"的根因（真机 2026-12-10：`bili.log` 里几十条 `split-brain`，随后那一轮把 2M token 原样发给 1M 窗口的 minimax，回 `context window exceeds limit (2013)`）。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
+- **id 的两种写法是同一条会话**：bili 的插件车道把会话存成 `session-<uuid>`、模型车道存成裸 `<uuid>`，而请求可能带其中任何一种。粘性表与归属表现在按**裸 id 归一**查（三种写法都试）：按字面量查会让另一半流量认不出这条会话，于是被当成新会话——分到别的 lane，或在体积超过 `biliPoolHomeMaxBytes` 时被丢回默认实例，两条路都会给它造出第二份状态。
+- **分裂会话只喂一台**：归属扫描会把"同一会话在多台实例上各有索引行"这件事记成 `copies`；一旦发现，路由挑一台当唯一归属（优先粘性里已经在喂的那台，否则请求数最多的），并把两种 id 写法（裸 id 与 `session-` 前缀）都钉到它上面——不这样做的话，请求带哪种写法就会喂到哪台，两份状态继续互相覆盖。副本自己不删、只是不再接收新回合；`/__bili/status` 的 `splitSessions` 列出这些会话、它们各副本的端口与请求数，首次发现时打一条日志。
+- **归属扫描**：除了粘性表，路由还会扫**默认实例 + 所有见过的 lane** 的会话索引（`/__bili/sessions`，TTL 5 秒、单台超时 2 秒——bili 是在自己的事件循环上用同步存储调用回答它的，实测一次 ingest 能卡 3.6s，时限太短会把"忙"读成"读不到"），按 `requests` 最大的那台认领"索引里已经有它"的会话（`adoptedOwner` 计数）。它与粘性表互为兜底：粘性表丢了（比如升级作废了旧表）也能靠扫描把会话收回原位，而不是当新会话重新分配。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
 - **死掉的 lane 会退役**：一台永久读不到索引、且已经不在发布列表里的 lane，连续三次扫描都读不到就**移出扫描目标**（状态里的 `retiredLanes`），之后每 30 秒试探一次、能读到就重新纳入。不这样做的话"读不全"会永远成立，一台死 lane 就能让整个池悄悄退回单实例。仍在发布列表里的 lane 不归这条规则管——先由健康探测摘掉，才轮到退役。
+- **停了会自己回来（守护巡检）**：`ensureLanes` 只在池重建时跑一次，所以进程死掉之后没有任何人会再拉起它——健康探测只把它从发布列表里摘掉，路由就把全部流量交给默认实例，界面上的表现就是「lane 停了、而且不会恢复」（2026-12-09 真机：18800 / 18801 停了一天）。现在另有一个守护定时器（周期取 `biliPoolHealthMs`，最少 5 秒）逐条修复：**判定依据是端口而不是 pid**——Windows 几分钟就会把 pid 号发给别的进程，早死的 lane 留下的 pid 常常「还活着」而端口 `ECONNREFUSED`；反过来端口应答就是权威证据（池也可能继承一个不是它 spawn 的实例）。触发条件两种：进程记录已失效且端口不应答，或者进程还在但**连续 60 个健康间隔**（默认 5 分钟）都不应答应答（这个阈值比摘除用的 3 次宽松得多：bili 折长会话时探测超时是常态，按三次就杀等于在用户正用它时换掉进程——真机 2026-12-10 就是按 60 秒的阈值把正在折 10 MiB 会话的 lane 一轮一轮杀掉，每次重启又让路由拒连、进而把会话撕成两份）。判定"这一轮没应答"之前还会给一次 5 秒的宽裕探测（扫描读不到时单独再探一次），`ensureLanes` / `ensureLane` 判楔死之前同样先耐心探三次。重启走 `ensureLane`，规则与全量那一遍完全一致：端口有人应答就 kept、pid 回收了绝不杀、真楔死才 kill。**一次只修一条**（几条同时冷启动会互相抢 CPU，把还活着的 lane 一起拖慢），失败按 30s → 1m → 2m → 5m → 10m 退避，起不来就把原因写进 `/status.biliPool.revive`（`attempts` / `nextAt` / `error`）。路由一旦看到某条会话的归属实例拒连，会**立刻**通知池修那一条，不等下一个健康间隔。
+- **启动中不算失败，也绝不许重 spawn**：真机 2026-12-11 的 lane-3 `index.db-wal` 有 **106 MB**（其它 lane 只有 26–41 MB），启动期的 WAL 恢复满 CPU 跑十几分钟，而 `startTimeoutMs` 只有 90 秒。于是三条规则叠加成「永远起不来」：超时记 `failed` → 保活按「进程活着但端口不应答」连续 60 次判楔死、**kill 掉重起**（106 MB WAL 又从头恢复）→ `ensureLane` 在「进程活着、端口还没开」时**再 spawn 第二个**去抢同一个库。现在：① 超时但进程仍在 ⇒ 记 `starting`（不是 failed），不杀不重 spawn，继续观察；② 进程活着 + 端口未开 + 距 `startedAt` 还在 **20 分钟启动宽限期**内 ⇒ 按「启动中」处理，同样不杀不重 spawn；③ **楔死判定先看 CPU**：进程在满负荷工作（两次采样间 CPU 持续增长）就按「忙」放过，连续 40 次（约 20 分钟）仍不应答才真的重启。
 - **子代理（fork）跟随父会话**：`POST /__bili/plugin/fork` 的 body 用 `parentConversationId` / `childConversationId`，路由按**父**的归属选实例，并把**子**会话粘到同一台——否则子代理的模型请求会被当新会话分到别的 lane，父会话折叠好的块继承不到（bili 在目标实例上找不到父就 `starting fresh`）。父认不出就整条走默认实例并把子钉在默认实例；目标实例拒连则回退默认实例并把子改钉在默认实例。fork body 带父前缀可能很大，路由只读前 64 KiB 取 id、其余流式转发。
 - **工具调用只在 body 里带会话 id**：`POST /__bili/plugin/tool` 一个会话头都不带，只有 `{conversationId}`。路由因此会**读小型控制请求的 body**（≤64 KiB）取身份；模型请求绝不缓冲。
 - **控制面认会话、不认回合**：已经分到某个实例的会话，它的控制面就去那台（粘性表和归属扫描都认）；认不出会话的（watcher 注册、`/status`、manifest、关机）留在 bili 自己的默认实例上，那里是它 attach 的家。**绝不拿 `x-bili-turn-id` 选实例**。
@@ -618,9 +677,9 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 - **老会话不搬**：首次见到的会话要过两道闸——所有实例的会话索引里都没有它，且请求体不超过 `biliPoolHomeMaxBytes`（默认 1 MiB）；体积未知（chunked）也一律留在原地。
 - **槽位固定**：新会话按 `hash(会话 id) % 16 % 当前 lane 数` 选槽位。lane 数量变化只会让一部分会话换槽位，而不是像旧版那样**全部**会话重新洗牌。
 - **不缓存流**：请求体可达数 MiB，SSE 逐帧直通，首字延迟不受影响。
-- **失败姿态**：lane 在**一个字节都没发出去**之前拒连，就改回默认实例重发一次；一旦已经发出，绝不重放（重放等于重复一次非幂等生成）。一个 lane 都没有时路由照样工作，一切交给默认实例。
+- **失败姿态**：lane 在**一个字节都没发出去**之前拒连时，按"这条会话有没有状态"分三种处置——**已有归属的会话**（粘性或索引认领来的）重试那台几次后**如实回 503**，并通知池立刻修复它，绝不改发别的实例；**刚分配、哪儿都没有状态的新会话**改由默认实例接手，并**改钉**在默认实例（不改钉的话下一轮它又会被分回那台，那时它已经有状态了）；没有归属的控制面流量照旧回默认实例（`fallbackHome` 计数）。一旦已经发出字节，绝不重放（重放等于重复一次非幂等生成）。一个 lane 都没有时路由照样工作，一切交给默认实例。
 - **lane 目录互不共享**：每个 lane 用自己的 `BILI_SESSIONS_DIR`（`<stateDir>/lane-N/sessions`）。bili 对"两个进程写同一个 sessions 目录"只 warn 不拦（#394），靠自律。默认实例不设这个变量，用的是 bili 自己的 `sessions.dir`。
-- **健康探测走本地接口**：探测打的是 `/__bili/sessions`（实例自己回答），不是通用路径——不认识的路径会被 bili 转发到模型上游，存活判定就会依赖网络与上游心情，还会把 bili 日志刷满转发的 403。判定口径仍是「有 HTTP 响应且不是 5xx 就算活着」。**进程没了立即摘除；活着但没应答要连续三次才摘**——单次探测超时就把 lane 摘掉，会让它上面所有会话一起"失忆"。
+- **健康探测走本地接口，且先用便宜端点**：存活判定先打 `/__bili/health`（实例从内存回答，实测 15ms），只有它不应答才退到 `/__bili/sessions`（要读整张会话索引，实测默认实例 ~350ms，而且是同步存储调用，会卡住实例自己的事件循环）。两个都是实例自己回答的本地接口，不是通用路径——不认识的路径会被 bili 转发到模型上游，存活判定就会依赖网络与上游心情，还会把 bili 日志刷满转发的 403。判定口径仍是「有 HTTP 响应且不是 5xx 就算活着」。**进程没了立即摘除；活着但没应答要连续三次才摘**——单次探测超时就把 lane 摘掉，会让它上面所有会话一起"失忆"。池启动与单条修复用的耐心探测（`probePatiently`）与健康巡检同一口径：先 health、不应答再索引读。
 - **面板是单实例视角**：bili 的 `/__bili/` 面板只显示**它自己库里**的会话。被分到 lane 的会话要看它得去那台的端口；设置页的池卡片直接列出"会话 → 端口"，点端口即开对应实例的面板。
 
 代价与前提，打开前先认：
@@ -649,7 +708,7 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 
 **怎么确认它在工作**：`GET /status` 的 `biliPool` 段给出 `attached`、`bili`（安装检测结果）、`router`（`listening` / `port` / `byPort` 各实例实际分流计数 / `modelRouted` / `modelHome` / `keptIndexed` / `keptNoIndex` / `degradedHome` / `adoptedOwner` / `forkRouted` / `forkHome` / `controlLane` / `fallbackHome` / `sticky` / `indexComplete` / `errors`），以及每个 lane 的 `alive`/`health`。`attached: false` 时 `reason` 会说清是路由没绑上、bili 没装、还是 lane 全都没通过探测。
 
-新增的几个计数怎么读：`adoptedOwner` 是靠归属扫描认领回来的会话数（粘性表里没有、但某台实例的索引里有它）；`degradedHome` 是"归属实例暂时不可用、这一条交给默认实例跑但粘性没动"的次数；`keptNoIndex` 是"归属扫描没读全、因此没敢新分配"的次数；`forkRouted` / `forkHome` 是子代理采纳请求分别去了 lane 还是默认实例；`indexComplete` 为 `false` 说明至少有一台实例的索引读不到，此刻新会话会一律留在默认实例；`retiredLanes` 列出已被移出扫描目标、正在被低频试探的 lane 端口。
+新增的几个计数怎么读：`adoptedOwner` 是靠归属扫描认领回来的会话数（粘性表里没有、但某台实例的索引里有它）；`degradedHome` 是"归属实例暂时不可用、这一条先发给它、连接建不起来才回落默认实例"的次数（`ownerTried` 是其中真的先试了归属实例的次数）；`keptNoIndex` 是"归属扫描没读全、因此没敢新分配"的次数；`forkRouted` / `forkHome` 是子代理采纳请求分别去了 lane 还是默认实例；`indexComplete` 为 `false` 说明至少有一台实例的索引读不到，此刻新会话会一律留在默认实例；`retiredLanes` 列出已被移出扫描目标、正在被低频试探的 lane 端口；`splitSessions` 列出跨实例分裂的会话及各副本。
 
 判断"真生效"只看两个数：**发过消息之后 `router.requests` 必须增长，且 `router.modelRouted` 增长**。`requests` 一直是 0 说明 bili 没有附着到路由上（多半是宿主启动时本插件还没绑好端口，或路由端口在它校验之后才生效）——此时池等于没接管，重启宿主即可。`requests` 增长而 `modelRouted` 不增长，说明流量都按规则留在了默认实例（全是老会话或体积超限），这也是正确行为。
 
@@ -695,6 +754,34 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 - **不开 `mmap_size`。** 它确实能跳过页拷贝、读多场景收益明显，但有真实事故记录：SQLite 3.7.0 引入、3.51.3 才修复的 WAL-reset race，在多连接同时写/checkpoint 同一个文件时会被 mmap 放大成结构性损坏。池里每个实例的库都有并发读写与 checkpoint，不值得拿会话数据去换。
 - **不调 `wal_autocheckpoint`、不对 bili 的库跑 `PRAGMA optimize`。** 前者会放大 WAL、拖慢读；后者要对正在运行的库做写操作（写 `sqlite_stat1`），需要你明确拍板才该动，不该由插件悄悄做。
+
+### egress 账本与身份看护（`bili-egress-guard.mjs`）
+
+打开 `rollout.features.egressPlane` 后，bili 会把每轮请求记成一份 op log，下一轮用它回放，不再整份重扫 messages 投影——入站 12 MiB 的会话，local 从 ~2 s 降到 ~1.4 s，稳态提速主要来自这里。
+
+但身份校验要求"同一内容永远同一个 id"。dsh 客户端只有把出站报文与 bili 账本逐条对齐成功时才会盖 `biliMsgIds`；没盖的那一轮，bili 用内容哈希现造 id。会话折叠（压缩）过一次之后，同一段内容在新位置得到新哈希，撞上折叠前的账本行，直接 400 `egress_identity`（`bytes were not recorded`）；客户端按同一份 body 重试，就变成 5–6 秒一轮的 400 死循环。
+
+`bili-egress-guard.mjs` 是这条链路的自愈补丁：跟随 bili 日志，见到该 400 就对那条会话 `POST /__bili/egress/reset { sessionId }`，清掉账本，下一轮从空账本 bootstrap。代价是该会话下一轮要整份记一次账，所以按会话 5 分钟、全局 20 次/小时限速。
+
+路由器在链路里先清账再重放之后，日志里的同一条 400 往往已经被它修好了；看护这时再清只会拿到 `hadLog: false`（账本本来就是空的）。这种「清了个空」的 reset 记为 `noop`，**不占全局限额**——否则一次重启后的集中故障就能把 20 次/小时的额度用光，真正卡住的会话反倒轮不到。只有真的删掉了账本行（`hadLog: true`）才计入额度。
+
+池启动时自动 spawn 它（单实例，pid 在 `bili-state/egress-guard.pid`，日志 `bili-state/egress-guard.log`）。
+
+它不能替客户端造 id：id 的语义是 bili 账本里的身份，mfm 既看不到账本也拿不到 dsh 的消息 id，所以"每轮稳定携带 `biliMsgIds`"在插件里没有落点——能做的只有把失败那一轮清账重来。
+
+### 请求在路线上自己修（不用等日志看护）
+
+看护是异步的：它从日志里读到 400 时，客户端那一轮已经失败、可能已经开始按规则重试。路由器（`bili-router.mjs`）在链路上直接处理同一个 400，两条路互补：
+
+- **先清账本。** 转发出去的模型请求带会话身份（会话头或查询串），上游回 400 且报文含 `egress_identity` 时，路由对**那台实例** `POST /__bili/egress/reset`，会话 id 的三种写法（原样、裸 uuid、`session-` 前缀）依次试，只认 `sessionLoaded: true` 的那种。按会话 60 s 限速，避免一次故障把账本反复清空。
+- **再用原样字节重放一次。** bili 的这条 400 发生在"记账之前"，本轮字节没落到账本、也没有走到上游生成，所以重放不会重复计费。路由在连接建立后才把流过的 body 留一份副本（上限 32 MiB），命中该 400 就清账 + 重放，客户端只看到一次成功。重放自身标记 `retried`，绝不会再重放第二遍：第二次仍冲突就如实回传 400。
+- **超出上限不重放。** 请求体大于 32 MiB、或没有声明长度（chunked）时只清账本不重放——账本清了，客户端按规则重试的那一次就能过。
+
+路由状态里新增 `egressResets`（清账成功次数）、`egressRetries`（重放次数）、`egressResetSkipped`（被限速跳过的次数），用来判断这条链路到底有没有在生效。
+
+### 一个 400 归谁处置
+
+`egress_identity` 是"信封"问题，不是模型问题：模型没坏、账号没坏、也没生成过内容。所以主程序里它按**终态**处理——不标模型当日失败、不换账号、不换模型、不排队续跑，也不让内层按 10 s × 20 规则空转（`host.mjs` 的 `isEgressIdentityFailure`）。正常时请求在路线上就已经被清账 + 重放修好，这条分支根本走不到；走到它说明重放也没成，唯一有意义的动作是结束这一轮让用户重发，而不是把同一次拒绝再撞二十遍。
 
 
 ## 安装
@@ -748,12 +835,61 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 3. 若错误是 `dsh-codearts` 的「本地池挑不出号」那句 429：重启它的 Loader 条目重建账号池，等适配器就绪后同一步重试（见「与 dsh-codearts 的配合」）。
 4. 若失败模型属于 Our Free Model 且该 provider 不在 `ofmHandoffExcludeProviders` 里：先换账号重试（见上一节）。
 5. 请求本身被拒（上下文超限 / 参数不合法 / 该模型不支持这个模态）不写「当日失败」：模型没坏，只是这条请求它吃不下。判据同时看机器码（`CONTEXT_WINDOW_EXCEEDED`、`INVALID_ARGS`，以及上游透传的 `INVALID_REQUEST` 等）与上游文案（`prompt is too long`、「超过模型上限」、「内容太长了，请精简输入或开启新对话」等），命中即跳过换号、直接换模型，并把该模型记进「本轮已被拒」名单，避免下一轮又选回它。
-6. 否则把该模型标记为「当日失败」，然后按绑定决定目标：
+6. **本机链路故障**（压缩旁路没起来、连接被拒、socket 断了）同样不写「当日失败」。这类报文常写着「所有账号均不可用」，字面上像「模型挂了」，但坏的是**本机到账号池之间的那一段路**，账号池是好的——把它当成模型故障，会把一个完全健康的模型停用到下一个日界。判据看机器码（`NETWORK`、`TRANSPORT`、`ECONNREFUSED`…）与文案（`bili router: no instance answered`、`connect ECONNREFUSED 127.0.0.1:…`、「连接被拒绝/被重置」…）；上游额度耗尽（余额、积分、quota）**不算**这一类，仍是真失败。处置是换模型续跑 + 一段 60 秒短冷却，链路恢复后自动回到候选。
+7. 否则把该模型标记为「当日失败」，然后按绑定决定目标：
    - `route`：取组内下一个可用模型；
    - `failover`：同样取组内下一个可用模型作为兜底；
    - 未绑定分组：在该模型所属的**每一个**启用分组里找替代者，先找优先级不差于它的，找不到就放宽到整组（宁可降级也不原地不动）；
    - 真的一个都找不到时不切换，只记录。
-7. 切换成功即让同一轮继续；续跑消息等 agent 回到 idle 后投递，若 30 秒还没等到那条边沿则补投一次（投递失败时条目留在队列里等下一个窗口再试，卸载时丢弃会记 `continuation/dropped`）。失败状态在日界线（默认北京时间 08:00）过后清除，该会话成功完成一轮时也会立即清除。
+8. 切换成功即让同一轮继续；续跑消息等 agent 回到 idle 后投递，若 30 秒还没等到那条边沿则补投一次（投递失败时条目留在队列里等下一个窗口再试，卸载时丢弃会记 `continuation/dropped`）。失败状态在日界线（默认北京时间 08:00）过后清除，该会话成功完成一轮时也会立即清除。
+
+## 识别 key：provider + model
+
+一切记账都以「**provider + model**」组成的复合身份为准。两段各有各的归一化规则，缺一不可：
+
+- **provider 段保留插件前缀**（`ofm-` / `ca-` / `cw-` / `ct-` / `cq-` / `caa-`）。同一个裸名会被两个插件各注册一条真实路由：`deepseek-v4.1-flash` 既可能是 `ofm-trae`（Our Free Model 的 TRAE 账号池），也可能是 `ct-trae`（dsh-connect-trae 自己那套账号），还可能是 `ct-trae-cn` / `ct-trae-global`（国内版与国际版双供应商）。它们**模型是同一个，账号池、额度、限流状态全不一样**——任一侧失败绝不能牵连另一侧。
+- **model 段做书写归一化**：转小写并去掉所有非字母数字字符。于是 `DeepSeek-V4.1-Flash`、`deepseek-v4.1-flash`、`deepseek-v4-1-flash` 认得出是同一个模型。TRAE 上游用大写驼峰、工作台里写小写、CodeArts 与 loomy 又多一个 `-1017` 后缀，不归一化就会把同一个模型记成好几条互不相认的失败记录：一条挡住模型，另一条界面上还显示「正常」，用户的「恢复」按钮又只清得掉其中一条。
+
+归一化**只抹平书写差异，不抹平模型差异**：`deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017` 归一化后仍然不同（后者是带日期的快照版本），`sn-deepseek-v4-1-flash-1017`（raccoon）也不等于 `deepseek-v4.1-flash-1017`（loomy）。
+
+这套规则集中在 `route-key.mjs`（纯函数，可离线自检），宿主半与浏览器半各用一份——**两边必须一致**，否则 Host 认为「同一个模型」的两条记录在界面上会显示成两个模型。`failed.json` 里升级前落盘的旧格式 key 在启动时会被就地迁移成新格式（只改 key，不合并记录：两条旧记录本来就是两次失败，合并会让「失败 N 次」这个数字失真）。
+
+`/groups/model-disabled`（禁用/启用）也按归一化后的模型名匹配：界面传的可能是上游写法，分组条目里写的是工作台写法，逐字比会让「启用/禁用」按钮点了没反应——接口回 404「该模型不在任何分组里」，而界面看着像点了没用。
+
+### 禁用只作用**一条**路由，不连带同名的那几条
+
+这是「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」这类现象的直接成因。
+
+分组里同一个模型名可能挂在**好几条路由**上：`deepseek-v4.1-flash` 同时可能是 `ofm-trae`（Our Free Model 的 TRAE 账号池）与 `ct-trae`（dsh-connect-trae 自己那套账号）；`MiniMax-M3.1-Flash` 同时可能是 `caa-minimax` 与 `ofm-minimax`。它们连着**不同的账号池、不同的额度、不同的限流状态**——一次点击把几条一起钳住，等于用一条路由的故障拖死另外几条。
+
+所以禁用接口按**严格路由身份**匹配（前缀必须相同，或两侧都无前缀），并分三种情形：
+
+| 情形 | 行为 |
+| --- | --- |
+| 有严格命中 | 只改这些条目（分组里同路由登记两次也算，都改），回 200 并在 `targets` 里回报实际改了哪几条 |
+| 没有严格命中，但裸名只兜住**一条**路由 | 当唯一解改它（老配置写的是裸 `trae`、界面此刻传 `ofm-trae`，两者必须能对上，否则点「禁用」会白拿一个 409） |
+| 裸名兜住**两条以上** | **拒绝猜测**，回 409 并列出候选（`candidates` 给出每条的真实路由身份），由界面把话说清楚 |
+
+409 的文案与候选会在分组页签上直接显示：「『trae』不指向具体路由，命中了 2 条同名路由；请带插件前缀指定其中一条（这几条路由连着不同的账号池，不能按同一个名字一起改）」。
+
+判定逻辑在 `route-key.mjs` 的 `resolveGroupEntryMatch`（纯函数，可单独自检），与失败记账的严格身份口径一致。
+
+## 当日失败的自愈
+
+「当日失败」是**运行时结论**：某一轮这个模型真的失败了，先把它挡在路由之外，免得同一轮里反复选中它、反复烧上游。
+
+但它有个死结：模型一旦被记成失败，就不再参与路由（`routable()` 里 `isFailed` 为真即不可路由），于是它**再也没有机会成功一轮**——而「成功一轮」恰恰是清除失败记录的正常途径。结果是：一条失败记录要一直挂到**下一个日界**才消失。上游早就恢复了、账号池早就解冻了、额度早就回来了，模型却一直被挡住——用户看到的正是「模型明明能用，却一直失败」。这不是日界设计的问题，是**没有自愈回路**的问题。
+
+所以插件自带一条自愈巡检：每隔约一分钟挑一个「今日失败」的模型，发一次**最小探测请求**（复用测速那套 `probeModel`，走真实的 `llm.stream` 链路），探测成功就清掉它的失败记录，模型立刻回到候选。
+
+几条纪律：
+
+- **只清失败记录，不动用户禁用。** `disabled` 是用户的决定，自愈无权推翻。
+- **不写新的失败记录。** 探测失败不加重它——否则巡检会把自己造成的失败再记一遍，越探越坏。
+- **一次只探一个**，探测之间至少间隔 2 分钟：探测要打上游，并发探太多等于自己制造压力。
+- **不碰被禁用的模型**：用户不想用它，探它没有意义（还会白打上游）。
+
+自愈是**兜底**，不是唯一途径：会话成功一轮仍会立即清（那条路径更即时）。「失败模型」页签里还有「立即探测并放行」按钮，等不及时可以直接探一次；`POST /api/model-failover/failed/self-heal` 也可直接调（带 `provider`/`model` 只探这一个，不带就探一轮）。`/status` 的 `selfHeal` 字段给出巡检现场（是否开启、还有几个待探、上次探了谁）。
 
 ## 并发与临时切换
 
@@ -896,7 +1032,8 @@ curl http://192.168.0.100:47021/v1/responses \
 | GET / POST | `/default-group` | 读取 / 设置新会话默认分组 |
 | POST | `/failed/mark` | 手动把某个模型标成当日失败（`code=MANUAL`） |
 | POST | `/failed/reset` | 恢复一个模型的失败状态 |
-| POST | `/groups/model-disabled` | 禁用/启用某个模型参与路由（写 `disabled` 字段，覆盖所有含它的分组） |
+| POST | `/failed/self-heal` | 立刻探测并放行：`{provider, model}` 只探这一个（探测通过即清掉它的当日失败记录并回 `{ok:true, recovered:true}`；探不通回 `{ok:false, recovered:false, errorCode, error}` 且**失败记录保持不变**）；不带 body 则探一轮（至多一个模型）。后台巡检是兜底（每分钟挑一个、两次探测间隔至少 2 分钟），这个接口让用户不必等 |
+| POST | `/groups/model-disabled` | 禁用/启用某个模型参与路由（写 `disabled` 字段，覆盖所有含它的分组）。provider 与 model 都按归一化后的身份匹配：`ofm-trae` 与 `trae` 指同一条路由，`DeepSeek-V4.1-Flash` 与 `deepseek-v4.1-flash` 指同一个模型。**只作用一条路由**：同名多路由时裸名请求回 409 并列出候选（`candidates`），不连带改别的路由——见「禁用只作用一条路由」 |
 | POST | `/model-concurrency` | 设置/清除某个模型的并发上限（`concurrency` 正整数即设置，`null`/`0`/`""` 清除覆盖回落到 `defaultConcurrency`）；按模型索引，作用于所有分组 |
 | POST | `/lan-gateway` | 局域网转发的开关与端口：`{enabled?, port?, restart?}`。`port` 可传 `null`/空串清除界面覆盖、回落到 config 的 `lanGatewayPort`；非 1..65535 的整数返回 400。开关有变化时先停旧监听再按新值起，响应 `{ok, lanGateway}`（即 `/status.lanGateway` 的现场）。`restart: true` 只重启不改开关 |
 | POST | `/resign-bridge/sync` | 立刻同步一轮 CodeArts 凭据镜像：成功回 200 `{ok:true, resignBridge}`；镜像没挂载时回 503 |
@@ -1030,8 +1167,8 @@ curl http://192.168.0.100:47021/v1/responses \
 | `provider-prefix.mjs` | provider 前缀换算（纯函数，无副作用）：六个插件各一个前缀、`bareProvider` / `providerEquals` / `liveProviderIdOf` 用的身份与等价判断、免费渠道认领算法。背景见「六个免费渠道插件的 provider 前缀」 |
 | `lan-gateway.mjs` | 局域网转发网关（纯 Node `http`，不认识任何路由规则）：OpenAI 兼容的 `/v1/models`、`/v1/chat/completions` 与 `/v1/responses`（两种方言共用同一份候选循环）、SSE 与非流式两种回包、组内候选静默切换；`/healthz` 回传 `build` 字段，便于确认端口跑的是哪一版。路由解析、候选挑选与失败记账全部由 `host.mjs` 通过 `runtime` 注入 |
 | `codearts-resign-bridge.mjs` | CodeArts 凭据镜像（原独立插件 `dsh-codearts-resign-bridge` 的功能，已并进来）：读账号库与候选 ref，把每个可用账号写成 bili 认识的字段 |
-| `bili-pool-host.mjs` | bili 多实例池的宿主侧接线：起 lane、只把通过健康探测的实例发布给路由；探测失败要连续三次才摘除（进程没了立即摘）；路由缺席（没装 bili / 端口被占）时整套不启动并把原因报给 `/status`。对外只暴露 `status()` / `stop()` |
-| `bili-lanes.mjs` | lane 生命周期（纯 Node）：按 `BILI_SESSIONS_DIR` 起进程、探 `/__bili/sessions`、写 `pool.json`、按端口实况决定能不能杀旧 pid（端口空闲说明 pid 已被系统回收，绝不杀） |
+| `bili-pool-host.mjs` | bili 多实例池的宿主侧接线：起 lane、只把通过健康探测的实例发布给路由；探测失败要连续三次才摘除（进程没了立即摘）；**另有一个守护定时器把死掉/楔死的 lane 逐条重启**（退避 30s→10m，一次一条，规则同 `ensureLane`）；路由缺席（没装 bili / 端口被占）时整套不启动并把原因报给 `/status`。对外只暴露 `status()` / `stop()`，`status().revive` 给出守护现场 |
+| `bili-lanes.mjs` | lane 生命周期（纯 Node）：按 `BILI_SESSIONS_DIR` 起进程、探 `/__bili/sessions`、写 `pool.json`、按端口实况决定能不能杀旧 pid（端口空闲说明 pid 已被系统回收，绝不杀）。`ensureLanes` 是整份计划的全量对齐（池启动/重建用），`ensureLane` 只修一条（守护巡检用），两者共用同一套安全规则，后者只改自己那行记录 |
 | `bili-router.mjs` | 分流点本体：会话感知的反向代理，绑在本插件自己的端口上并由 `BILLION_CONTEXT_ATTACH` 宣告给 bili。模型请求按会话粘性分流，工具/控制面跟着会话走，fork 跟随父会话，插件注册扇出到全部实例，老会话与超限体积留在默认实例；粘性只认领一次、不因健康抖动改写，另有跨实例归属扫描兜底；流式直通、连接未建立才回退、已发出绝不重放。含 `detectBiliInstall()`（纯文件系统探测，没装 bili 就整套不启用） |
 | `bili-pool.selfcheck.mjs` | 路由的离线自检（不随包发布）：起三个假实例（各自回答自己的端口与可配置的会话索引），验证粘性不改写、归属认领、索引读不全不分配、死 lane 退役后恢复分流、fork 跟随父会话与拒连回退、大 body 流式转发、停路由拒连等 42 项断言 |
 | `bili-pool.mjs` | 池的 CLI（`start` / `status` / `stop`），不开宿主也能起停与体检 |
@@ -1058,7 +1195,11 @@ curl http://192.168.0.100:47021/v1/responses \
 ## 已知限制
 
 - 依赖 DSH 的 `slots`、`modelDirectories`、`sessions`、`remote`、`remote.session` 服务与 `agent/request-error` 事件；宿主接口变动时需同步跟进。
-- 失败状态到日界线（默认北京时间 8:00）统一过期，没有按失败原因分级退避或熔断；同一使用日内失败得越早、被挡得越久。并发类失败不进这套状态，走的是几十秒的临时冷却。
+- 失败状态有两层：**软有效期**（`SOFT_FAIL_TTL_MS`，默认 30 分钟）与日界线。额度耗尽这类要人工介入的失败（余额、积分、订阅）不设软有效期，挡住到日界；其余失败 30 分钟后自动回到候选，不必死等日界。此外还有**自愈巡检**兜底（见「当日失败的自愈」）。跨日界时全部清空。并发类失败不进这套状态，走的是几十秒的临时冷却。
+- **「已禁用」与「当日失败」是两件不同的事，界面上是两个标签，但用户心智里常被当成一件。** 「禁用」写在 `groups.json` 的条目上，**只由用户显式点「禁用/启用」写入**（宿主半只有 `/groups/model-disabled` 这一处写它，失败记账走的是另一个文件 `failed.json`，两者在 `routable()` 里并列判定、互不写入）；「当日失败」是运行时结论，会自愈。于是「模型被挡住了」有两种成因，处置也分两种：先看它是哪个标签，再决定是点「启用」（解禁用）还是点「恢复」（解失败）。只点其中一个，另一个可能还挂着——这正是「点了恢复却还是被挡住」的来源。
+- **本机链路故障会伪装成「模型坏了」。** 压缩旁路（bili 路由）没起来时，渠道插件报的「所有账号均不可用（bili router: no instance answered / connect ECONNREFUSED 127.0.0.1:18793）」字面上像账号池空了，实际坏的是本机到账号池之间的那一段路。插件现在把这类失败单独归类：换模型续跑 + 60 秒短冷却，**不写当日失败**（实测这一类误伤过 `ofm-trae`、`caa-minimax`、`dsh-opencode-go`、`myopencode-go`、`cw-workbuddy` 五个模型 92 次）。
+- **上游上下文超长也会伪装成「模型坏了」。** `trae: We're sorry, your context length has exceeded the maximum limit. (code=4026)` 属于「请求被拒」——换个请求它还能用，换模型才有效，不该停用一整天。插件按机器码与文案识别这一类（`CONTEXT_WINDOW_EXCEEDED` / `INVALID_REQUEST` / `context length` / 「内容太长了」等），只换模型、不写当日失败，并把该模型记进「本轮已被拒」名单，避免下一轮又选回它。
+- **上下文能涨到模型窗口的数倍，是因为压缩旁路没生效。** 实测 `ofm-trae/deepseek-v4.1-flash` 的输入 token 一度冲到 1,026,719（该模型窗口 200K，超 5 倍），随后上游持续报 `code=4026`。TRAE 的压缩靠 `trae-compress-shim.mjs` 把请求改道到本机 127.0.0.1:47011；**shim 启动失败（端口被占、adapter 还没注册）时它会静默直发**，压缩就没了。判断压缩有没有生效，只认 `/status.traeShim.effective` 与 `folded`，不要看 `installed`——`installed` 在「补丁挂在没人用的那份 adapter 上」时同样为 `true`。
 - 与其它免费渠道插件的 provider 撞号靠**部署侧**的 `isolate` + 门面条目解决（见「门面部署」，前五个渠道各 2 行、Providers Hub 再多隔离 11 个服务名，合计 22 行）。门面文件随本插件分发（`compat/model-failover-provider-prefix/llm-prefix-facade.mjs`），但那 22 行必须写进 `$DSH_HOME/cordis.patch.yml`：`isolate` 只能由最后一层施加到别的插件拥有的条目上，插件装好不会自动改它。没写那些行时，各插件仍注册撞号的裸 id，后注册的一方被 `DUPLICATE_ADAPTER` 拒掉或被静默吞掉，而本插件只能把两边都见过的 id 归一，不能让它们共存。
 - 换账号能力默认关闭（`ofmAccountHandoff`），写着也不影响分组换模型。打开后它依赖 `dsh-our-free-model` 是否安装；未安装时仍只有分组换模型这一条路径。「这个 provider 是否归它管」靠 `ofmHandoffExcludeProviders` 显式声明，不自动推断。
 - qoder 压缩 shim 依赖 `dsh-our-free-model` 的 `pack.js` 里那一行注入口。该包升级会整份替换 `pack.js`，钩子随之消失；插件会自动补回并写进 `/status.qoderShim.hookRepair`，但补回要等下一次宿主启动才生效。若上游某次改动了类定义的形状导致无法唯一定位，插件只报告、不改文件，此时 qoder 会退回「无压缩直发」（`targets` 里没有 `pack:` 条目即为这种情况）。
@@ -1084,6 +1225,12 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
 - The *free channel* tab recommends six plugins that add free models — CodeArts (`dsh-codearts`), WorkBuddy (`dsh-connect-workbuddy`), Trae (`dsh-connect-trae`), Qoder (`@dmh2002/dsh-connect-qoder`), Our Free Model (`dsh-our-free-model`), and Providers Hub (`dsh-providers-hub`, formerly `dsh-codearts-auth`, which reaches the accounts of more than twenty free channels through one plugin) — each with a one-line pitch, its facts, a copyable GitHub address, and an install button. Installing goes through `pluginManager.installBundle`, the same engine as the plugin market and `dsh plugin add`; a package that needs its install scripts approved comes back as a pending-build report rather than being approved for you. "Installed" is read from the profile dependencies and "providers online" from the live `llm` registry, so a channel that is installed but not logged in shows both facts separately. Trae and Qoder are dedicated connectors whose provider ids (`trae`, `trae-enterprise`, `trae-global`, `qoder`, `qoder-global`) overlap with the ones the aggregators register for the same accounts. A claim goes to a dedicated connector first (`codearts`, `workbuddy`, `trae`, `qoder`), then to the aggregators in card order — Our Free Model before Providers Hub — so Our Free Model keeps the bulk of what it already served and Providers Hub gets only what nobody claimed. Providers Hub's own provider pattern leaves out `codearts` and `workbuddy`, so those two ids stay on their dedicated cards whether or not it is installed, and no id is counted twice.
 - The six free-channel plugins all register providers whose ids collide — `qoder`, `qodercn`, `trae`, `cline`, `loomy`, `raccoon`, `minimax`, `zcode`, `gemini`, `codearts`, `workbuddy` — and the host keeps one adapter per provider, so whichever side registers last is either rejected with `DUPLICATE_ADAPTER` or swallowed silently. Each plugin therefore gets its own id prefix, applied on the **real registry** side by an llm facade inside a cordis `isolate` realm: `ofm-` (Our Free Model), `ca-` (`dsh-codearts`), `cw-` (WorkBuddy), `ct-` (Trae), `cq-` (Qoder), `caa-` (Providers Hub). The plugins themselves are untouched: the facade shows bare ids to its consumer and prefixed ids to the real registry, so the dialog lists `ofm-qoder` while group files, the config and the failed-model table keep saying `qoder`. Both the id and the display name are prefixed (`ca-CodeArts`): the model picker titles groups by `group.provider.name` and the settings page titles rows by `entry.displayName`, so prefixing ids alone leaves two identical "CodeArts" headings side by side. Prefixing is idempotent, and the handle returned by `registerConfigurableProviders` also translates `replace()`, because channel plugins re-send the whole directory on settings changes (`dsh-connect-workbuddy`'s `syncRegionRegistration`) and would otherwise overwrite the prefixed entries with bare ids. A plugin without the facade still registers bare ids, and both views may coexist. Deployment is a facade row plus an `isolate` row per channel in `$DSH_HOME/cordis.patch.yml` (22 rows: Providers Hub also needs the 11 cordis service names below in its isolate); each pair must use the same label, and the facade entry must live in a package directory with **no `dsh.client` declaration** — `client-modules` merges bundles by package name, so a second client bundle under the same name makes the host fail to boot (that is what broke DSH last time). Providers Hub also collides on **cordis service names**, not just provider ids: it and Our Free Model both register `lobsteraiAuth`, `qoderAuth`, `qodercnAuth`, `traeAuth`, `clineAuth`, `loomyAuth`, `raccoonAuth`, `minimaxAuth`, `zcodeAuth`, `geminiAuth` and `accountPool` through `super(ctx, `${product.id}Auth`)`, and cordis throws on a duplicate service name — aborting the later plugin's whole `apply`, so none of its channel adapters register and it vanishes from the model tabs. Its `isolate` therefore lists those 11 names next to `llm` under the same label; recheck them after either side upgrades. All conversion is centralised in `provider-prefix.mjs`: `bareProvider()` for accounting keys, `providerEquals()` for channel identity (a bare id equals its own prefixed form, two different plugins never equal), and `liveProviderIdOf()` to hand the registry the id it actually knows, trying `ofm- → ca- → cw- → ct- → cq- → caa-` in card order.
 
+- **Every bookkeeping key is a composite "provider + model" identity.** The two halves normalise differently, and both are needed. The provider half keeps its plugin prefix, so `ofm-trae` (Our Free Model's Trae account pool) and `ct-trae` (the dedicated Trae connector's own pool) stay two separate routes with two separate credit balances — a failure on one must never block the other. The model half normalises spelling, so `DeepSeek-V4.1-Flash`, `deepseek-v4.1-flash` and `deepseek-v4-1-flash` are recognised as the same model. Without the second half the same physical model gets several failure records that do not know about each other: one of them blocks routing while the UI still shows the others as healthy, and "Restore" only clears one of them. Normalisation removes **spelling** differences, never model differences: `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017` stay different (the latter is a dated snapshot), and `sn-deepseek-v4-1-flash-1017` (Raccoon) is not `deepseek-v4.1-flash-1017` (Loomy/CodeArts). The rules live in `route-key.mjs` as pure functions, and the host and the browser half each carry a copy — they must stay in step, or the host will treat two records as one model while the UI shows them as two.
+- **A day-long failure heals instead of waiting for the day boundary.** A failure record used to have exactly one exit: the model was excluded from routing, so it could never "succeed a turn" to clear itself — it had to wait for the next day boundary, by which time the upstream credit, the account pool or the local link had long recovered. There are now two ways out: a **soft TTL** (30 minutes by default; quota exhaustion, which needs a human, keeps blocking until the boundary) and a **self-heal sweep** that sends a minimal probe request to one failed model at a time and releases it as soon as the probe succeeds. The sweep only ever clears failure records — it never touches a model the user disabled, and a failed probe neither worsens nor extends the record.
+- **"Disabled" and "failed today" are two different things.** "Disabled" lives on the group entry and is written **only** by an explicit user action (the Enable/Disable switch); "failed today" is a runtime conclusion and heals on its own. They are judged side by side and never overwrite each other, so "the model is blocked" has two possible causes with two different fixes: check which badge it carries, then press Enable (lift the disable) or Restore (clear the failure). Clearing one while the other still stands is why "I pressed Restore and it is still blocked" used to happen.
+- **A broken local link disguises itself as a broken model.** When the compression sidecar (the bili router) is down, the channel plugin reports "all accounts unavailable (bili router: no instance answered / connect ECONNREFUSED 127.0.0.1:18793)", which reads like an empty account pool but is really a dead local hop. Such failures are now classified apart: the turn continues on another model with a 60-second cooldown, and **no day-long failure is recorded** (measured, this mis-tagged five models 92 times).
+- **An over-long context disguises itself as a broken model too.** `trae: We're sorry, your context length has exceeded the maximum limit. (code=4026)` is a request-level rejection: the model works fine on a different request, so switching models is the fix and disabling it for a day is not. It is recognised by machine code and by wording, and the model is merely skipped for the rest of that turn instead of being failed.
+- **A context can grow to several times the model's window when compression does not engage.** One measured `ofm-trae/deepseek-v4.1-flash` request carried 1,026,719 input tokens against a 200K window, after which the upstream kept answering `code=4026`. TRAE's compression runs through `trae-compress-shim.mjs`, which reroutes requests to 127.0.0.1:47011; **when that shim fails to start (port taken, adapter not registered yet) it silently sends direct**, and the context grows unbounded. Whether compression is actually engaged is reported by `/status.traeShim.effective` and `folded` — not by `installed`, which is also `true` when the patch sits on an adapter nobody uses. The decisive field is `cacheReadTokens` in `metrics.jsonl`: it was **0 out of 20,208** samples while TRAE's compression was broken, against **11,738 out of 11,761** for minimax (whose `/v1/messages` endpoint is on billion-context's protocol list and needs no shim at all). A port conflict now falls back to another port and keeps compressing; if every candidate is taken, the shim keeps a retry timer and recovers by itself once the port frees up.
 - **Compression is transparent to prefixes.** Every compression-path predicate normalises to the bare name first: `compressionGapOf` (the `compactionGuard` bypass list), `qoderShimCovers` / `traeShimCovers` / `doubaoShimCovers` (plus a `status.targets` check per route, so a partially adopted trae or doubao family is not reported as fully covered), and both shims' adapter claims, which bucket by bare name and keep **every** live route with that name (`ofm-qoder` and `caa-qoder` each carry their own encryptor copy). `isCodeartsFailure` uses `providerIdentity()` and accepts only a bare `codearts` with prefix `''` or `ca-`, deliberately excluding `caa-` (Providers Hub's route). `uncompressedProviders` is therefore written in bare ids. The one place that must **not** be prefixed is the account `provider` field in `$DSH_HOME/jet-hub/state.json`: billion-context enumerates resign credentials with a literal `provider === "codearts"`, so a prefixed value blinds the resign arm and compression degrades to a refusal (400/403). That file is Jet Hub's account store, not the DSH llm registry.
 - Routing groups hold an ordered model list. Each model may declare multiple time gates (`gates`), and each gate bundles a set of daily windows (`windows: [{from, to}]`, inclusive ends, midnight-crossing, any window matching counts), the weekdays it applies to (`weekdays`, 0=Sunday…6=Saturday), a mode, and an enable switch (`enabled`). The mode decides what a match means: `allow` makes the model routable only inside those windows, `deny` takes it out of routing while a window covers the current hour. One gate expresses one direction; overriding another window means declaring another gate. Each enabled gate is judged on its own. The weekdays scope each gate rather than forming a second, global filter: a listed day is limited by that gate's windows, an unlisted day is not restricted by that gate at all, and an empty list makes the gate apply every day. A disabled gate takes no part, and with no gate configured the model is always routable. Everything is interpreted in Beijing time.
 - Models that share a `priority` form one **tier**: tiers are still tried by the smaller number first, and the group's **same-priority selection mode** decides the pick inside a tier — *sequence* (the first entry in registration order), *round-robin* (the tier rotates, advancing a cursor each round), or *weighted* (random by weight). The mode only governs inside a tier and never changes the order between tiers. Each model carries a **weight** (a positive integer, default 1) that is only used in weighted mode, and the weight input itself only appears while the group's mode is weighted (switching back redisplays it without losing the setting). In the routing-groups tab each model row can edit priority, weight and the concurrency cap in place and shows the live in-flight count; the group editor does the same.
