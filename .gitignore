@@ -8,3 +8,13 @@ Thumbs.db
 /host.v*.mjs
 # mnemon 插件在插件目录里写的项目文档/热记忆（运行时状态，不入库）
 /.mnemon/
+# 探测 DSH 内部实现时解出来的副本（一次性取证，不入库）
+/.probe-dsh/
+# 搜狗输入法把运行时状态写在当前目录（user.config / *.stat / *.db / *.bin / *.dat，
+# 名字还会被写成乱码）；这些和插件无关，别让它们进 git status
+/*user.config
+/*.stat
+/*.db
+/*.bin
+/*.dat
+/share.config

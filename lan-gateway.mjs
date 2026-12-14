@@ -43,7 +43,7 @@ const MAX_ATTEMPTS = 8
 /** /status 里保留的最近请求条数。 */
 const RECENT_LIMIT = 20
 /** 本文件的构建号：/healthz 回传它，用来确认端口上跑的到底是哪一版实现。 */
-export const GATEWAY_VERSION = '8'
+export const GATEWAY_VERSION = '10'
 
 /**
  * 启动（或接管）局域网转发服务。
@@ -56,8 +56,11 @@ export const GATEWAY_VERSION = '8'
  * @param {string|null} [options.corsOrigin] - 允许的跨站来源；null/缺省表示不发 CORS 头。
  * @returns {Promise<{status: () => object, stop: () => Promise<void>}>} 句柄。
  */
-export async function startLanGateway({ port, logger, runtime, token, corsOrigin = null }) {
-  const previous = globalThis[STATE_KEY]
+export async function startLanGateway({
+  port, logger, runtime, token, corsOrigin = null,
+  bindHost = '0.0.0.0', requireToken = true, stateKey = STATE_KEY, purpose = 'lan-gateway',
+}) {
+  const previous = globalThis[stateKey]
   if (previous !== undefined) {
     if (previous.port === port && previous.server !== null) {
       // 同端口热替换：沿用旧套接字，换掉运行时回调**和请求处理函数**，端口不会闪断。
@@ -68,6 +71,9 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
       previous.logger = logger
       previous.token = typeof token === 'string' ? token : ''
       previous.corsOrigin = typeof corsOrigin === 'string' && corsOrigin ? corsOrigin : null
+      previous.bindHost = bindHost
+      previous.requireToken = requireToken !== false
+      previous.purpose = purpose
       previous.handler = handleRequest
       logger.info('[model-failover] 局域网转发已热替换实现（继续复用 0.0.0.0:' + port + '，令牌与 CORS 设置同步更新）')
       return { status: () => snapshot(previous), stop: previous.stop }
@@ -81,6 +87,12 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
     logger,
     /** 必填的访问令牌；空串 = 拒绝一切请求。 */
     token: typeof token === 'string' ? token : '',
+    /** 监听地址：局域网网关是 0.0.0.0；分组前端只绑回环。 */
+    bindHost,
+    /** 是否要求访问令牌；分组前端只监听回环，不要求。 */
+    requireToken: requireToken !== false,
+    /** 内层 llm.stream 的 purpose：局域网与分组前端各用各的，便于日志区分。 */
+    purpose,
     /** 允许的跨站来源；null = 不发 CORS 头。 */
     corsOrigin: typeof corsOrigin === 'string' && corsOrigin ? corsOrigin : null,
     startedAt: Date.now(),
@@ -101,7 +113,7 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
   }
 
   const server = createServer((req, res) => {
-    const current = globalThis[STATE_KEY] ?? handle
+    const current = globalThis[stateKey] ?? handle
     // 取 current.handler 而不是闭包里的 handleRequest：套接字归第 x 版所有，处理函数
     // 要跟着最新那版走，否则热替换只换了统计数据、路由表还是老的。
     const run = typeof current.handler === 'function' ? current.handler : handleRequest
@@ -125,10 +137,10 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
       const onListening = () => { server.removeListener('error', onError); resolve() }
       server.once('error', onError)
       server.once('listening', onListening)
-      server.listen(port, '0.0.0.0')
+      server.listen(port, bindHost)
     })
   } catch (err) {
-    handle.lastError = '监听 0.0.0.0:' + port + ' 失败：' + messageOf(err)
+    handle.lastError = '监听 ' + bindHost + ':' + port + ' 失败：' + messageOf(err)
     await stop.call(handle)
     throw err
   }
@@ -137,7 +149,7 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
   const bound = server.address()
   if (bound !== null && typeof bound === 'object') handle.port = bound.port
 
-  globalThis[STATE_KEY] = handle
+  globalThis[stateKey] = handle
 
   /**
    * 退场：停止监听并释放槽位。幂等；重复调用不会抛。
@@ -147,7 +159,7 @@ export async function startLanGateway({ port, logger, runtime, token, corsOrigin
     if (handle.server === null) return
     const closing = handle.server
     handle.server = null
-    if (globalThis[STATE_KEY] === handle) delete globalThis[STATE_KEY]
+    if (globalThis[stateKey] === handle) delete globalThis[stateKey]
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         try { closing.closeAllConnections?.() } catch { /* 老 Node 没有这个方法 */ }
@@ -176,7 +188,7 @@ function snapshot(handle) {
     running: handle.server !== null,
     listening: handle.server !== null && handle.server.listening === true,
     port: handle.port,
-    bindHost: '0.0.0.0',
+    bindHost: handle.bindHost ?? '0.0.0.0',
     baseUrl: 'http://' + (localAddresses()[0] ?? '127.0.0.1') + ':' + handle.port + '/v1',
     addresses: localAddresses().map(ip => 'http://' + ip + ':' + handle.port + '/v1'),
     // 令牌本身不随 /status 回传（界面另走宿主鉴权后的 /lan-gateway/token）；
@@ -312,7 +324,7 @@ async function handleRequest(req, res, handle) {
     return
   }
 
-  if (!isAuthorized(req, handle)) {
+  if (handle.requireToken !== false && !isAuthorized(req, handle)) {
     sendError(res, 401, '缺少或错误的访问令牌：请在 Authorization 头写 Bearer <令牌>，令牌在 DSH 的「模型故障转移 → 局域网」页签里复制', 'invalid_request_error', 'unauthorized')
     return
   }
@@ -403,6 +415,10 @@ async function handleGenerate(req, res, handle, dialect) {
     sendError(res, 400, messageOf(err), 'invalid_request_error', 'invalid_request')
     return
   }
+
+  // 分组前端带来的宿主上下文（会话 id / 思考强度 / 工具历史）：缺省时什么都不加，
+  // 局域网请求不带这些头，行为不变。
+  prepared.frontExtras = frontExtrasOf(req)
 
   const wantsStream = body.stream === true
   const controller = new AbortController()
@@ -498,6 +514,13 @@ async function handleGenerate(req, res, handle, dialect) {
       if (controller.signal.aborted || String(failure.code) === 'ABORTED') {
         sendError(res, 499, '客户端已断开', 'invalid_request_error', 'client_closed')
         return
+      }
+      // 账号级 hold（同账号的其它模型拿到的也是同一条 hold）：继续换候选只会把每个模型
+      // 各记一笔。判据由 host 注入（runtime.stopsRotation），这里只管停——停下后照常走
+      // 下面的「所有候选都失败」分支，客户端拿到的是最后一次失败。
+      if (typeof runtime.stopsRotation === 'function' && runtime.stopsRotation(failure) === true) {
+        handle.logger.warn('[model-failover] 局域网转发：' + labelOf(candidate) + ' 撞上账号级限流 hold，停止换候选')
+        break
       }
       const next = runtime.nextCandidate(route.groupId, candidate, skipped)
       if (next !== null) {
@@ -748,6 +771,25 @@ function createBufferSink(res, model, id, created) {
  * @param {object} runtime - host 注入的运行时回调。
  * @returns {Promise<object>} 中间结构。
  */
+/**
+ * 分组前端通过请求头带来的宿主上下文。局域网请求不带这些头，返回 null。
+ * @param {object} req - HTTP 请求。
+ * @returns {{sessionId?: string, reasoningEffort?: string, toolHistory?: object}|null} 上下文。
+ */
+function frontExtrasOf(req) {
+  const headers = req?.headers ?? {}
+  const read = (name) => (typeof headers[name] === 'string' && headers[name].length > 0 ? headers[name] : undefined)
+  const sessionId = read('x-mfm-session-id')
+  const reasoningEffort = read('x-mfm-reasoning-effort')
+  const raw = read('x-mfm-tool-history')
+  let toolHistory
+  if (raw !== undefined) {
+    try { toolHistory = JSON.parse(raw) } catch { toolHistory = undefined }
+  }
+  if (sessionId === undefined && reasoningEffort === undefined && toolHistory === undefined) return null
+  return { sessionId, reasoningEffort, toolHistory }
+}
+
 async function prepareRequest(body, runtime) {
   const raw = body.messages
   if (!Array.isArray(raw) || raw.length === 0) throw new Error('messages 必填且必须是非空数组')
@@ -961,12 +1003,19 @@ function buildOptions(candidate, prepared, signal, runtime) {
   const messages = withSystemHead(prepared, provider, runtime).map((message) => (message.role === 'assistant'
     ? { ...message, source: { kind: 'model', provider, model } }
     : message))
-  const options = { provider, model, messages, signal, purpose: 'lan-gateway' }
+  const options = { provider, model, messages, signal, purpose: runtime.purpose ?? 'lan-gateway' }
   if (prepared.tools !== undefined) options.tools = prepared.tools
   if (prepared.temperature !== undefined) options.temperature = prepared.temperature
   if (prepared.maxTokens !== undefined) options.maxTokens = prepared.maxTokens
   if (prepared.stop !== undefined) options.stop = prepared.stop
   if (typeof candidate.effort === 'string' && candidate.effort) options.reasoningEffort = candidate.effort
+  // 分组前端带来的宿主上下文：候选自己声明了 effort 时以候选为准。
+  const extras = prepared.frontExtras
+  if (extras !== null && extras !== undefined) {
+    if (extras.sessionId !== undefined) options.sessionId = extras.sessionId
+    if (extras.reasoningEffort !== undefined && options.reasoningEffort === undefined) options.reasoningEffort = extras.reasoningEffort
+    if (extras.toolHistory !== undefined) options.toolHistory = extras.toolHistory
+  }
   return options
 }
 

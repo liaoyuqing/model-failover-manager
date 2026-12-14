@@ -13,10 +13,14 @@ import { createServer, request as httpRequest } from 'node:http'
 
 import {
   anthropicToOpenAiBody,
+  contextStoreOf,
   createAnthropicSseFolder,
   isAnthropicMessagesUrl,
+  isOwnOriginUrl,
   isShimProvider,
   openAiToAnthropicPayload,
+  pickContextWindow,
+  pickMaxOutput,
   startMinimaxCompressShim,
 } from './minimax-compress-shim.mjs'
 
@@ -45,6 +49,21 @@ check('别的端点不认', !isAnthropicMessagesUrl('https://agent.minimax.cn/v1
 check('默认接管全部渠道（判据在端点）', isShimProvider('deepseek', null) && isShimProvider('caa-minimax', undefined))
 check('给了白名单就只认白名单里的裸名',
   isShimProvider('caa-minimax', new Set(['minimax'])) && !isShimProvider('deepseek', new Set(['minimax'])))
+// 窗口口径：spec 的字段名各渠道不一致，取值必须宽松，但绝不能把 0 / NaN 当成窗口。
+check('取到 contextWindow', pickContextWindow({ contextWindow: 1_000_000 }) === 1_000_000)
+check('取到 limit.context（DSH 模型记录的写法）', pickContextWindow({ limit: { context: 512000 } }) === 512000)
+check('取到 contextLength（pi-ai 的写法）', pickContextWindow({ contextLength: 200000 }) === 200000)
+check('0 不算窗口', pickContextWindow({ contextWindow: 0 }) === undefined)
+check('没有窗口字段就不报', pickContextWindow({ id: 'x' }) === undefined && pickContextWindow(null) === undefined)
+check('取到输出上限', pickMaxOutput({ maxTokens: 128000 }) === 128000 && pickMaxOutput({ limit: { output: 8192 } }) === 8192)
+check('回环到自己就不接管（防递归）',
+  isOwnOriginUrl('http://127.0.0.1:47041/minimax/x/chat/completions', 47041)
+  && !isOwnOriginUrl('http://127.0.0.1:47042/minimax/x/chat/completions', 47041)
+  && !isOwnOriginUrl('https://agent.minimax.cn/mavis/api/v1/llm/v1/messages', 47041))
+check('会话上下文只认带 sessionId 的对象',
+  contextStoreOf({ sessionId: 's1', model: {} })?.sessionId === 's1'
+  && contextStoreOf({ model: {} }) === null
+  && contextStoreOf(null) === null)
 
 const basePayload = {
   model: 'MiniMax-M3.1-Flash',
@@ -200,7 +219,7 @@ await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
 const upstreamPort = upstream.address().port
 const inferUrl = `http://127.0.0.1:${upstreamPort}/mavis/api/v1/llm/v1/messages`
 
-/** 假 adapter：只有 fetcherFor 这一个接缝。 */
+/** 假 adapter：只有 fetcherFor 这一个接缝（外加一个 stream 用来验会话播种）。 */
 const passthroughCalls = []
 const adapter = {
   fetcherFor(accountId) {
@@ -208,6 +227,19 @@ const adapter = {
       passthroughCalls.push({ input, init })
       return fetch(input, init)
     }
+  },
+  /**
+   * 模拟 minimax 的调用形状：一次调用拿 sessionId + model spec。
+   * @param {{sessionId?: string, model?: object}} options 调用参数
+   * @returns {AsyncGenerator<{text: string}>} 正文块
+   */
+  async *stream(options) {
+    const response = await this.fetcherFor('acct-1')(inferUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(basePayload),
+    })
+    yield { text: await response.text(), options }
   },
 }
 /** 第二个假 adapter：不是 minimax、也没有 fetcherFor，只有 options.fetchImpl 这一个接缝。 */
@@ -235,10 +267,13 @@ check('默认接管全部渠道（不是只认 minimax）', shim.status().provid
 // 扮演 bili：回环请求进来时把中段历史折成一条摘要（保留 system 与结尾），其余原样转发。
 const realFetch = globalThis.fetch
 let biliCalls = 0
+/** bili 侧看到的回环请求（验会话身份是否真的带过去）。 */
+const biliRequests = []
 globalThis.fetch = async (input, init) => {
   const url = typeof input === 'string' ? input : String(input?.url ?? input)
   if (!url.includes('/minimax/')) return realFetch(input, init)
   biliCalls += 1
+  biliRequests.push({ url, headers: init?.headers ?? {} })
   const body = JSON.parse(String(init.body))
   // 真实折叠的形状：把 [1..2]（第一条 user + 那条 assistant）换成一条摘要 user。
   body.messages = [body.messages[0], { role: 'user', content: '<acp tokens="1.5K">m00001</acp> 摘要内容' }, ...body.messages.slice(3)]
@@ -292,8 +327,58 @@ const optionRes = await optionAdapter.options.fetchImpl(inferUrl, {
 })
 await optionRes.text()
 check('只有 options.fetchImpl 的渠道同样走压缩腿',
-  biliCalls === biliBefore + 1 && optionCalls.length === 0,
+  biliCalls === biliBefore + 1 && optionCalls.length === 1,
   `biliCalls=${biliCalls} optionCalls=${optionCalls.length}`)
+// 上行腿**应该**复用渠道自己的 fetcher（渠道代理 / 隔离连接池都在那一层），
+// 这样才不是「只接管直连站」——但它必须发的是上游地址，而不是又被折一次。
+check('上行腿复用渠道 fetcher 直发上游',
+  optionCalls.length === 1 && String(optionCalls[0].input) === inferUrl,
+  `${optionCalls.length} / ${String(optionCalls[0]?.input)}`)
+
+// 会话身份：adapter 的调用参数里有 sessionId，回环请求必须把它带给 bili。
+// 否则同一个对话在 Anthropic 侧与 openai 侧会是**两条** bili 会话，折叠账本各折各的。
+const streamed = []
+for await (const piece of adapter.stream({ sessionId: 'sess-bili-1', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
+  streamed.push(piece)
+}
+check('stream() 拿回上游原文', streamed.length === 1 && streamed[0].text.includes('来自上游'),
+  JSON.stringify(streamed).slice(0, 120))
+check('回环请求带上了 x-session-id（bili 认这个头）',
+  biliRequests.at(-1)?.headers?.['x-session-id'] === 'sess-bili-1',
+  JSON.stringify(biliRequests.at(-1)?.headers ?? null))
+
+// 窗口上报：bili 的目录里没有 MiniMax-M3.1-Flash，靠 runtime-info 旁路把真窗口喂进去。
+const runtimeSeen = []
+const runtimeServer = createServer((req, res) => {
+  /** @type {Buffer[]} */
+  const chunks = []
+  req.on('data', (chunk) => chunks.push(chunk))
+  req.on('end', () => {
+    runtimeSeen.push({ url: req.url, body: Buffer.concat(chunks).toString('utf8') })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+})
+await new Promise((resolve) => { runtimeServer.listen(0, '127.0.0.1', resolve) })
+const runtimePort = runtimeServer.address().port
+globalThis[Symbol.for('billion-context.native-intercept-state')] = { origin: `http://127.0.0.1:${runtimePort}` }
+for await (const piece of adapter.stream({ sessionId: 'sess-bili-2', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
+  void piece
+}
+await sleep(300)
+const runtimeEntry = runtimeSeen.find((row) => row.url === '/__bili/plugin/runtime-info')
+const runtimeBody = runtimeEntry === undefined ? {} : JSON.parse(runtimeEntry.body)
+check('窗口上报打到 bili 的 runtime-info', runtimeEntry !== undefined, JSON.stringify(runtimeSeen.map((row) => row.url)))
+check('窗口上报带真窗口 / 输出上限 / 会话',
+  runtimeBody.contextWindow === 1_000_000 && runtimeBody.maxOutput === 128_000
+  && runtimeBody.model === 'MiniMax-M3.1-Flash' && runtimeBody.agent === 'dsh'
+  && runtimeBody.conversationId === 'sess-bili-2',
+  JSON.stringify(runtimeBody))
+check('窗口上报节流（同一型号不重复写 bili 的 32 条表）',
+  runtimeSeen.filter((row) => row.url === '/__bili/plugin/runtime-info').length === 1,
+  String(runtimeSeen.length))
+delete globalThis[Symbol.for('billion-context.native-intercept-state')]
+await new Promise((resolve) => { runtimeServer.close(resolve) })
 
 // 压缩把开头也折掉、导致还原后首条不是 user：必须整轮退回**原始 body**（宁可少压一次，
 // 也不能把一个会被上游 400 的序列发出去）。

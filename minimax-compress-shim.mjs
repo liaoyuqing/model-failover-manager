@@ -52,6 +52,7 @@
  *    agent.minimax.cn 这类直连站），国际站（要走账号代理 + 307 跨域保凭据）默认不接管。
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
@@ -100,6 +101,43 @@ const LEG_WAIT_MS = 8000
 const MAX_REDIRECTS = 5
 
 /**
+ * 一次模型调用的**会话上下文**（sessionId + 模型 spec）。
+ *
+ * 为什么需要它：bili 的会话身份靠请求头（`x-bili-plugin-conversation`），而 shim 的
+ * 上行腿是**自己发的**请求——adapter 的出站头里没有任何会话标识。没有会话标识时 bili
+ * 只能把这条回环请求挂到一条匿名会话上，于是同一个 DSH 会话在 openai 原生通道与
+ * Anthropic 通道上会被 bili 记成**两条**会话，折叠账本各算各的（折了又折）。
+ *
+ * ⚠️ AsyncLocalStorage **不能在 generator 创建时播种**（实测：`als.run(() => gen())`
+ * 之后 `next()` 里 `getStore()` 是 undefined）。所以这里按 `next()` 播种，见
+ * `scopeAsyncIterable`：异步生成器体是在**调用 next() 的那一刻**建立异步上下文的。
+ */
+const REQUEST_SCOPE = new AsyncLocalStorage()
+
+/**
+ * 上行腿正在执行（绕开 bili 的那一腿）。
+ *
+ * 只为防递归：若某个 adapter 的 base fetcher 内部又调到**本包装**（替身/代理装配），
+ * 这条标记让它原样透传，绝不会把「直发上游」的那一腿再折进 bili。
+ */
+const LEG_SCOPE = new AsyncLocalStorage()
+
+/** bili 原生补丁暴露的活状态槽：`state.origin` 就是压缩代理的控制面 origin。 */
+const NATIVE_STATE_SYMBOL = Symbol.for('billion-context.native-intercept-state')
+
+/** 上报给 bili 的 agent 名：必须与 bili 侧 `x-bili-plugin` 看到的值一致（dsh）。 */
+const RUNTIME_INFO_AGENT = 'dsh'
+
+/** bili 的窗口上报端点（`handlePluginRuntimeInfo`，见 bili-KKNVCWT4.js）。 */
+const RUNTIME_INFO_PATH = '/__bili/plugin/runtime-info'
+
+/** 同一 (agent, model) 的窗口上报节流：bili 侧表只有 32 条，不要每轮都写。 */
+const RUNTIME_INFO_TTL_MS = 10 * 60 * 1000
+
+/** 窗口上报的超时：它是**旁路增强**，慢了就放弃，绝不能拖住对话。 */
+const RUNTIME_INFO_TIMEOUT_MS = 1500
+
+/**
  * 是否是这个 shim 该接管的 provider（兼容旧名字：只认 minimax 家族）。
  * @param {string} id 注册表 id（可能带门面前缀）
  * @returns {boolean} 属于 minimax 家族则为 true
@@ -142,6 +180,114 @@ export function isAnthropicMessagesUrl(url) {
 
 /** 旧名字：minimax 时代的导出，语义与 {@link isAnthropicMessagesUrl} 相同。 */
 export const isMinimaxInferUrl = isAnthropicMessagesUrl
+
+/**
+ * 从 adapter 的模型 spec 里取**上下文窗口**。
+ *
+ * 字段名各渠道不一致（providers-hub 的目录项、DSH 的 llm 模型记录、pi-ai 的 spec 三套
+ * 命名），这里按**宽松白名单**取值：只认单个正数，取不到就返回 undefined（宁可不报，
+ * 也不要把 0 / NaN 报给 bili 把窗口算成 0）。
+ *
+ * @param {unknown} spec 模型 spec（`options.model`）
+ * @returns {number|undefined} 窗口 token 数
+ */
+export function pickContextWindow(spec) {
+  return pickPositiveNumber(spec, [
+    'contextWindow', 'context_window', 'contextLength', 'context_length',
+    'maxContextTokens', 'maxInputTokens', 'max_input_tokens',
+    ['limit', 'context'], ['limits', 'context'], ['limit', 'contextWindow'],
+  ])
+}
+
+/**
+ * 从 adapter 的模型 spec 里取**输出上限**。
+ * @param {unknown} spec 模型 spec（`options.model`）
+ * @returns {number|undefined} 输出 token 上限
+ */
+export function pickMaxOutput(spec) {
+  return pickPositiveNumber(spec, [
+    'maxOutput', 'max_output', 'maxOutputTokens', 'max_tokens',
+    'maxTokens', 'outputTokens',
+    ['limit', 'output'], ['limits', 'output'], ['limit', 'maxOutput'],
+  ])
+}
+
+/**
+ * 按字段路径取第一个正数。
+ * @param {unknown} spec 对象
+ * @param {Array<string|string[]>} paths 字段名或字段路径
+ * @returns {number|undefined} 正数或 undefined
+ */
+function pickPositiveNumber(spec, paths) {
+  if (!isPlainObject(spec)) return undefined
+  for (const path of paths) {
+    const keys = Array.isArray(path) ? path : [path]
+    let value = spec
+    for (const key of keys) {
+      if (!isPlainObject(value)) { value = undefined; break }
+      value = value[key]
+    }
+    const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+    if (Number.isFinite(number) && number > 0) return Math.floor(number)
+  }
+  return undefined
+}
+
+/**
+ * 这个 URL 是不是**本 shim 自己**（回环到自己就绝不能再折一次，否则这条腿会打回自己）。
+ * @param {string} url 待判 URL
+ * @param {number} port 本 shim 端口
+ * @returns {boolean} 是本机同端口则为 true
+ */
+export function isOwnOriginUrl(url, port) {
+  let parsed = null
+  try { parsed = new URL(url) } catch { return false }
+  const host = parsed.hostname.toLowerCase()
+  const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  if (!loopback) return false
+  const rawPort = parsed.port === '' ? (parsed.protocol === 'https:' ? '443' : '80') : parsed.port
+  return rawPort === String(port)
+}
+
+/**
+ * 从 adapter 的调用参数里取会话上下文（sessionId + 模型 spec）。
+ * @param {unknown} options 调用参数（`stream(options)` / `send(..., options)` 的末参）
+ * @returns {{sessionId: string, model: unknown}|null} 有会话 id 时返回上下文
+ */
+export function contextStoreOf(options) {
+  if (!isPlainObject(options)) return null
+  const raw = options.sessionId
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  return { sessionId: raw.trim(), model: options.model }
+}
+
+/**
+ * 把异步可迭代对象包成「每次 next() 都在指定上下文里跑」。
+ *
+ * ⚠️ 这是 sessionId 能穿过 async generator 的**唯一**办法（实测见 REQUEST_SCOPE 注释）：
+ * 生成器体是在 next() 被调用的那一刻建立异步上下文的，创建时播种没有用。
+ *
+ * @template T
+ * @param {AsyncIterable<T>} iterable 原始异步可迭代对象
+ * @param {object} store 要播种的上下文
+ * @returns {AsyncIterable<T>} 包装后的对象
+ */
+export function scopeAsyncIterable(iterable, store) {
+  return {
+    [Symbol.asyncIterator]() {
+      const inner = REQUEST_SCOPE.run(store, () => iterable[Symbol.asyncIterator]())
+      return {
+        next: (...args) => REQUEST_SCOPE.run(store, () => inner.next(...args)),
+        return: (...args) => REQUEST_SCOPE.run(store, () => (typeof inner.return === 'function'
+          ? inner.return(...args)
+          : Promise.resolve({ done: true, value: undefined }))),
+        throw: (...args) => REQUEST_SCOPE.run(store, () => (typeof inner.throw === 'function'
+          ? inner.throw(...args)
+          : Promise.reject(args[0]))),
+      }
+    },
+  }
+}
 
 /**
  * @param {unknown} value 任意值
@@ -744,6 +890,51 @@ function createImpl(context) {
       pending.delete(oldest.value)
     }
   }
+  /** 窗口上报的节流表：`agent\u0000model` → 上次上报时间。 */
+  const runtimeReportedAt = new Map()
+
+  /**
+   * 把**真实窗口 / 输出上限**报给 bili 的运行时表（`POST /__bili/plugin/runtime-info`）。
+   *
+   * 为什么走这条旁路而不是盖 `x-bili-plugin` 头：盖头会打开 bili 的 pluginMode，
+   * 牵动「压缩面是否可达」的判定（dsh profile 是 toolsHostScopedByDefault=true）；
+   * runtime-info 只喂窗口，不动身份，风险最小。
+   *
+   * 目录里没有的型号（`MiniMax-M3.1-Flash` 就不在 providers-hub 的兜底目录里）正是靠它
+   * 拿到真窗口——否则 bili 只能按 1e6 的匿名默认估。
+   *
+   * @param {{model: string, contextWindow?: number, maxOutput?: number, sessionId: string|null}} info 待上报信息
+   */
+  const reportRuntimeInfo = (info) => {
+    if (typeof info.model !== 'string' || info.model === '') return
+    if (info.contextWindow === undefined && info.maxOutput === undefined) return
+    const key = RUNTIME_INFO_AGENT + '\u0000' + info.model
+    const last = runtimeReportedAt.get(key)
+    if (last !== undefined && Date.now() - last < RUNTIME_INFO_TTL_MS) return
+    const state = globalThis[NATIVE_STATE_SYMBOL]
+    const base = isPlainObject(state) && typeof state.origin === 'string' ? state.origin : ''
+    if (base === '') return
+    runtimeReportedAt.set(key, Date.now())
+    const payload = { agent: RUNTIME_INFO_AGENT, model: info.model, source: 'model-failover' }
+    if (info.contextWindow !== undefined) payload.contextWindow = info.contextWindow
+    if (info.maxOutput !== undefined) payload.maxOutput = info.maxOutput
+    if (typeof info.sessionId === 'string' && info.sessionId !== '') payload.conversationId = info.sessionId
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), RUNTIME_INFO_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    globalThis.fetch(base.replace(/\/+$/, '') + RUNTIME_INFO_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    }).then((res) => {
+      stats.runtimeInfoSent += 1
+      if (!res.ok) stats.lastError = '窗口上报被 bili 拒收：' + res.status
+      return res.arrayBuffer().then(() => undefined)
+    }).catch(() => {
+      stats.runtimeInfoFailed += 1
+    }).finally(() => clearTimeout(timer))
+  }
 
   /**
    * 包装器：把一次 minimax 调用换成「指向本机 shim 的明文 OpenAI 调用」。
@@ -753,17 +944,26 @@ function createImpl(context) {
    * @param {object} self adapter 实例
    * @param {string} url 原始上游 URL
    * @param {unknown} init 原始 fetch init
+   * @param {Function|undefined} [base] 这一腿原本要用的 fetcher（上行腿优先用它发）
+   * @param {unknown} [thisArg] 调用 base 时的 this（原样保留，别改变 fetcher 的绑定）
    * @returns {Promise<{response: Response, rid: string}|undefined>} 已接管时带 rid
    */
-  const prepare = async (self, url, init) => {
+  const prepare = async (self, url, init, base, thisArg) => {
     if (!isPlainObject(init) || typeof init.body !== 'string') return undefined
+    // 折到自己身上会无限套娃：这条腿的目标就是本 shim 时一律不接管。
+    if (isOwnOriginUrl(url, context.port)) return undefined
     let host = ''
     try { host = new URL(url).hostname } catch { return undefined }
-    if (!hosts.has(host)) {
+    if (context.allowAllHosts !== true && !hosts.has(host)) {
       stats.fallback += 1
-      stats.lastError = '上游站点不在白名单里（默认只接管直连站）：' + host
+      stats.lastError = '上游站点不在白名单里（config.anthropicShimStrictHosts=true 时只接管名单内站点）：' + host
       return undefined
     }
+    // 会话上下文由包装后的 stream/send 播种（见 scopeAsyncIterable）；拿不到就照旧（只少一点增强）。
+    const scope = REQUEST_SCOPE.getStore()
+    const sessionId = isPlainObject(scope) && typeof scope.sessionId === 'string' ? scope.sessionId : null
+    const window = isPlainObject(scope) ? pickContextWindow(scope.model) : undefined
+    const maxOutput = isPlainObject(scope) ? pickMaxOutput(scope.model) : undefined
     let payload = null
     try { payload = JSON.parse(init.body) } catch { return undefined }
     const folded = anthropicToOpenAiBody(payload)
@@ -786,6 +986,14 @@ function createImpl(context) {
         sentCount: messages.length,
         sentChars: JSON.stringify(messages).length,
         sentContent: contentCharsOf(messages),
+        // 上行腿的传输：优先复用 adapter 自己的 fetcher（渠道隔离连接池 / 代理 / 国际站
+        // X-Forwarded-For 都在那一层），没有可用 fetcher 时才用 node:https 直发。
+        base: typeof base === 'function' && base !== globalThis.fetch ? base : null,
+        baseThis: thisArg,
+        // 重定向语义跟着原请求走：minimax 国际站要用 manual 自己判 307（georoute），
+        // 其它渠道多是默认 follow。透传给 fetcher 的那一腿时保持同样的选择。
+        redirect: isPlainObject(init) && typeof init.redirect === 'string' ? init.redirect : undefined,
+        sessionId,
         leg: null,
         legWaiters: [],
         abort: null,
@@ -800,11 +1008,18 @@ function createImpl(context) {
       return undefined
     }
     try {
+      // 窗口上报是旁路增强：不 await、失败即忘，绝不拖住这一轮对话。
+      reportRuntimeInfo({ model: folded.body.model, contextWindow: window, maxOutput, sessionId })
       // ⚠️ 必须用**全局 fetch**：bili 的 dsh-native 补丁就挂在它上面。adapter 自己的
       // fetcher 可能是渠道隔离传输（刻意绕开全局 fetch），拿它发回环请求就压不到了。
       const response = await globalThis.fetch(origin + '/minimax/' + rid + '/chat/completions', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          // bili 的 clientConversationHeader 认 x-session-id（优先级低于 x-bili-plugin-conversation）：
+          // 有了它，这条回环请求才会挂到**同一个** bili 会话上，折叠账本不该因换 wire 而换会话。
+          ...(sessionId === null ? {} : { 'x-session-id': sessionId }),
+        },
         body: JSON.stringify(folded.body),
         ...(init.signal === undefined || init.signal === null ? {} : { signal: init.signal }),
       })
@@ -888,7 +1103,11 @@ function createImpl(context) {
   }
 
   /**
-   * 直发上游 minimax：建 leg、逐帧折 OpenAI 写回 bili、原文留给 adapter。
+   * 上行腿分派：有渠道 fetcher 就用它，否则用 node:https 直发。
+   *
+   * 为什么要优先渠道 fetcher：它自带 adapter 配置的**渠道代理 / 隔离连接池 / 国际站
+   * X-Forwarded-For**，用 node:https 直发等于把这些部署条件全丢掉（只能接管直连站，
+   * 这正是旧实现的覆盖天花板）。fetcher 抛错（还没拿到响应头）时回落 node:https。
    *
    * @param {object} entry pending 条目
    * @param {object} payload 回填后的 Anthropic body
@@ -897,6 +1116,174 @@ function createImpl(context) {
    * @returns {void}
    */
   const forward = (entry, payload, res, redirects = 0) => {
+    if (typeof entry.base === 'function') {
+      void forwardViaFetcher(entry, payload, res, redirects)
+      return
+    }
+    forwardViaNode(entry, payload, res, redirects)
+  }
+
+  /**
+   * 用 adapter 自己的 fetcher 发上行腿（渠道代理 / 隔离传输都在这一层）。
+   *
+   * ⚠️ 整段跑在 LEG_SCOPE 里：万一某个 fetcher 内部又调到了本包装，那条请求会原样
+   * 透传，绝不会再折一次（递归保护）。
+   *
+   * @param {object} entry pending 条目
+   * @param {object} payload 回填后的 Anthropic body
+   * @param {http.ServerResponse} res 回给 bili 的响应
+   * @param {number} [redirects] 已跟随的重定向次数
+   * @returns {Promise<void>} 完成即表示这条腿已写完（或已回退）
+   */
+  const forwardViaFetcher = async (entry, payload, res, redirects = 0) => {
+    let target = null
+    try { target = new URL(entry.url) } catch (err) {
+      stats.lastError = '上游 URL 不可用：' + describeError(err)
+      res.writeHead(502, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'minimax_shim_url', message: stats.lastError } }))
+      return
+    }
+    let body = ''
+    try { body = JSON.stringify(payload) } catch (err) {
+      stats.lastError = 'minimax body 序列化失败：' + describeError(err)
+      res.writeHead(502, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'minimax_shim_body', message: stats.lastError } }))
+      return
+    }
+    const controller = new AbortController()
+    entry.abort = () => controller.abort()
+    if (entry.signal !== undefined && entry.signal !== null && typeof entry.signal.addEventListener === 'function') {
+      entry.signal.addEventListener('abort', () => controller.abort(), { once: true })
+    }
+    res.on('close', () => controller.abort())
+    let response = null
+    try {
+      const init = {
+        method: 'POST',
+        headers: headersForUpstream(entry.headers, Buffer.byteLength(body, 'utf8')),
+        body,
+        signal: controller.signal,
+        ...(entry.redirect === undefined ? {} : { redirect: entry.redirect }),
+      }
+      const base = entry.base
+      response = await LEG_SCOPE.run(true, () => base.call(entry.baseThis, entry.url, init))
+    } catch (err) {
+      stats.legFetcherFailures += 1
+      stats.lastError = '上行腿（渠道 fetcher）没拿到响应头，回落 node:https：' + describeError(err)
+      // 还没拿到任何响应头 ⇒ 这条腿一个字节都没回给 bili，回落到直发是安全的。
+      forwardViaNode(entry, payload, res, redirects)
+      return
+    }
+    const status = response.status
+    const contentType = String(response.headers.get('content-type') ?? '')
+    const location = String(response.headers.get('location') ?? '')
+    if (status >= 300 && status < 400 && location !== '' && entry.redirect !== 'manual' && redirects < MAX_REDIRECTS) {
+      // 与 node 腿同语义：自己跟随并**原样带上请求头**（跨 origin 跟随会剥 Authorization）。
+      try { await response.arrayBuffer() } catch { /* 丢弃失败不影响跟随 */ }
+      try { entry.url = new URL(location, target).href } catch { /* 保持原 URL，下面照常回错 */ }
+      forward(entry, payload, res, redirects + 1)
+      return
+    }
+    const leg = {
+      status,
+      statusText: response.statusText,
+      contentType,
+      chunks: [],
+      done: false,
+      subscribers: [],
+    }
+    entry.leg = leg
+    const settle = () => {
+      if (leg.done) return
+      leg.done = true
+      for (const sub of leg.subscribers.splice(0)) {
+        try { sub.close() } catch { /* 订阅者已走 */ }
+      }
+    }
+    const pushLeg = (chunk) => {
+      leg.chunks.push(chunk)
+      for (const sub of leg.subscribers) {
+        try { sub.push(chunk) } catch { /* 订阅者已走 */ }
+      }
+    }
+    /** 上游没给正文（204 / HEAD 之类）：直接收尾。 */
+    if (response.body === null) {
+      settle()
+      if (!res.headersSent) {
+        res.writeHead(status, headersForClient(response.headers))
+        res.end()
+      }
+      return
+    }
+    const reader = response.body.getReader()
+    try {
+      if (status < 200 || status >= 300 || !contentType.includes('text/event-stream')) {
+        // 非 SSE / 非 2xx 原样回给 bili：那是上游的错误体，伪造事件流会把真实错误码盖掉。
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done === true) break
+          if (chunk.value !== undefined) pushLeg(Buffer.from(chunk.value))
+        }
+        settle()
+        if (!res.headersSent) {
+          const outHeaders = headersForClient(response.headers)
+          // manual 模式下 3xx 要给上游自己判（minimax 国际站的 georoute 就靠 location）。
+          if (status >= 300 && status < 400 && location !== '') outHeaders.location = location
+          res.writeHead(status, outHeaders)
+          res.end(Buffer.concat(leg.chunks))
+        }
+        return
+      }
+      // ⚠️ **响应头必须立刻发**：攒完整段再回包会让 bili 的 first-byte 看门狗与 adapter
+      // 的首字超时在整整一轮生成里收不到任何字节（豆包 shim 实测：三个请求各挂 180 秒）。
+      const outHeaders = headersForClient(response.headers)
+      outHeaders['content-type'] = 'text/event-stream'
+      res.writeHead(status, outHeaders)
+      const folder = createAnthropicSseFolder(entry.model)
+      const decoder = new TextDecoder()
+      for (;;) {
+        const chunk = await reader.read()
+        if (chunk.done === true) break
+        if (chunk.value === undefined) continue
+        const bytes = Buffer.from(chunk.value)
+        pushLeg(bytes)
+        const text = decoder.decode(bytes, { stream: true })
+        if (text.length === 0) continue
+        const out = folder.push(text)
+        if (out.length === 0) continue
+        if (!res.write(out)) await new Promise((resolve) => { res.once('drain', resolve) })
+      }
+      settle()
+      if (folder.state.error !== null) {
+        stats.lastUpstreamErrorMessage = String(folder.state.error.message ?? '').slice(0, 200)
+      }
+      stats.returnLeg.foldedChars = folder.state.text.length
+      res.end(folder.flush())
+    } catch (err) {
+      stats.lastError = '上行腿读流失败：' + describeError(err)
+      settle()
+      // 头已经发出去（SSE 已开始）就只能断开：此处补终止帧反而会伪造成功。
+      if (!res.headersSent) {
+        res.writeHead(502, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { type: 'minimax_shim_upstream', message: stats.lastError } }))
+      } else res.destroy()
+    } finally {
+      try { reader.releaseLock() } catch { /* 已关闭 */ }
+    }
+  }
+
+  /**
+   * 直发上游 minimax（node:https）：建 leg、逐帧折 OpenAI 写回 bili、原文留给 adapter。
+   *
+   * 仅在 adapter 没有可用渠道 fetcher 时使用：这条路只适合直连站（没有渠道代理）。
+   *
+   * @param {object} entry pending 条目
+   * @param {object} payload 回填后的 Anthropic body
+   * @param {http.ServerResponse} res 回给 bili 的响应
+   * @param {number} [redirects] 已跟随的重定向次数
+   * @returns {void}
+   */
+  const forwardViaNode = (entry, payload, res, redirects = 0) => {
     let target = null
     try { target = new URL(entry.url) } catch (err) {
       stats.lastError = '上游 URL 不可用：' + describeError(err)
@@ -1210,6 +1597,12 @@ export async function startMinimaxCompressShim(options) {
       .map((id) => bareProvider(id.trim())))
     : null
 
+  /**
+   * 接管范围是否**只**看端点（默认 true）：Anthropic Messages 出现在哪个域名都折成 OpenAI。
+   * `config.anthropicShimStrictHosts: true` 时退回旧行为（只接管 hosts 名单内的直连站）。
+   */
+  const allowAllHosts = opts.allowAllHosts !== false
+
   const previous = globalThis[STATE_KEY]
   const samePortSlot = previous !== undefined && previous.port === port
   const stats = samePortSlot && previous.stats !== undefined
@@ -1219,8 +1612,10 @@ export async function startMinimaxCompressShim(options) {
         intercepted: 0, forwarded: 0, compacted: 0, folded: 0, fallback: 0, rebuildFallback: 0,
         lastError: null, lastAt: null, lastExchange: null, targets: [], notes: [], pendingCount: 0,
         lastUpstreamErrorMessage: null,
+        // 新增计数：上行腿是否真的走了渠道 fetcher、窗口上报是否成功。
+        legFetcherFailures: 0, runtimeInfoSent: 0, runtimeInfoFailed: 0,
       }
-  for (const key of ['intercepted', 'forwarded', 'compacted', 'folded', 'fallback', 'rebuildFallback']) {
+  for (const key of ['intercepted', 'forwarded', 'compacted', 'folded', 'fallback', 'rebuildFallback', 'legFetcherFailures', 'runtimeInfoSent', 'runtimeInfoFailed']) {
     if (typeof stats[key] !== 'number') stats[key] = 0
   }
   if (!isPlainObject(stats.returnLeg)) stats.returnLeg = { restored: 0, missing: 0, foldedChars: 0 }
@@ -1236,6 +1631,7 @@ export async function startMinimaxCompressShim(options) {
     port,
     stats,
     hosts,
+    allowAllHosts,
     pending: previous !== undefined && previous.impl !== undefined ? previous.impl.pending : null,
   })
 
@@ -1255,6 +1651,8 @@ export async function startMinimaxCompressShim(options) {
    */
   const makeWrappedFetcher = (base) => {
     const wrappedFetcher = async function mfMinimaxShimFetcher(input, init) {
+      // 上行腿内部又绕回本包装（替身 / 代理装配）：原样透传，绝不二次折叠。
+      if (LEG_SCOPE.getStore() === true) return base.call(this, input, init)
       const url = typeof input === 'string'
         ? input
         : isPlainObject(input) && typeof input.url === 'string' ? input.url : String(input)
@@ -1267,7 +1665,7 @@ export async function startMinimaxCompressShim(options) {
       const current = slot !== undefined && slot.impl !== undefined ? slot.impl : impl
       let taken = undefined
       try {
-        taken = await current.prepare(this, url, init)
+        taken = await current.prepare(this, url, init, base, this)
       } catch (err) {
         // prepare 只在「回环请求本身失败」时抛：那是网络层错误，必须让 adapter 走它的
         // 传输层重试与换号，不能在这里吞掉。
@@ -1280,6 +1678,49 @@ export async function startMinimaxCompressShim(options) {
     }
     wrappedFetcher.__mfMinimaxShimWrapped = true
     return wrappedFetcher
+  }
+
+  /** 已包过「会话播种」接缝的 adapter（幂等，跨热替换沿用）。 */
+  const seeded = samePort && previous.seeded instanceof WeakSet ? previous.seeded : new WeakSet()
+
+  /**
+   * 包 `stream()` / `send()`：在 `next()` 的那一刻把 `{sessionId, model}` 播进 REQUEST_SCOPE。
+   *
+   * 为什么必须包方法而不只是 fetcher：会话 id 只出现在 adapter 的调用参数里，而出站头里
+   * 没有任何会话标识。没有它，回环请求落到 bili 就是一条匿名会话，同一个对话的折叠账本
+   * 会被劈成两份（Anthropic 侧 / openai 侧各折各的）。
+   *
+   * 只认「末参是对象且带 sessionId」这一种形状；不认识就原样调用，绝不改造参数。
+   *
+   * @param {object} adapter adapter 实例
+   * @returns {void}
+   */
+  const wrapSessionSeams = (adapter) => {
+    if (seeded.has(adapter)) return
+    seeded.add(adapter)
+    for (const key of ['stream', 'send']) {
+      let original = null
+      try { original = adapter[key] } catch { original = null }
+      if (typeof original !== 'function' || original.__mfMinimaxShimSeam === true) continue
+      /**
+       * 播种后的调用：生成器的每次 next() 都在同一上下文里跑（见 scopeAsyncIterable）。
+       * @param {...unknown} args 原样参数
+       * @returns {unknown} 原返回值（异步可迭代时套一层上下文包装）
+       */
+      const seam = function (...args) {
+        const store = contextStoreOf(args[0])
+        if (store === null) return original.apply(this, args)
+        const result = REQUEST_SCOPE.run(store, () => original.apply(this, args))
+        if (result !== null && typeof result === 'object' && typeof result[Symbol.asyncIterator] === 'function') {
+          return scopeAsyncIterable(result, store)
+        }
+        return result
+      }
+      seam.__mfMinimaxShimSeam = true
+      seam.__mfMinimaxShimOriginal = original
+      try { adapter[key] = seam } catch { continue }
+      wrappedList.push({ kind: 'method', holder: adapter, key, original, portal: seam, hadOwn: true })
+    }
   }
 
   /**
@@ -1329,6 +1770,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
+      wrapSessionSeams(adapter)
       return true
     }
 
@@ -1352,6 +1794,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
+      wrapSessionSeams(adapter)
       return true
     }
 
@@ -1383,6 +1826,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
+      wrapSessionSeams(adapter)
       return true
     }
 
@@ -1438,6 +1882,8 @@ export async function startMinimaxCompressShim(options) {
     server: listening ? server : undefined,
     wrapped,
     wrappedList,
+    seeded,
+    allowAllHosts,
     get wrappedCount() { return wrappedCount },
     token,
     rebindTimer: null,
@@ -1463,6 +1909,7 @@ export async function startMinimaxCompressShim(options) {
       listening,
       pendingCount: impl.pending.size,
       hosts: [...hosts],
+      allowAllHosts,
       providers: providers === null ? 'all' : [...providers],
     }),
     /** @returns {Promise<void>} 幂等 */

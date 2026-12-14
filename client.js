@@ -42,7 +42,7 @@ window.__ModuleLoader__.load({
     ]
 
     /** 触发按钮上的系统标记：验收时一眼确认页面跑的是这一版 */
-    var BUILD_MARK = 'fsv3' // fsv3：弹窗左栏加了提供商搜索框（手机上是胶囊条上方那一个）
+    var BUILD_MARK = 'fsv5' // fsv5：并发输入框改成「本地草稿 + 失焦/回车才提交」，四入口（模型页签 / 分组页签 / 分组编辑 / 看板）读数走同一把尺子（concStateOf：Host 的 concurrencyExplicit 优先，旧 Host 才扫表并与生效值对账）；旧 Host 的兜底扫描先按严格渠道身份、同一渠道内优先认归一化写法那条键，不再跨渠道或翻回旧写法
 
     // 肉眼验收用：把 false 改成 true，桌面浏览器里也按手机全屏排布，
     // 不必开设备模拟器就能对着 390px 宽的面板截图。
@@ -364,10 +364,10 @@ window.__ModuleLoader__.load({
       },
       /** 模型行上的并发上限输入：贴着分组徽标，只对已入组的模型显示 */
       modelConcWrap: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '3px' },
-      // 宽 62px：34px 时数字输入框自带的上下箭头要吃掉约 14px，文本区只剩十几像素，
-      // 两位以上的数都显示不全。这里留出 3 位数 + 箭头的余量。
+      // 宽 46px：输入框已经换成 type=text + inputMode=numeric（见各处的并发 input），
+      // 不再有吃掉约 14px 的上下箭头，46px 足够放下 3 位数字与内边距。
       modelConcInput: {
-        width: '62px', textAlign: 'center', boxSizing: 'border-box',
+        width: '46px', textAlign: 'center', boxSizing: 'border-box',
         background: 'var(--dsw-alias-bg-base)',
         border: '0.5px solid var(--dsw-alias-border-l4)',
         borderRadius: '4px', padding: '1px 2px', fontSize: '11px',
@@ -718,8 +718,10 @@ window.__ModuleLoader__.load({
         fontSize: '11px', opacity: .7, fontVariantNumeric: 'tabular-nums',
         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%',
       },
+      // 宽 40px：改成 type=text + inputMode=numeric 后没有上下箭头占位，3 位数（999）
+      // 连同 2px 内边距刚好放得下；再宽会把副行「进行中 / 上限」挤成省略号。
       metricsConcInput: {
-        width: '38px', textAlign: 'center', boxSizing: 'border-box', flexShrink: 0,
+        width: '40px', textAlign: 'center', boxSizing: 'border-box', flexShrink: 0,
         background: 'var(--dsw-alias-bg-base)',
         border: '0.5px solid var(--dsw-alias-border-l4)',
         borderRadius: '4px', padding: '1px 2px', fontSize: '11px',
@@ -1171,33 +1173,194 @@ window.__ModuleLoader__.load({
       return names.slice(0, 2).join('、') + ' +' + (names.length - 2)
     }
 
-    /** 合法的并发上限：正整数；其余（空、0、非整数）都表示「没配，跟随默认」 */
+    /**
+     * 合法的并发上限：1..999 的整数。
+     *
+     * 空 / 0 / null 表示「没配，跟随默认」；其余（小数、负数、超范围）一律 null，
+     * 由调用方提示而不是静默取整——旧版 Math.floor 会把用户敲的 2.5 悄悄存成 2，
+     * 界面随即回显 2，看起来就像「改了又自己跳回去」。
+     */
     function validConc(v) {
-      var n = Math.floor(Number(v))
-      return isFinite(n) && n >= 1 ? n : null
+      var text = String(v == null ? '' : v).trim()
+      if (text === '') return null
+      var n = Number(text)
+      if (!Number.isInteger(n) || n < 1 || n > 999) return null
+      return n
     }
 
     /**
-     * 精确键的显式并发：先按 provider/model 的原文键查，查不到再按
-     * providerSame 认领裸名 / 前缀写法不同的那条记录。
+     * 并发输入框只收数字：空格 / 负号 / 小数点 / e 都不进草稿。
      *
-     * 分组条目常写裸名（qoder），而 model-concurrency 按带前缀的键记账
-     * （ofm-qoder），两者必须能对上，否则编辑器里会显示「未配置」并把
-     * 已有的上限覆盖成空。
+     * 输入框是 type=text + inputMode=numeric（数字框自带的上下箭头会吃掉
+     * 三成宽度，两位以上的数在 38px 的看板列里根本看不全），所以非法字符
+     * 在这里拦掉，而不是等提交时报错。
+     */
+    function concDigits(v) {
+      return String(v == null ? '' : v).replace(/[^0-9]/g, '').slice(0, 3)
+    }
+
+    /**
+     * 从 /status 的分组条目上取「这个条目的显式并发上限」，按三层键索引：
+     *
+     *  1. 路由身份 + 归一化模型名（严格）：`ofm-qoder/…` 只对 `ofm-qoder` 生效，
+     *     `caa-minimax` 与 `ofm-minimax` 是两条路由，各读各的；
+     *  2. 裸名 + 归一化模型名（宽松）：分组条目常写裸名（`qoder`），注册表里却是
+     *     `ofm-qoder`，两种写法必须能对上——同一把钥匙在 Host 那边由 routeKeyOf 做；
+     *  3. 宽松键冲突（两条同名路由的上限不同）时**不猜**：返回 null，宁可让输入框显示
+     *     空（= 跟随默认），也不把另一条路由的数字画到这一条上。
+     *
+     * 为什么不直接查顶层的 status.modelConcurrency：那张表的键是 Host 的写入口
+     * 算出来的（routeKeyOf + 归一化模型名），界面自己拼键去查必然对不齐——旧写法
+     * `minimax/` 与新写法 `caa-minimax/` 会各自命中一条，同一个模型读出两个数。
+     * 用户报的「输入 5、配置也成了 5，回头又跳回 20」就是这么来的：新值写在归一化键
+     * 上，界面按原文键读，读到的是旧版留下的另一条。
+     *
+     * @param {object|null} status - /status 的响应。
+     * @param {string} provider - provider id（任意写法）。
+     * @param {string} model - model id（任意写法）。
+     * @returns {number|null} 显式上限；Host 没给这个字段、或没配，都返回 null。
+     */
+    function explicitConcOfStatus(status, provider, model) {
+      var hit = concIndexOfStatus(status)
+      var want = normalizeModelKey(model)
+      var strict = hit.norm[providerIdentityKey(provider) + '/' + want]
+      if (Number.isInteger(strict) && strict > 0) return strict
+      var loose = hit.bare[bareProviderOf(provider) + '/' + want]
+      // 宽松键撞车（同名两条路由的上限不同）：这一层认不出指的是哪一条，不猜。
+      if (loose === CONC_CONFLICT) return null
+      if (Number.isInteger(loose) && loose > 0) return loose
+      return null
+    }
+
+    /** 宽松键撞车时的占位（不用 null：要区分「没有」与「有两条互相矛盾」） */
+    var CONC_CONFLICT = {}
+
+    /**
+     * 把 /status 的分组条目扫成三张索引表。纯函数，便于自检直接求值。
+     *
+     * 每次渲染都重扫一遍是刻意的：status 每 3 秒换一个新对象，缓存键要跟着换，
+     * 省下的那点遍历还不如多一处可能失效的缓存。条目总数是「分组里出现过的模型」，
+     * 量级几十到几百，一次线性扫可以忽略。
+     *
+     * @param {object|null} status - /status 的响应。
+     * @returns {{ norm: object, bare: object }} 严格键表与宽松键表（值可能是 CONC_CONFLICT）。
+     */
+    function concIndexOfStatus(status) {
+      var norm = {}
+      var bare = {}
+      var list = (status && status.groups) || []
+      for (var i = 0; i < list.length; i++) {
+        var ms = list[i].models || []
+        for (var j = 0; j < ms.length; j++) {
+          var e = ms[j]
+          // 判「字段在不在」：旧 Host 没有这个字段，才允许回落到扫表；新 Host 明确
+          // 回 null 就是「没配」，再去旧键里翻只会把淘汰的写法翻出来。
+          if (!Object.prototype.hasOwnProperty.call(e, 'concurrencyExplicit')) continue
+          if (!Number.isInteger(e.concurrencyExplicit) || e.concurrencyExplicit <= 0) continue
+          var v = e.concurrencyExplicit
+          var tail = normalizeModelKey(e.model)
+          norm[providerIdentityKey(e.provider) + '/' + tail] = v
+          var bk = bareProviderOf(e.provider) + '/' + tail
+          if (bare[bk] === undefined) bare[bk] = v
+          else if (bare[bk] !== v) bare[bk] = CONC_CONFLICT
+        }
+      }
+      return { norm: norm, bare: bare }
+    }
+
+    /**
+     * provider 的**严格路由身份**：带前缀就保留前缀，裸名保持裸名。
+     *
+     * 与 Host 的 `routeIdentityEquals` 同一套规矩（裸名不与带前缀互认）——所以
+     * `caa-minimax` 与 `ofm-minimax` 各读各的上限，不会互相顶替。
+     */
+    function providerIdentityKey(provider) {
+      return String(provider == null ? '' : provider)
+    }
+    /**
+     * 表里某模型的显式并发上限——**旧 Host 的兜底读法**，新 Host 不走这里。
+     *
+     * 读键必须与 Host 的写键（host.mjs 的 routeKeyOf + rowKeyOf：路由身份 +
+     * **归一化**模型名）同一口径。以前只查 `provider/原文模型名` 这一把，Host
+     * 写到归一化键上的值这里读不到，输入框就一直显示同一个模型另一条历史写法
+     * 里的旧数字——用户报的「输入 5，配置也改成了 5，回头又跳回 20」。
+     *
+     * 新 Host 在 /status 的模型条目与 /metrics 的行上直接带 concurrencyExplicit
+     * （已按路由身份解析好），所以这条只在旧 Host 上用到。
      */
     function explicitConcAt(status, provider, model) {
+      var prov = String(provider == null ? '' : provider)
+      var want = normalizeModelKey(model)
+      // 1) Host 已在 /status 的条目上算好 concurrencyExplicit：它的键与写入口同一把
+      //    （routeKeyOf + 归一化模型名），所以这里按两种写法各查一次就够了。
+      var fromStatus = explicitConcOfStatus(status, prov, model)
+      if (fromStatus !== null) return fromStatus
+      // 2) 旧 Host：自己扫表，键口径尽量贴近 Host（归一化模型名 + 渠道等价）。
       var map = (status && status.modelConcurrency) || {}
-      var exact = map[keyOf(provider, model)]
+      var exact = map[prov + '/' + want]
       if (Number.isInteger(exact) && exact > 0) return exact
+      // 两趟：先按**严格渠道身份**找（与写入口同一个 provider 段），找不到再补裸名别名。
+      // 旧版只有一趟宽松匹配，而同一模型常同时躺着原文写法与归一化写法两条键——宽松
+      // 匹配按插入顺序返回第一条，于是读到的是被淘汰的那条旧值，输入框就会「改完又跳
+      // 回去」。趟序固定后，结果不再依赖对象键的插入顺序。
+      // 同一个渠道下可能同时躺着两条：原文写法（旧版界面写的）与归一化写法（Host 写入口
+      // 写的）。**先认归一化写法**——Host 自己算生效值时用的就是那一把键，谁真生效就以谁
+      // 为准；旧写法只是历史，读它等于把淘汰的数字画进输入框。
+      var strictRaw = null, strictNorm = null
+      var loose = null
       for (var k in map) {
         if (!Object.prototype.hasOwnProperty.call(map, k)) continue
         var at = k.indexOf('/')
         if (at <= 0) continue
-        if (k.slice(at + 1) !== model) continue
+        var tail = k.slice(at + 1)
+        if (normalizeModelKey(tail) !== want) continue
         var v = map[k]
-        if (Number.isInteger(v) && v > 0 && providerSame(k.slice(0, at), provider)) return v
+        if (!Number.isInteger(v) || v <= 0) continue
+        var keyProv = k.slice(0, at)
+        if (keyProv === prov) {
+          if (tail === want) strictNorm = v
+          else if (strictRaw === null) strictRaw = v
+          continue
+        }
+        // 放宽的那一趟只补**裸名别名**（用户当年按 groups.json 里的裸渠道名配的那条）：
+        // 同一个裸渠道名才认。providerSame 的「裸名 ≡ 任意前缀」在这里太宽——它会把
+        // `deepseek-account/deepseek-flash` 的 50 套到 caa-minimax 的 DeepSeek-Flash 上，
+        // 而那是两个渠道、两批账号。另一种带前缀的写法已由上面那趟严格比较覆盖。
+        if (loose === null && providerPrefixOf(keyProv) === ''
+          && bareProviderOf(keyProv) === bareProviderOf(prov)) loose = v
       }
-      return null
+      if (strictNorm !== null) return strictNorm
+      if (strictRaw !== null) return strictRaw
+      return loose
+    }
+
+    /**
+     * 从 /status 的分组条目里找「这个模型」的那一行（模型页签没有现成的条目）。
+     *
+     * 模型页签列出的是目录里的模型，条目的 provider 段可能写成裸名（分组里写 `loomy`、
+     * 注册表解析成 `ofm-loomy`），所以先按严格身份找，再按裸名别名找——顺序与读值
+     * 一致，避免两条同名路由互相顶替。
+     */
+    function concEntryOf(status, provider, model) {
+      var list = (status && status.groups) || []
+      var wantProv = String(provider == null ? '' : provider)
+      var wantModel = String(model == null ? '' : model)
+      // 裸名别名只在**至少一边是裸名**时生效：分组常写裸名（`modelscope`），目录里却是
+      // 带前缀的 `caa-modelscope`；但两条都带前缀、前缀不同就不是同一条路由，认了会
+      // 把另一批账号的现场画到这一行上。
+      var queryPrefixed = providerPrefixOf(wantProv) !== ''
+      var bareHit = null
+      for (var i = 0; i < list.length; i++) {
+        var ms = list[i].models || []
+        for (var j = 0; j < ms.length; j++) {
+          var e = ms[j]
+          if (!e || e.model !== wantModel) continue
+          if (e.provider === wantProv) return e
+          if (bareHit === null && !(queryPrefixed && providerPrefixOf(e.provider) !== '')
+            && bareProviderOf(e.provider) === bareProviderOf(wantProv)) bareHit = e
+        }
+      }
+      return bareHit
     }
 
     /**
@@ -1205,10 +1368,31 @@ window.__ModuleLoader__.load({
      *
      * 分组条目自带的 inflight / concurrency 来自 /status；新分组里没有这两项，
      * 此时用显式配置兜底，读数退化成「进行中 0 / 上限 = 显式值」。
+     *
+     * 显式值优先取 Host 算好的 concurrencyExplicit（与写键同一把钥匙）；条目上
+     * 没有这个字段（旧 Host）才回落到本地查表。判的是「字段在不在」而不是「值空
+     * 不空」：Host 明确回 null 就是「没配」，这时再去表里翻，会把淘汰的旧写法又
+     * 翻出来，输入框随之跳回旧数字。
      */
     function concStateOf(entry, status) {
       var inflight = (entry && typeof entry.inflight === 'number') ? entry.inflight : 0
-      var explicit = explicitConcAt(status, entry && entry.provider, entry && entry.model)
+      var explicit
+      if (entry && Object.prototype.hasOwnProperty.call(entry, 'concurrencyExplicit')) {
+        explicit = Number.isInteger(entry.concurrencyExplicit) && entry.concurrencyExplicit > 0
+          ? entry.concurrencyExplicit
+          : null
+      } else {
+        explicit = explicitConcAt(status, entry && entry.provider, entry && entry.model)
+        // 旧 Host：扫表扫得到、但 Host 自己没在用这个数（entry.concurrency 是它算出的
+        // 生效上限，与扫出来的对不上）。这时**以 Host 为准**、判成「没配」：把扫到的
+        // 旧数字画进输入框，就等于重演用户报的「输入 5、回头又跳回 20」——那个数根本
+        // 不生效，填上去只会让人以为改成功了。
+        if (explicit !== null && entry && typeof entry.concurrency === 'number') {
+          // 只在这条条目确实带了生效上限时才对账；没带就无从判断，保留扫出来的值。
+          var effNow = entry.concurrency > 0 ? entry.concurrency : null
+          if (effNow !== explicit) explicit = null
+        }
+      }
       var effective = (entry && typeof entry.concurrency === 'number' && entry.concurrency > 0)
         ? entry.concurrency
         : (explicit === null ? null : explicit)
@@ -1501,6 +1685,14 @@ window.__ModuleLoader__.load({
       /** 并发输入框的本地草稿（按模型 key），避免每敲一个字符就被轮询回写覆盖 */
       var concPair = React.useState({}); var concDraft = concPair[0]; var setConcDraft = concPair[1]
       /**
+       * 并发上限保存的回执：{ ok, text } 或 null。
+       *
+       * 三处输入框（模型页签 / 分组页签 / 看板）共用这一条——它们改的是同一张表里的
+       * 同一格，失败原因也只可能有一个。旧版把 apiSend 的失败整个吞掉：400（「需为正
+       * 整数」）发生时输入框照旧显示用户敲的数，看着像存上了，实际一个字节都没写。
+       */
+      var concNoticePair = React.useState(null); var concNotice = concNoticePair[0]; var setConcNotice = concNoticePair[1]
+      /**
        * 默认并发输入框的本地草稿：null = 没在改，显示 Host 的生效值。
        * 不能直接绑生效值——看板每 3 秒轮询一次 /metrics，清空重打时会被顶回旧数字。
        */
@@ -1526,12 +1718,6 @@ window.__ModuleLoader__.load({
       /** 输入框占位：显示“跟随”的默认值，让留空和写死都一眼可辨 */
       function defaultConcText() { return defaultConc === 0 ? '不限' : (defaultConc === null ? '' : String(defaultConc)) }
 
-      /** 某模型的显式并发配置；0/缺省视为未配置，返回 null */
-      function explicitConcOf(provider, model) {
-        var map = (status && status.modelConcurrency) || {}
-        var v = map[keyOf(provider, model)]
-        return Number.isInteger(v) && v > 0 ? v : null
-      }
 
       React.useEffect(function () {
         function sync() { setSnap(props.store.getSnapshot()) }
@@ -1724,6 +1910,22 @@ window.__ModuleLoader__.load({
        * 改总开关或端口：POST /lan-gateway。端口只在失焦/回车时提交，
        * 否则每敲一位都会重启一次监听。
        */
+      /**
+       * 分组前端总开关：POST /group-front。宿主改完立刻启停（不必重启），
+       * 现场随 /status.groupFront 刷新。
+       */
+      function frontSetRoute(next) {
+        apiSend(API + '/group-front', 'POST', { route: next })
+          .then(function () { refreshStatus() })
+          .catch(function () { refreshStatus() })
+      }
+
+      function frontSetEnabled(next) {
+        apiSend(API + '/group-front', 'POST', { enabled: next })
+          .then(function () { refreshStatus() })
+          .catch(function () { refreshStatus() })
+      }
+
       function lanSetGateway(patch) {
         setLanMsg(null)
         apiSend(API + '/lan-gateway', 'POST', patch)
@@ -1931,7 +2133,11 @@ window.__ModuleLoader__.load({
           .then(function () { return loadStatus() })
           .then(function (d) { if (d) setStatus(d) })
       }
-      function refreshStatus() { loadStatus().then(function (d) { if (d) setStatus(d) }) }
+      // 返回 promise：并发上限提交后要**等这次 /status 落地**才丢草稿，否则输入框在
+      // 新值回来之前会闪一下旧数字（用户看到的就是「值自己跳回去了」）。
+      function refreshStatus() {
+        return loadStatus().then(function (d) { if (d) setStatus(d) })
+      }
 
       var label = current
         ? (currentModel ? currentModel.name : current.model)
@@ -2074,15 +2280,29 @@ window.__ModuleLoader__.load({
               },
                 e('span', { style: S.modelConcLabel }, '并发'),
                 e('input', {
-                  type: 'number', min: '1', max: '999',
+                  // type=text + inputMode=numeric：数字框自带的上下箭头在 46px 里要吃掉
+                  // 三分之一宽度，两位以上就看不清；箭头还会在用键盘改值时把值 ±1 悄悄
+                  // 改成相邻的数。字符过滤在 concDraftSet（只留 0-9，最多 3 位）。
+                  type: 'text', inputMode: 'numeric', autoComplete: 'off', maxLength: 3,
                   style: S.modelConcInput,
                   value: concDraft[k] !== undefined
                     ? concDraft[k]
-                    : (explicitConcOf(providerGroup.id, m.id) === null ? '' : String(explicitConcOf(providerGroup.id, m.id))),
+                    : (function () {
+                      // 与看板 / 分组页签**同一把尺子**：走 concStateOf，而不是自己查表。
+                      // 直接查表会读到「扫得到但不生效」的旧写法（Host 算出的生效上限是 5、
+                      // 表里躺着 1），于是这一格显示 1、看板显示空、真正生效的是 5 —— 用户
+                      // 眼里就是「输入框里还会有异常数字」。
+                      var entry = concEntryOf(status, providerGroup.id, m.id)
+                      var v = entry
+                        ? concStateOf(entry, status).explicit
+                        : explicitConcAt(status, providerGroup.id, m.id)
+                      return v === null ? '' : String(v)
+                    })(),
                   placeholder: defaultConcText(),
                   'aria-label': '并发上限',
-                  onChange: function (ev) { commitConcurrency(providerGroup.id, m.id, ev.target.value) },
-                  onBlur: function () { concBlur(k) },
+                  onChange: function (ev) { concDraftSet(k, ev.target.value) },
+                  onBlur: function () { concBlur(k, providerGroup.id, m.id) },
+                  onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
                 })),
               // 快捷加入分组
               e('button', {
@@ -2413,6 +2633,8 @@ window.__ModuleLoader__.load({
         ;(stats.byRoute || []).forEach(function (row) { if (row && row.route) byRoute[row.route] = row })
         return e('div', { style: S.lanPane },
           back,
+          // 分组前端与「会话接管」两个开关已从界面隐藏：功能与 API 保留，
+          // 需要时用 POST /group-front 打开（见 frontSetEnabled / frontSetRoute）。
           e('div', { style: S.lanBar },
             e('button', {
               style: wantOn ? Object.assign({}, S.toggle, S.toggleOn) : S.toggle,
@@ -2593,6 +2815,10 @@ window.__ModuleLoader__.load({
               color: groupNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-error-primary)',
             },
           }, groupNotice.text),
+          // 并发上限保存失败：与模型页签、看板同一条 message（改的是同一张表）
+          concNotice && e('div', {
+            style: { fontSize: '11px', padding: '0 2px 6px', color: 'var(--dsw-alias-state-warn-label)' },
+          }, concNotice.text),
           routeGroups.length === 0 && e('div', { style: S.emptyBox }, '还没有分组。点右上角「＋ 新建分组」开始。'),
           routeGroups.map(function (g) {
             var isBound = binding === g.id
@@ -2720,13 +2946,14 @@ window.__ModuleLoader__.load({
                       e('label', { style: S.mField, title: '按模型的全局并发上限（对所有分组统一生效）；留空回落到默认上限' },
                         e('span', { style: S.mFieldLabel }, '并发'),
                         e('input', {
-                          type: 'number', min: '0', max: '999',
-                          style: Object.assign({}, S.modelConcInput, { width: '50px', flex: '0 0 auto' }),
+                          type: 'text', inputMode: 'numeric', autoComplete: 'off', maxLength: 3,
+                          style: Object.assign({}, S.modelConcInput, { width: '44px', flex: '0 0 auto' }),
                           value: concDraft[k] !== undefined ? concDraft[k]
                             : (gconc.explicit === null ? '' : String(gconc.explicit)),
                           placeholder: '默认',
-                          onChange: function (ev) { commitConcurrency(m.provider, m.model, ev.target.value) },
-                          onBlur: function () { concBlur(k) },
+                          onChange: function (ev) { concDraftSet(k, ev.target.value) },
+                          onBlur: function () { concBlur(k, m.provider, m.model) },
+                          onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
                         }),
                         e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(gconc.inflight, gconc.effective)))),
                     e('div', { style: S.mActions },
@@ -2863,39 +3090,83 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * 并发输入框敲键：只改本地草稿，**不发请求**。
+       *
+       * 提交必须等失焦 / 回车（见 commitConcurrency）。每个按键提交一次有三个
+       * 后果，用户报的三件事正好对上：清空重打时中间那个空值会先提交一次「清除」，
+       * 配置当场跳掉；3 秒轮询回来的值把正在敲的数字顶掉，两位以上的数打不完；
+       * 每次提交又各写一把键，旧写法与新写法来回叠，输入框显示的数字与真正生效的
+       * 那个数从此永久分叉。
+       *
+       * 草稿键用**正在编辑的那把身份**（调用方给的），不在这里换成别的写法。
+       */
+      function concDraftSet(k, raw) {
+        var next = Object.assign({}, concDraft)
+        next[k] = concDigits(raw)
+        setConcDraft(next)
+      }
+
+      /**
        * 并发上限按模型持久化（POST /model-concurrency，对所有分组统一生效）。
-       * 输入框是受控的本地草稿：合法正整数即提交，空/0 即传 null 回落到默认上限。
-       * 回写草稿前比对当前值，避免响应回来时抹掉用户刚敲的新数字。
+       *
+       * 只在失焦 / 回车时调用——与「默认并发」同一个规矩（见
+       * commitDefaultConcurrency 的注释）：数字框清空重打时会先经过一个空值，
+       * 那个中间态一旦提交，等于用户没说过的「清除覆盖」，还会触发一次全表刷新。
+       *
+       * 三种结局：
+       *  · 空 / 0 → concurrency: null，清掉覆盖、回落到默认上限；
+       *  · 1..999 的整数 → 写死这个上限；
+       *  · 其余（小数、负数、超范围）→ 报错并保留草稿，**不提交**，让用户接着改，
+       *    而不是静默取整后回写一个他没敲过的数。
        */
       function commitConcurrency(provider, model, raw) {
         var k = keyOf(provider, model)
-        var next = Object.assign({}, concDraft)
-        next[k] = raw
-        setConcDraft(next)
-        var limit = validConc(raw)
-        var blank = String(raw).trim() === '' || Number(raw) === 0
-        if (limit === null && !blank) return
+        var text = String(raw == null ? '' : raw).trim()
+        var blank = text === '' || Number(text) === 0
+        var limit = validConc(text)
+        if (limit === null && !blank) {
+          setConcNotice({
+            ok: false,
+            text: '并发上限需为 1..999 的整数（留空或 0 = 跟随默认上限），' + provider + '/' + model + ' 这次没有保存',
+          })
+          // 草稿留着：用户可以就地改对再失焦，不必重新敲一遍。
+          return
+        }
+        setConcNotice(null)
         apiSend(API + '/model-concurrency', 'POST', {
           provider: provider, model: model, concurrency: limit,
-        }).catch(function () { }).then(function () {
+        }).then(function (res) {
+          if (res && res.ok === false) {
+            setConcNotice({ ok: false, text: '并发上限保存失败：' + String(res.error || '未知原因') })
+            return false
+          }
+          // **先等新值回到 /status、/metrics，再丢草稿。** 立刻丢草稿会让输入框在
+          // 刷新回来之前的一小段时间里显示旧数字——那正是用户报的「又跳回 20」。
+          return refreshMetrics().then(function () { return true })
+        }).then(function (saved) {
+          if (saved !== true) return
           setConcDraft(function (prev) {
-            if (prev[k] !== raw) return prev
+            if (prev[k] === undefined) return prev
             var cleared = Object.assign({}, prev)
             delete cleared[k]
             return cleared
           })
-          return refreshMetrics()
+        }).catch(function (err) {
+          setConcNotice({ ok: false, text: '并发上限保存失败：' + String(err && err.message ? err.message : err) })
         })
       }
 
       /**
-       * 失焦即放弃本地草稿，输入框回到服务端记录的真实值。
-       * 看板与「模型」页签共用同一个草稿 state，所以清除逻辑也共用这一份。
+       * 失焦：把草稿换成这台机器上真正生效的那个值。
+       *
+       * 草稿是**原样不提交**就丢掉——没碰过的框不该因为一次点击就写一遍配置。
+       * 丢掉之后输入框回落到 Host 的 concurrencyExplicit，看见的数字与生效的数字
+       * 从此是同一个。
        */
-      function concBlur(k) {
-        var nxt = Object.assign({}, concDraft)
-        delete nxt[k]
-        setConcDraft(nxt)
+      function concBlur(k, provider, model) {
+        // 没敲过这个框：什么都不做，别为一次点击写一遍配置。
+        if (concDraft[k] === undefined) return
+        commitConcurrency(provider, model, concDraft[k])
       }
 
       /**
@@ -3215,9 +3486,11 @@ window.__ModuleLoader__.load({
         // defaultConcurrency 以 metrics 为准，旧版 Host 没有该字段时回落到 status
         var fallbackConc = status && typeof status.defaultConcurrency === 'number' ? status.defaultConcurrency : null
         var defConc = metrics && typeof metrics.defaultConcurrency === 'number' ? metrics.defaultConcurrency : fallbackConc
-        // 显式配置（按模型、对所有分组生效）在 status.modelConcurrency；
-        // metrics 行里的 concurrency 是「生效上限」（已并入 defaultConcurrency）。
-        var configured = (status && status.modelConcurrency) || {}
+        // 注意：不要在这里自己拿原文键去 status.modelConcurrency 里查「显式配置」。
+        // metrics 行里的 concurrency 是「生效上限」（已并入 defaultConcurrency），
+        // 显式值改由每行的 concurrencyExplicit 提供（见下面 concStateOf 的调用）——
+        // 那张表的键是 Host 按路由身份 + 归一化模型名写的，界面拼原文键只会读到旧写法，
+        // 于是「输入 5、配置也成了 5，回头又跳回 20」。
         var sorted = metricsSortedRows(rows, sort)
         var noneSampled = rows.length > 0 && rows.every(function (r) { return !(r.samples > 0) })
         var now = Date.now()
@@ -3767,6 +4040,14 @@ window.__ModuleLoader__.load({
               color: orderNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)',
             },
           }, orderNotice.text),
+          // 并发上限保存失败（400 / 网络错）：必须说出来。旧版把它吞掉，输入框照旧
+          // 显示用户敲的数，看着像存上了，实际配置一个字节都没写。
+          concNotice && e('div', {
+            style: {
+              fontSize: '11px', padding: '0 2px 6px',
+              color: concNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)',
+            },
+          }, concNotice.text),
 
           rows.length > 0 && e('div', { style: metricsTableStyle(layout.fullscreen) },
             e('div', { style: metricsHeadStyle(layout.fullscreen) },
@@ -3785,8 +4066,10 @@ window.__ModuleLoader__.load({
               var k = keyOf(r.provider, r.model)
               // 生效上限（已含默认值）：null = 不限
               var effConc = Number.isInteger(r.concurrency) && r.concurrency > 0 ? r.concurrency : null
-              // 显式配置：只有在这里配过的模型才非空
-              var explicit = Number.isInteger(configured[k]) && configured[k] > 0 ? configured[k] : null
+              // 显式配置：只有真配过上限的模型才非空。走 concStateOf 而不是直接查表——
+              // 它优先用 Host 在行上算好的 concurrencyExplicit，与写入口同一把钥匙；
+              // 自己拿原文键去查只会命中旧写法，输入框就会跳回旧数字。
+              var explicit = concStateOf(r, status).explicit
               var inflight = isNum(r.inflight) ? r.inflight : 0
               var queued = isNum(r.queued) ? r.queued : 0
               var cooling = isNum(r.capacityUntil) && r.capacityUntil > now
@@ -4022,7 +4305,8 @@ window.__ModuleLoader__.load({
                 e('div', { style: S.metricsNumCell },
                   e('span', { style: S.metricsConcEdit },
                     e('input', {
-                      type: 'number', min: 1, max: 999, style: S.metricsConcInput,
+                      type: 'text', inputMode: 'numeric', autoComplete: 'off', maxLength: 3,
+                      style: S.metricsConcInput,
                       value: concDraft[k] !== undefined
                         ? concDraft[k]
                         : (explicit === null ? '' : String(explicit)),
@@ -4033,8 +4317,9 @@ window.__ModuleLoader__.load({
                         + '\n当前进行中：' + inflight + (effConc === null ? '（不限上限）' : ' / 上限 ' + effConc)
                         + (queued > 0 ? '\n等槽位：' + queued : '')
                         + '。达到上限时立刻切到组内其它空闲模型，不在闸门里排队；整组都满才等槽位释放',
-                      onChange: function (ev) { commitConcurrency(r.provider, r.model, ev.target.value) },
-                      onBlur: function () { concBlur(k) },
+                      onChange: function (ev) { concDraftSet(k, ev.target.value) },
+                      onBlur: function () { concBlur(k, r.provider, r.model) },
+                      onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
                     })),
                   e('span', {
                     style: S.metricsConcSub,
@@ -4178,9 +4463,11 @@ window.__ModuleLoader__.load({
           // 请求，探通了就自动放行——上游早就恢复、额度早就回来的模型不必再等一天。
           selfHeal && e('div', { style: { margin: '0 0 10px' } },
             e('div', { style: S.hint },
-              '自动自愈已开启：每隔约 '
-              + Math.round((selfHeal.minIntervalMs || 120000) / 1000)
-              + ' 秒探测一个失败模型，探测通过就立即放行（不限于用户手动点「恢复」）。'),
+              selfHeal.enabled
+                ? '自动自愈已开启：每隔约 '
+                  + Math.round((selfHeal.minIntervalMs || 120000) / 1000)
+                  + ' 秒探测一个失败模型，探测通过就立即放行（不限于用户手动点「恢复」）。'
+                : '自动自愈已关闭：插件不会自动探测失败模型，失败记录由你手动处置（点「恢复」或下面的「立即探测并放行」）或等日界；开关在设置页。'),
             e('button', {
               style: Object.assign({}, S.btn, { marginTop: '6px' }),
               onClick: function () {
@@ -4336,6 +4623,11 @@ window.__ModuleLoader__.load({
             groupBar(),
             e('input', { style: searchStyle, placeholder: '搜索模型…', value: query, onChange: function (ev) { setQuery(ev.target.value) } }),
             effortRow(),
+            // 并发上限保存失败的回执：改的是同一张按模型表，失败原因也只有一个，
+            // 所以模型页签与看板共用同一条 message。
+            concNotice && e('div', {
+              style: { fontSize: '11px', marginBottom: '6px', color: 'var(--dsw-alias-state-warn-label)' },
+            }, concNotice.text),
             active && modelRows(active),
             (!active || active.models.length === 0) && e('div', { style: S.hint },
               providerQuery.trim() ? '没有匹配的提供商。' : (query.trim() ? '没有匹配的模型。' : '该提供商暂无可用模型。'))))
@@ -4714,11 +5006,14 @@ window.__ModuleLoader__.load({
       var schedulePair = React.useState(null); var scheduleFor = schedulePair[0]; var setScheduleFor = schedulePair[1]
       /**
        * 编辑器里并发输入框的本地草稿（按模型键），与看板、模型页签是同一套口径：
-       * 合法正整数即提交，空 / 0 即传 null 回落到默认上限，失焦清掉草稿。
+       * 敲键只改草稿，失焦 / 回车才提交；空 / 0 即传 null 回落到默认上限。
        *
-       * 必须本地留草稿：每次敲键就提交，轮询回来的真实值不能把正在打的数顶掉。
+       * 必须本地留草稿：每次敲键就提交，轮询回来的真实值会把正在打的数顶掉，
+       * 两位以上的并发根本打不完；清空重打时中间那个空值还会被当成「清除覆盖」。
        */
       var concPair = React.useState({}); var concDraft = concPair[0]; var setConcDraft = concPair[1]
+      /** 并发上限保存的回执（本弹窗自己的那一份，与页签上的那份互不干扰） */
+      var concMsgPair = React.useState(null); var concMsg = concMsgPair[0]; var setConcMsg = concMsgPair[1]
 
       /**
        * 打开时定位到某个模型的时间闸门配置页。
@@ -4747,33 +5042,63 @@ window.__ModuleLoader__.load({
         setScheduleFor({ index: at, key: want })
       }, [])
 
-      /** 提交分组编辑器里的并发上限（按模型、对所有分组统一生效） */
+      /** 并发输入框敲键：只改本地草稿，不发请求（与看板、模型页签同一套） */
+      function groupConcDraft(k, raw) {
+        var next = Object.assign({}, concDraft)
+        next[k] = concDigits(raw)
+        setConcDraft(next)
+      }
+
+      /**
+       * 提交分组编辑器里的并发上限（按模型、对所有分组统一生效）。
+       *
+       * 只在失焦 / 回车时提交：旧版每次敲键就 POST，清空重打时中间那个空值会先提交
+       * 一次「清除覆盖」，配置当场跳掉；轮询回来的值又会把正在敲的数字顶掉，两位数
+       * 打不完。与「默认并发」同一个规矩（见 commitDefaultConcurrency 的注释）。
+       *
+       * 非法输入（小数 / 负数 / 超 999）不提交，只在弹窗里说明一句：静默取整会把用户
+       * 没敲过的数回显出来，看起来像「改了又自己跳回去」。
+       */
       function commitGroupConcurrency(provider, model, raw) {
         var k = keyOf(provider, model)
-        var next = Object.assign({}, concDraft)
-        next[k] = raw
-        setConcDraft(next)
-        var limit = validConc(raw)
-        var blank = String(raw).trim() === '' || Number(raw) === 0
-        if (limit === null && !blank) return
+        var text = String(raw == null ? '' : raw).trim()
+        var blank = text === '' || Number(text) === 0
+        var limit = validConc(text)
+        if (limit === null && !blank) {
+          setConcMsg('并发上限需为 1..999 的整数（留空或 0 = 跟随默认上限），这次没有保存')
+          return
+        }
+        setConcMsg(null)
         apiSend(API + '/model-concurrency', 'POST', {
           provider: provider, model: model, concurrency: limit,
-        }).catch(function () { }).then(function () {
+        }).then(function (res) {
+          if (res && res.ok === false) {
+            setConcMsg('并发上限保存失败：' + String(res.error || '未知原因'))
+            return false
+          }
+          // 先让上层把 /status 取回来，再丢草稿：否则草稿一丢，输入框在刷新落地前
+          // 会闪一下旧数字（用户看到的就是「值跳回去了」）。
+          if (props.onConcurrencyChanged) {
+            return Promise.resolve(props.onConcurrencyChanged()).then(function () { return true })
+          }
+          return true
+        }).then(function (saved) {
+          if (saved !== true) return
           setConcDraft(function (prev) {
-            if (prev[k] !== raw) return prev
+            if (prev[k] === undefined) return prev
             var cleared = Object.assign({}, prev)
             delete cleared[k]
             return cleared
           })
-          if (props.onConcurrencyChanged) props.onConcurrencyChanged()
+        }).catch(function (err) {
+          setConcMsg('并发上限保存失败：' + String(err && err.message ? err.message : err))
         })
       }
 
-      /** 失焦即放弃草稿，输入框回到服务端记录的真实值 */
-      function groupConcBlur(k) {
-        var nxt = Object.assign({}, concDraft)
-        delete nxt[k]
-        setConcDraft(nxt)
+      /** 失焦：没敲过就不提交；敲过就提交草稿，成功后草稿清掉、回落到 Host 的值 */
+      function groupConcBlur(k, provider, model) {
+        if (concDraft[k] === undefined) return
+        commitGroupConcurrency(provider, model, concDraft[k])
       }
 
       var needle = search.trim().toLowerCase()
@@ -4900,11 +5225,12 @@ window.__ModuleLoader__.load({
             e('label', { style: S.mField, title: '按模型的全局并发上限（对所有分组统一生效）；留空回落到默认上限' },
               e('span', { style: S.mFieldLabel }, '并发'),
               e('input', {
-                type: 'number', min: '0', max: '999',
-                style: Object.assign({}, S.modelConcInput, { width: '50px', flex: '0 0 auto' }),
+                type: 'text', inputMode: 'numeric', autoComplete: 'off', maxLength: 3,
+                style: Object.assign({}, S.modelConcInput, { width: '44px', flex: '0 0 auto' }),
                 value: concVal, placeholder: '默认',
-                onChange: function (ev) { commitGroupConcurrency(entry.provider, entry.model, ev.target.value) },
-                onBlur: function () { groupConcBlur(rowKey) },
+                onChange: function (ev) { groupConcDraft(rowKey, ev.target.value) },
+                onBlur: function () { groupConcBlur(rowKey, entry.provider, entry.model) },
+                onKeyDown: function (ev) { if (ev.key === 'Enter') ev.target.blur() },
               }),
               e('span', { style: S.mRead, title: '当前进行中 / 生效上限' }, fmtInflight(conc.inflight, conc.effective)))),
           // 闸门入口已经是下一行行首的 ⏱（与摘要同一行），这里不再重复放一个
@@ -5066,6 +5392,7 @@ window.__ModuleLoader__.load({
                   (m.name ? m.name + ' · ' : '') + m.provider + '/' + m.model + (m.failed ? '（当日失败）' : '')),
                 e('span', { style: S.pickAdd }, '＋'))
             })),
+          concMsg && e('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-warn-label)', marginTop: '8px' } }, concMsg),
           editing.error && e('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-state-error-primary)', marginTop: '8px' } }, editing.error),
           e('div', {
             style: Object.assign({}, S.foot, {
@@ -5393,7 +5720,8 @@ window.__ModuleLoader__.load({
       var dialogMode = !!(status && status.settings && status.settings.dialogMode)
       var lookupFailed = failedIndexOf(failed)
 
-      function refresh() { loadStatus().then(function (d) { if (d) setStatus(d) }) }
+      // 同上：返回 promise，供并发上限提交后等待刷新落地。
+      function refresh() { return loadStatus().then(function (d) { if (d) setStatus(d) }) }
       function toggleDialog() {
         apiSend(API + '/settings', 'POST', { dialogMode: !dialogMode }).then(refresh)
       }
@@ -5410,6 +5738,18 @@ window.__ModuleLoader__.load({
       var switchOnTurnEnd = !!(status && status.ofmSwitchOnTurnEnd)
       function toggleSwitchOnTurnEnd() {
         apiSend(API + '/settings', 'POST', { ofmSwitchOnTurnEnd: !switchOnTurnEnd }).then(refresh)
+      }
+      // 「当日失败」的自动自愈（后台探测巡检）：默认关闭。
+      // 开关值写 settings.json 的 failedSelfHeal，改完立刻生效，不必重启宿主。
+      var failedSelfHeal = !!(status && status.failedSelfHeal)
+      function toggleFailedSelfHeal() {
+        apiSend(API + '/settings', 'POST', { failedSelfHeal: !failedSelfHeal }).then(refresh)
+      }
+      // 「在跑的请求正常收尾就自愈」：默认开。
+      // 开关值写 settings.json 的 inflightSuccessSelfHeal，改完立刻生效，不必重启宿主。
+      var inflightSelfHeal = !!(status && status.inflightSuccessSelfHeal)
+      function toggleInflightSelfHeal() {
+        apiSend(API + '/settings', 'POST', { inflightSuccessSelfHeal: !inflightSelfHeal }).then(refresh)
       }
       // CodeArts 凭据镜像（原独立插件 dsh-codearts-resign-bridge，已并入本插件）：
       // 开关与间隔写 settings.json，落点/最近结果来自 /status.resignBridge。
@@ -5490,6 +5830,39 @@ window.__ModuleLoader__.load({
               switchOnTurnEnd
                 ? '当前：开。会话没跑完时自动换模型续跑。'
                 : '当前：关。会话没跑完时保持原模型，等人工继续。'))),
+
+        e('div', { style: S.toggleRow },
+          e('button', {
+            style: Object.assign({}, S.toggle, failedSelfHeal ? S.toggleOn : {}),
+            'aria-pressed': failedSelfHeal, 'aria-label': '失败模型自动自愈',
+            onClick: toggleFailedSelfHeal,
+          }, e('span', { style: Object.assign({}, S.toggleKnob, failedSelfHeal ? S.toggleKnobOn : {}) })),
+          e('div', { style: { flex: 1, minWidth: 0 } },
+            e('div', { style: { fontSize: '13px', fontWeight: 600 } }, '失败模型自动自愈'),
+            e('div', { style: { fontSize: '11px', opacity: .6 } },
+              '开启后，插件每隔约两分钟挑一个「当日失败」的模型发一次最小探测请求，探通就自动清掉失败记录、让它重新参与路由。'
+              + '默认关闭：探测要打上游（额度、账号池冷却、限流都可能被它搅动），而且插件会自己推翻「当日失败」这个结论。'
+              + '关闭时失败记录只能由你处置——「失败模型」页签里的「恢复」「立即探测并放行」，或等日界（软有效期默认关闭：cordis.yml 的 softFailTtlMs 缺省为 0，失败一律挡到日界；配正数才按到期自动回到候选）。'),
+            e('div', { style: { fontSize: '11px', marginTop: '2px', color: 'var(--dsw-alias-label-tertiary)' } },
+              failedSelfHeal
+                ? '当前：开。失败模型探通后自动放行。'
+                : '当前：关。插件不会自动探测，失败记录等你手动处理。'))),
+
+        e('div', { style: S.toggleRow },
+          e('button', {
+            style: Object.assign({}, S.toggle, inflightSelfHeal ? S.toggleOn : {}),
+            'aria-pressed': inflightSelfHeal, 'aria-label': '在跑请求正常收尾即自愈',
+            onClick: toggleInflightSelfHeal,
+          }, e('span', { style: Object.assign({}, S.toggleKnob, inflightSelfHeal ? S.toggleKnobOn : {}) })),
+          e('div', { style: { flex: 1, minWidth: 0 } },
+            e('div', { style: { fontSize: '13px', fontWeight: 600 } }, '在跑请求正常收尾即自愈'),
+            e('div', { style: { fontSize: '11px', opacity: .6 } },
+              '模型被记成「当日失败」后，同一条路由上正在跑的请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的失败记录。'
+              + '默认开：它不发任何额外请求，只用已经在跑的那条流的收尾结果；只清当日失败，限流退避与并发冷却不动。'),
+            e('div', { style: { fontSize: '11px', marginTop: '2px', color: 'var(--dsw-alias-label-tertiary)' } },
+              inflightSelfHeal
+                ? '当前：开。在跑的请求正常收尾即放行该模型的当日失败。'
+                : '当前：关。失败记录只由日界线、手动「恢复」或会话成功一轮清掉。'))),
         e('div', { style: S.toggleRow },
           e('button', {
             style: Object.assign({}, S.toggle, resignEnabled ? S.toggleOn : {}),

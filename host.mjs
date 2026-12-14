@@ -166,14 +166,32 @@ const DOUBAO_SHIM_PROVIDERS = new Set(['doubao'])
 // 直发上游；回程把上游原文流式交回 adapter。
 const MINIMAX_SHIM_MODULE = './minimax-compress-shim.mjs'
 /** 构建号：改动 minimax-compress-shim.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
-const MINIMAX_SHIM_BUILD = '3'
+const MINIMAX_SHIM_BUILD = '4'
 /** 旧配置里的「只接管 minimax」名单（新版默认接管全部渠道，按端点判定）。 */
 const MINIMAX_SHIM_PROVIDERS = new Set(['minimax'])
 // 局域网网关（见 lan-gateway.mjs）：把路由分组以 OpenAI 兼容接口开放给局域网。
 // 和两个 shim 一样用带构建号的动态 import：改网关后重载插件就能换上新代码。
 const LAN_GATEWAY_MODULE = './lan-gateway.mjs'
 /** 构建号：改动 lan-gateway.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
-const LAN_GATEWAY_BUILD = '8'
+const LAN_GATEWAY_BUILD = '11'
+// 分组前端（见 group-front.mjs 顶部）：让 bili 眼里的 origin 与 model 恒定——
+// 绑定分组的会话把请求发到这个回环端点，model 填组 id，分组内部换模型对 bili 不可见。
+const GROUP_FRONT_MODULE = './group-front.mjs'
+/** 构建号：改动 group-front.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
+const GROUP_FRONT_BUILD = '2'
+// 指向前端的那条注册表路由（见 group-front-adapter.mjs 顶部）。
+const GROUP_FRONT_ADAPTER_MODULE = './group-front-adapter.mjs'
+/** 构建号：改动 group-front-adapter.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
+const GROUP_FRONT_ADAPTER_BUILD = '7'
+/** 分组前端默认端口（只绑回环）。 */
+const GROUP_FRONT_PORT_DEFAULT = 47051
+/**
+ * 分组前端在注册表里的 provider id（与 group-front-adapter.mjs 的 GROUP_FRONT_PROVIDER 同值）。
+ *
+ * 单独放一份常量而不是从适配器模块 import：适配器是带构建号的动态 import（装不上只告警），
+ * 而失败入口必须能在任何时候认出「这次失败是外层那一层」，不能依赖一个可能没加载的模块。
+ */
+const GROUP_FRONT_PROVIDER_ID = 'mfm-group-front'
 
 /** bili 多实例池（见 bili-pool-host.mjs）：同样用动态 import，避免插件装不上时拖垮整个宿主。 */
 const BILI_POOL_HOST_MODULE = './bili-pool-host.mjs'
@@ -200,7 +218,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v162' // bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
+const HOST_VERSION = 'v169' // 本次：并发上限的读端与写端终于同一把钥匙。写端会顺手清掉同一路由的历史写法（同一模型同时躺着「原文键」与「归一化键」时，读端会翻回旧值），清除时连裸名别名一起清（否则「跟随默认」当场被别名读回）；读端的「按归一化模型名逐键比对」一层改成**两趟**（先严格路由身份，再裸名别名，趟序固定，不再按 Map 插入顺序返回被淘汰的那条旧写法）；带前缀的查询仍停在严格身份那一级——把早已失效的「原文模型名」旧键认回来等于升级时悄悄改用户配置，真要清理走写入口的 prune。/status 与 /metrics 的每个条目/行新增 concurrencyExplicit（Host 按写入口那把钥匙算出的显式上限，null = 没配），界面读数以它为准。上一次：「在跑的请求正常收尾就自愈」**出厂改为开**，并加了设置页开关（`settings.inflightSuccessSelfHeal`，null = 跟随 config 的 `inflightSuccessSelfHeal`，出厂 true；POST /settings 改完立刻生效，流收尾时实时读）。它不花任何额外上游请求，只是把「已经在跑的那条流正常收尾」这个现成证据用上；不想让插件自己放行失败记录的，写 config false 或在设置页关掉。/status 回传生效值与出厂值。上一次：新增「在跑的请求正常收尾就自愈」模式 `config.inflightSuccessSelfHeal`（出厂关）：模型被记成当日失败后，同一条路由上**正在跑的**请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的当日失败——不出任何额外请求，只认已经在跑的那条流正常收尾（收到过 finish 且不是 error/aborted；被调用方提前掐断的不算）。只清当日失败这一张表，按路由身份匹配；临时失败与并发冷却不动（本来就到点自恢复）。/status 回传 inflightSuccessSelfHeal。上一次：软有效期的**出厂值改成 0（无软有效期）**——`config.softFailTtlMs` 不写时，非额度耗尽的失败（含手动标记）一律挡到日界，不再 30 分钟后自动回到候选；配正数（如 1800000）才按到期自动放行。失败记录只由日界线、手动「恢复」、会话成功一轮清掉（后台探测自愈另有开关 failedSelfHeal，出厂也关着）。上一次：「当日失败」的软有效期可配——`config.softFailTtlMs`（0..86400000 的整数，缺省 30 分钟）；配 0 = 无软有效期，非额度耗尽的失败（含手动标记）一律挡到日界（`until` 落 null），已记下的带到期时刻的记录也按一直挡住算（isFailureRecordLive），不必改写 failed.json；非法值回退出厂值并告警。/status 回传生效值 softFailTtlMs。上一次：分组前端接管时**外层失败不再记账、不再换模型**（原先 provider 取事件里的 mfm-group-front、model 取 overrides 里的真实模型，落进失败表的是 `mfm-group-front/<真实模型>`，不对应任何真实路由，失败页里却每个模型都有一条，实测 390/30/30/7 次；换模型也是假的——组里没有这个 provider，挑到的真实候选只改了 overrides，实际请求仍由前端自己挑，于是每轮换一个模型名落账）。外层改为只结束本轮，并按连续失败次数决定要不要排队续跑（上限 2 次，避免前端一直坏时无限空转）。局域网网关与前端共用的 lanNoteFailure 补上「限流/节流」分支（原先限流落到 markFailed，被写成当日失败）。候选循环新增 stopsRotation：账号级 hold（bili 按 host+凭据记、报文不带 model）时第一次撞上就停，不再把最多 8 个候选各记一笔。上一次：「当日失败」的自动自愈（后台探测巡检）默认关闭，并加了开关 settings.failedSelfHeal（null = 跟随 config 的 ofmFailedSelfHeal，出厂 false）。关闭时巡检只做过期记录清扫、不发任何探测；手动「立即探测并放行」不受影响。上一次：bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -427,7 +445,7 @@ let liveRouteOf = (id) => canonicalProvider(id)
  *  3. 裸名遗留桶：旧版记账键一律剥成裸名，那条历史归「裸名此刻解析到的那条路由」
  *     （见 ownsBareBucket）——同一份历史不能算给两条路由。
  *
- * 带前缀的输入不会走到 2/3：caa-minimax 读不到 ofm-minimax 的任何记录，反之亦然。
+ * 带前缀的输入不会走到 3/4：caa-minimax 读不到 ofm-minimax 的任何记录，反之亦然。
  *
  * @param {Map<string, unknown>|Set<string>|null|undefined} map 以 failKey 为键的表或集合。
  * @param {unknown} provider - 任意写法的 provider id。
@@ -457,19 +475,32 @@ function routeKeyOf(map, provider, model, allowBareAlias) {
   // 裸 id：先问「它此刻解析到哪条路由」——这比按名字猜准得多。
   const resolvedKey = `${resolveRouteId(provider)}/${normalizeModel(model)}`
   if (resolvedKey !== exact && map.has(resolvedKey)) return resolvedKey
-  if (mayClaimBare) return bareKey
   // 最后一层：按 model 段归一化后逐键比对，认出「同一模型的不同写法」。
   // provider 侧用**严格路由身份**（routeIdentityEquals）而不是 providerEquals：
   // 后者认为裸名与任意前缀等价，于是 `ct-trae` 会读到 `ofm-trae` 的记录——两条不同
   // 账号池、不同额度的路由被一条失败记录拴在一起（「其中一个失败，两个一起失败」）。
   // 严格版只认「同一前缀的同裸名」与「两侧都是裸名」。
+  //
+  // 这一层只对**裸 id** 的调用方跑。带前缀的查询停在上面那一级是刻意的：旧版界面按
+  // 原文模型名落下的键（`ofm-loomy/deepseek-v4.1-flash-1017`）在 Host 这边从来没生效
+  // 过，升级时把它认回来等于给这些模型悄悄套上一个很久以前配的数字（线上 caa-modelscope
+  // 会从「跟随默认 5」变成 1）。真要清理，走写入口的 prune：用户改一次就只留下新的那把键。
+  //
+  // 两趟而不是一趟：先认严格路由身份（同一前缀的同裸名、或两侧都是裸名），再（仅
+  // allowBareAlias）认用户手写的裸名别名。趟序固定，结果就不依赖 Map 的插入顺序——
+  // 一趟宽松匹配时会撞上「先插入的裸名旧写法」，读到的正是被淘汰的那个数。
   const wantModel = normalizeModel(model)
+  let bareAliasHit = null
   for (const key of map.keys()) {
     const cut = key.indexOf('/')
     if (cut <= 0) continue
     if (normalizeModel(key.slice(cut + 1)) !== wantModel) continue
-    if (routeIdentityEquals(key.slice(0, cut), provider)) return key
+    const keyProv = key.slice(0, cut)
+    if (routeIdentityEquals(keyProv, provider)) return key
+    if (bareAliasHit === null && allowBareAlias === true
+      && providerIdentity(keyProv).prefix === '' && providerIdentity(keyProv).bare === bare) bareAliasHit = key
   }
+  if (bareAliasHit !== null) return bareAliasHit
   return exact
 }
 
@@ -642,29 +673,28 @@ const DEFAULT_FAIL_RESET_HOUR = 8
 const DEFAULT_FAIL_RESET_MINUTE = 0
 
 /**
- * 「当日失败」的**软有效期**（毫秒）：一条失败记录最多把模型挡这么久。
+ * 「当日失败」的**软有效期出厂值**（毫秒）：一条失败记录最多把模型挡这么久。
  *
- * ## 为什么要有它
+ * ## 出厂值是 0：无软有效期
  *
- * 「当日失败」是运行时结论：某一轮这个模型真的失败了，先把它挡在路由之外，免得
- * 同一轮里反复选中它、反复烧上游。但它有个**死结**——模型一旦被记成失败就不再
- * 参与路由，于是它**再也没有机会成功一轮**，而「成功一轮」恰恰是清除失败记录的
- * 正常途径。结果是：一条失败记录要一直挂到**下一个日界**才消失。
+ * 0 表示「当日失败」一律挡到**日界**（与额度耗尽同一口径，`until` 落 null）——插件不会
+ * 自己推翻「这个模型今天失败了」这个结论。失败记录只由三件事清掉：日界线、用户手动
+ * 「恢复」、会话成功跑完一轮（`agent/turn-stopping`）。后台探测自愈是另一个开关
+ * （`failedSelfHeal`，出厂也关着），与这里无关。
  *
- * 上游额度、账号池、本机链路都可能早就恢复了，模型却因为一条旧记录整天不参与
- * 路由——用户看到的正是「模型明明能用，却一直失败 / 一直被禁用」。
+ * ## 为什么还留一个可配的正数
  *
- * ## 为什么是 30 分钟
+ * 「当日失败」是运行时结论：某一轮这个模型真的失败了，先把它挡在路由之外，免得同一轮里
+ * 反复选中它、反复烧上游。但它有个**死结**——模型一旦被记成失败就不再参与路由，于是它
+ * **再也没有机会成功一轮**，而「成功一轮」恰恰是清除记录的正常途径。上游额度、账号池、
+ * 本机链路都可能在**分钟级**恢复（额度刷新、限流解禁、账号冷却结束、本机进程重启），所以
+ * 想要「挡一会儿就自动放行」的用户可以用 `config.softFailTtlMs` 配一个正数（例如 30 分钟
+ * = `1800000`），到期自动回到候选；它与自愈巡检互补，不是重复。
  *
- * 失败的原因大多在**分钟级**就恢复：额度刷新、限流解禁、账号冷却结束、本机进程
- * 重启。30 分钟足够覆盖这些，又不至于让一个真坏的模型被反复重试一整天。超过这个
- * 时长仍失败的，**自愈巡检**会主动探测（见 runSelfHealRound）：探通了立刻放行，
- * 探不通就继续挡着——所以软有效期与自愈是互补的两道保险，不是重复。
- *
- * 额度耗尽这类**需要人工介入**的失败（余额、积分、订阅）不受它约束：它们的
- * `until` 是 null，照旧挡住到日界，等用户换号或充值。
+ * 额度耗尽这类**需要人工介入**的失败（余额、积分、订阅）不受它约束：它们的 `until` 恒为
+ * null，照旧挡住到日界，等用户换号或充值。
  */
-const SOFT_FAIL_TTL_MS = 30 * 60 * 1000
+const SOFT_FAIL_TTL_MS = 0
 
 /**
  * 表达「本机链路/中间层挂了」的机器码。
@@ -911,6 +941,53 @@ export function apply(ctx, config = {}) {
   const configSwitchOnTurnEnd = config.ofmSwitchOnTurnEnd !== false
   /** 生效值：settings.json 里的覆盖优先，null/缺省时等于 configSwitchOnTurnEnd */
   let ofmSwitchOnTurnEnd = configSwitchOnTurnEnd
+
+  // 「当日失败」的**自动自愈**（后台探测巡检）总开关。
+  //
+  // 巡检会主动往上游发最小探测请求，探通就把失败记录清掉、模型立刻回到路由候选。
+  // 这对「上游早就恢复」的模型是好事，但代价是插件会**自己推翻「当日失败」这个结论**，
+  // 而且每次探测都在打上游（额度、账号池冷却、限流都可能被它搅动）。
+  //
+  // 出厂默认**关闭**：失败记录怎么清由用户说了算——手动「恢复」、「立即探测并放行」、
+  // 或等日界/软有效期。设置页的开关存 settings.json 的 failedSelfHeal，
+  // null = 跟随 config 的出厂值（ofmFailedSelfHeal）。
+  const configFailedSelfHeal = config.ofmFailedSelfHeal === true
+  /** 生效值：settings.json 里的覆盖优先，null/缺省时等于 configFailedSelfHeal */
+  let failedSelfHeal = configFailedSelfHeal
+
+  // 「当日失败」的**软有效期**：非额度耗尽的失败（含手动标记）挡住模型多久后自动回到候选。
+  //
+  // 出厂 **0 = 无软有效期**（SOFT_FAIL_TTL_MS）：失败一律挡到日界，插件不会自己推翻
+  // 「这个模型今天失败了」的结论。`config.softFailTtlMs` 可调：
+  //  · 缺省 / **0** = 无软有效期：一律挡到日界，与额度耗尽同一口径（`until` 落 null），
+  //    已经记下的那些带到期时刻的记录也按「一直挡住」算（见 isFailureRecordLive）；
+  //  · 1..86400000 = 该毫秒数到期后自动回到候选（例如 1800000 = 30 分钟）。
+  // 非法值（负数、小数、非数字、超出上限）回退出厂值并告警——配错不该让插件起不来。
+  const softFailTtlRaw = config.softFailTtlMs
+  const softFailTtlMs = (typeof softFailTtlRaw === 'number' && Number.isInteger(softFailTtlRaw)
+    && softFailTtlRaw >= 0 && softFailTtlRaw <= 86_400_000)
+    ? softFailTtlRaw
+    : SOFT_FAIL_TTL_MS
+  if (softFailTtlRaw !== undefined && softFailTtlMs !== softFailTtlRaw) {
+    ctx.logger.warn(`[model-failover] config.softFailTtlMs=${JSON.stringify(softFailTtlRaw)} 非法（需 0..86400000 的整数），回退 ${SOFT_FAIL_TTL_MS}`)
+  }
+
+  // 「在跑的请求正常收尾就自愈」模式（`config.inflightSuccessSelfHeal`，出厂**开**）。
+  //
+  // 模型被记成「当日失败」之后，如果有**同一条路由上正在跑的请求正常跑完了**（别的会话的
+  // 在飞请求、摘要/标题这类辅助调用、局域网转发的那条腿、测速），那就是现成的证据：
+  // 模型此刻是好的，那条记录不该继续挡着它。于是立刻放行，不必等日界、不必手动恢复、
+  // 也不必发探测请求。
+  //
+  // 与另两条自愈路径的区别：
+  //  · `agent/turn-stopping`：会话自己成功跑完一轮才清，只覆盖该会话用的那个模型；
+  //  · `failedSelfHeal`（探测巡检）：主动往上游发最小请求，探通才放行，出厂关着；
+  //  · 这里：不出任何额外请求，只认**已经在跑**的那条流正常收尾。
+  // 出厂开：它不花任何额外上游请求，只是把「已经在跑的请求跑通了」这个现成证据用上；
+  // 不想让插件自己放行失败记录的，写 `inflightSuccessSelfHeal: false` 或在设置页关掉。
+  const configInflightSuccessSelfHeal = config.inflightSuccessSelfHeal !== false
+  /** 生效值：settings.json 里的覆盖优先，null/缺省时等于 configInflightSuccessSelfHeal */
+  let inflightSuccessSelfHeal = configInflightSuccessSelfHeal
   // 退化的模型冷却多久（毫秒）：病态重复、撞输出上限的模型在这段时间里不参与路由。
   // 不是当日失败——它们换个提示词还能用，停用到日界太重（撞一次长回答就废一天）。
   // 0 表示只换走、不冷却（下一轮可能又选回它）。
@@ -1117,8 +1194,17 @@ export function apply(ctx, config = {}) {
   if (anthropicShimPortRaw !== undefined && minimaxShimPort !== anthropicShimPortRaw) {
     ctx.logger.warn(`[model-failover] config.anthropicShimPort=${JSON.stringify(anthropicShimPortRaw)} 非法（需 1..65535 整数），回退 47041`)
   }
-  // 上行腿绕开 bili 直发，不经过 adapter 那个按账号选代理的隔离传输，所以只接管白名单
-  // 里的站点（默认直连站）。国际站要走账号代理 + 307 跨域保凭据，默认不接管。
+  // 上行腿复用 adapter 自己的 fetcher（渠道代理 / 隔离连接池 / 国际站 307 都在那一层），
+  // 所以**默认不再按域名收窄**：Anthropic Messages 出现在哪个站都折成 OpenAI——这正是
+  // 「所有模型在 bili 侧都是 openai wire」的前提。`anthropicShimStrictHosts: true` 才退回
+  // 旧行为（只接管 hosts 名单内的直连站），给「某个站只能用 node:https 直发」的部署留退路。
+  const anthropicShimStrictHostsRaw = config.anthropicShimStrictHosts !== undefined
+    ? config.anthropicShimStrictHosts
+    : config.minimaxShimStrictHosts
+  const anthropicShimStrictHosts = anthropicShimStrictHostsRaw === true
+  if (anthropicShimStrictHostsRaw !== undefined && typeof anthropicShimStrictHostsRaw !== 'boolean') {
+    ctx.logger.warn(`[model-failover] config.anthropicShimStrictHosts=${JSON.stringify(anthropicShimStrictHostsRaw)} 非法（需布尔值），回退 false`)
+  }
   const anthropicShimHostsRaw = config.anthropicShimHosts !== undefined ? config.anthropicShimHosts : config.minimaxShimHosts
   const minimaxShimHosts = Array.isArray(anthropicShimHostsRaw)
     ? anthropicShimHostsRaw.filter((host) => typeof host === 'string' && host.trim() !== '').map((host) => host.trim().toLowerCase())
@@ -1580,6 +1666,10 @@ export function apply(ctx, config = {}) {
     // 局域网网关的总开关与端口：null = 跟随 config 的出厂值（默认关闭 / 47021）。
     // 存界面上改过的值，与 CodeArts 凭据镜像同一套「null 表示没覆盖」的语义。
     lanEnabled: null, lanPort: null,
+    // 分组前端：null = 跟随 config 的出厂值（默认关闭 / 47051）。界面改完立刻启停、不必重启宿主。
+    groupFront: null, groupFrontPort: null,
+    // 会话接管：null = 跟随 config（groupFrontRoute）。只影响绑定分组且 route 模式的会话。
+    groupFrontRoute: null,
     // bili 多实例池：null = 跟随 config 的出厂值（默认关闭 / 2 个实例 / 18800 起）。
     // 与局域网网关同一套语义：设置页改过就以存下的值为准，改完立刻重建池、不必重启宿主。
     biliPool: null, biliPoolLanes: null, biliPoolBasePort: null, biliPoolLanePort: null,
@@ -1588,6 +1678,12 @@ export function apply(ctx, config = {}) {
     // 账号换号开关：null = 跟随 config 的出厂值（默认关闭），改过就以存下的值为准。
     ofmAccountHandoff: null,
     ofmSwitchOnTurnEnd: null,
+    // 「当日失败」自动自愈（后台探测巡检）的开关：null = 跟随 config 的出厂值（默认关闭），
+    // 改过就以存下的值为准。与上面两个开关同一套「null 表示没覆盖」的语义。
+    failedSelfHeal: null,
+    // 「在跑的请求正常收尾就自愈」的开关：null = 跟随 config 的出厂值（默认开），
+    // 改过就以存下的值为准。与上面两个开关同一套「null 表示没覆盖」的语义。
+    inflightSuccessSelfHeal: null,
     // 「当日失败」日界线的界面覆盖：{ hour, minute } 或 null（= 跟随 config 的
     // failResetHour / failResetMinute）。存对象而不是分钟数，是因为界面输入的就是
     // 时/分，落盘后一眼可读，也不用在两边各写一份换算。
@@ -1609,6 +1705,24 @@ export function apply(ctx, config = {}) {
   } else if (settings.ofmSwitchOnTurnEnd !== null) {
     ctx.logger.warn(`[model-failover] settings.ofmSwitchOnTurnEnd=${JSON.stringify(settings.ofmSwitchOnTurnEnd)} 非法（需布尔值或 null），按未覆盖处理，跟随 config 的 ${configSwitchOnTurnEnd}`)
     settings.ofmSwitchOnTurnEnd = null
+  }
+
+  // 自动自愈的生效值：同上，设置页改过就用存下的，否则跟随 config（出厂关闭）。
+  // 巡检每轮都重读这个变量，所以改完立刻生效、不必重启宿主。
+  if (typeof settings.failedSelfHeal === 'boolean') {
+    failedSelfHeal = settings.failedSelfHeal
+  } else if (settings.failedSelfHeal !== null) {
+    ctx.logger.warn(`[model-failover] settings.failedSelfHeal=${JSON.stringify(settings.failedSelfHeal)} 非法（需布尔值或 null），按未覆盖处理，跟随 config 的 ${configFailedSelfHeal}`)
+    settings.failedSelfHeal = null
+  }
+
+  // 「在跑的请求正常收尾就自愈」的生效值：同上，设置页改过就用存下的，否则跟随 config（出厂开）。
+  // 每次流收尾都实时读这个变量（而不是读 settings），所以改完立刻生效、不必重启宿主。
+  if (typeof settings.inflightSuccessSelfHeal === 'boolean') {
+    inflightSuccessSelfHeal = settings.inflightSuccessSelfHeal
+  } else if (settings.inflightSuccessSelfHeal !== null) {
+    ctx.logger.warn(`[model-failover] settings.inflightSuccessSelfHeal=${JSON.stringify(settings.inflightSuccessSelfHeal)} 非法（需布尔值或 null），按未覆盖处理，跟随 config 的 ${configInflightSuccessSelfHeal}`)
+    settings.inflightSuccessSelfHeal = null
   }
 
   /**
@@ -1811,6 +1925,71 @@ export function apply(ctx, config = {}) {
    * @param {string} model - model id。
    * @returns {number} 上限；0 表示不限。
    */
+  /**
+   * 用户为这个模型**写死**的那个上限；null = 没配，跟随 defaultConcurrency。
+   *
+   * 与 concurrencyLimitOf 读同一把钥匙（routeKeyOf + allowBareAlias），区别只是
+   * 不并入默认值。界面需要区分这两件事：输入框里写的是「覆盖值」，框外的读数写的
+   * 是「生效值」；混用会让留空的框显示成一个用户没敲过的数字。
+   *
+   * @param {string} provider - provider id（任意写法）。
+   * @param {string} model - model id（任意写法）。
+   * @returns {number|null} 显式上限；未配置为 null。
+   */
+  function explicitConcurrencyOf(provider, model) {
+    const v = modelConcurrency.get(routeKeyOf(modelConcurrency, provider, model, true))
+    return Number.isInteger(v) && v > 0 ? v : null
+  }
+
+  /**
+   * 收拾同一个模型被写过多次、写法不同的历史键。
+   *
+   * 旧版按「原文模型名」落键、新版按「归一化模型名」落键，于是线上那份表里同一个
+   * 模型躺着两条：
+   *
+   *   my-open-router/deepseek/deepseek-v4.1-flash-1017 = 20  （旧：原文模型名）
+   *   my-open-router/deepseekdeepseekv41flash1017      = 5   （新：归一化模型名）
+   *
+   * 写新值时精确键先命中，看起来一切正常；但**清除覆盖**删掉的只是新键，routeKeyOf
+   * 的最后一层（逐键归一化比对）立刻把那条 20 又翻回来——用户点了「跟随默认」，输入
+   * 框却跳回 20。反过来，「输入 5 又跳回 20」也是同一件事：读端读到任意一条旧写法，
+   * 显示的就不是刚写进去的那个数。两半都必须清掉。
+   *
+   * 规则：
+   *  · 写入：只删**严格同一条路由**（canonicalProvider 相等）上同名模型的其它写法。
+   *    裸名键是同名所有路由的共同别名（见 routeKeyOf 的 allowBareAlias），写入时删
+   *    它等于顺手抹掉另一条路由的上限；
+   *  · 清除：连**裸名键**一起删（includeBareAliases），那正是读端又读到数字的那个键。
+   *    它本来就是「这个模型」唯一一份配置、两条路由共读，谁清都该真的清掉，否则
+   *    「跟随默认」当场被别名读回来，看起来像清除无效。
+   *
+   * @param {string} keep - 刚刚写入的那把键（不动它；清除时传空串）。
+   * @param {string} provider - 请求里的 provider（任意写法）。
+   * @param {string} model - 请求里的 model（任意写法）。
+   * @param {boolean} includeBareAliases - 是否连裸名键一起删（清除时传 true）。
+   * @returns {string[]} 被删掉的键。
+   */
+  function pruneModelConcurrencyHistory(keep, provider, model, includeBareAliases) {
+    const wantModel = normalizeModel(model)
+    const wantProvider = canonicalProvider(resolveRouteId(provider))
+    const removed = []
+    for (const other of [...modelConcurrency.keys()]) {
+      if (other === keep) continue
+      const cut = other.indexOf('/')
+      if (cut <= 0) continue
+      if (normalizeModel(other.slice(cut + 1)) !== wantModel) continue
+      const provOfKey = other.slice(0, cut)
+      const sameRoute = canonicalProvider(provOfKey) === wantProvider
+      const bareAlias = includeBareAliases === true
+        && providerIdentity(provOfKey).prefix === ''
+        && provOfKey !== wantProvider
+      if (!sameRoute && !bareAlias) continue
+      modelConcurrency.delete(other)
+      removed.push(other)
+    }
+    return removed
+  }
+
   function concurrencyLimitOf(provider, model) {
     // routeKeyOf 而不是 failKey：用户可能按裸名配过（旧版记账键一律是裸名），
     // 那条覆盖仍要落到这条路由上；带前缀的写法则只读自己的键。
@@ -2322,6 +2501,31 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * 这次限流是不是**账号/主机级**的——同账号的其它模型拿到的也是同一条 hold。
+   *
+   * bili 的闸门按 `host + 凭据指纹` 记（`holdKey`），只有报文里带 `for model "X"` 时才是
+   * 模型级（见 billion-context 的 makeReject）。账号级的 hold 期间继续换候选，每个候选都会
+   * 撞同一条 429、各记一笔，于是「一个模型限流」变成「全组都记了一条限流」。所以前端/网关
+   * 的候选循环应当在第一次撞上账号级 hold 时就停（见 lanRuntime.stopsRotation）。
+   *
+   * 只认 bili 自己的那两句报文：渠道插件的「可用账号均在限流中」说的是**这个模型**的账号
+   * 全受限，换个模型可能立刻可用，不能据此停掉整个候选循环。
+   *
+   * @param {{code?: string, status?: number, message?: string}|undefined} failure - 宿主给出的失败事实。
+   * @returns {boolean} 是账号级 hold 则为 true。
+   */
+  function isAccountWideHold(failure) {
+    if (!failure) return false
+    if (rateLimitHoldOf(failure) === null) return false
+    const message = String(failure.message ?? '')
+    const biliHold = BILI_THROTTLE_HOLD_CODES.has(String(failure.code ?? ''))
+      || /bili is holding outbound sends until/i.test(message)
+      || /bili stops amplifying after\s+\d+\s+consecutive rate limits/i.test(message)
+    if (!biliHold) return false
+    return !/ for model "/i.test(message)
+  }
+
+  /**
    * 临时失败：带到期时刻的「失败」，到期自动从失败列表里恢复。
    *
    * 与 failedList（当日失败，按北京时间的日界重置）刻意分开，因为两者的**原因寿命**
@@ -2566,6 +2770,28 @@ export function apply(ctx, config = {}) {
     if (!failure) return false
     if (String(failure.code ?? '').toUpperCase() === 'EGRESS_IDENTITY') return true
     return /egress_identity/.test(String(failure.message ?? ''))
+  }
+
+  /**
+   * bili 的 egress 账本不变量故障（`egress_invariant_fault`，500）：账本里的一行在这一轮
+   * 出站视图里整个元素不见了，且不属于 bili 允许的六种消失原因（折叠覆盖、reanchor、
+   * fork/branch、折叠载体相邻、隐藏的压缩交换、kernel 摘要载体）。
+   *
+   * 它拒的是**这一份会话视图**，不是模型：模型、账号、上游全都好好的，坏的是本机 bili
+   * 账本与这一轮报文的对应关系。所以处置只有一件——**换模型续跑**，并且**绝不**把它写成
+   * 当日失败或临时失败：那会把一个完全健康的模型标成错误模型。
+   *
+   * 判据收在 bili 自报的类型串上：宿主给的是
+   * `500: {"message":"ledger row rid N (msgid …) disappeared from the view …","type":"egress_invariant_fault"}`，
+   * 机器码各家会改写，文案里的 type 才是带不走的证据。
+   *
+   * @param {{code?: string, message?: string}|undefined} failure - 宿主给出的失败事实。
+   * @returns {boolean} 命中则为 true。
+   */
+  function isEgressInvariantFailure(failure) {
+    if (!failure) return false
+    if (String(failure.code ?? '').toUpperCase() === 'EGRESS_INVARIANT_FAULT') return true
+    return /egress_invariant_fault/.test(String(failure.message ?? ''))
   }
   /**
    * 病态重复的文案判据。
@@ -3152,6 +3378,14 @@ export function apply(ctx, config = {}) {
           at: endedAt,
         })
       }
+      // 「在跑的请求正常收尾就自愈」（config.inflightSuccessSelfHeal）：这条流在这条路由上
+      // 正常跑完了（收到过 finish、不是 error/aborted），模型此刻就是好的，那条「当日失败」
+      // 不该继续挡着它。自愈探测自己的成功不算——那条路径（failedSelfHeal）本来就会放行。
+      if (inflightSuccessSelfHeal && settledOk && !selfHeal) {
+        try { healFailureOnInflightSuccess(provider, model) } catch (e) {
+          ctx.logger.warn(`[model-failover] 在跑请求自愈 ${provider}/${model} 时出错：${e?.message || e}`)
+        }
+      }
     }
   }
 
@@ -3213,7 +3447,8 @@ export function apply(ctx, config = {}) {
    * 「失败后立刻又被选中」的死循环比误伤更糟）。
    *
    * **到期即失效**（`until` 字段，见 {@link isFailureRecordLive}）：一条失败记录
-   * 最多把模型挡住 {@link SOFT_FAIL_TTL_MS}，不必死等日界。上游额度、账号池、本机
+   * 最多把模型挡住 `config.softFailTtlMs`（缺省 {@link SOFT_FAIL_TTL_MS} = 0，即无软有效期、
+   * 一律挡到日界），不必死等日界。上游额度、账号池、本机
    * 链路都可能早就恢复了，模型却因为一条旧记录整天不参与路由——那是「模型明明能用
    * 却一直失败」的根因。
    *
@@ -3234,6 +3469,9 @@ export function apply(ctx, config = {}) {
    *  · `until` 是 null → 额度耗尽这类**要人工介入**的失败，挡住到日界；
    *  · `until` 是数字 → 到期即失效，模型自动回到候选。
    *
+   * 软有效期为 0（`config.softFailTtlMs` 缺省即 0，无软有效期）时，第三种也按「一直挡住」
+   * 算：这样改配置之前已经记下、带着到期时刻的记录不必改写 failed.json，也跟着挡到日界。
+   *
    * @param {{until?: number|null}|null|undefined} record - 失败记录。
    * @returns {boolean} 还在挡住则为 true。
    */
@@ -3241,6 +3479,7 @@ export function apply(ctx, config = {}) {
     if (record === null || record === undefined) return false
     const until = record.until
     if (until === undefined || until === null) return true
+    if (softFailTtlMs <= 0) return true
     return Date.now() < until
   }
 
@@ -3276,9 +3515,10 @@ export function apply(ctx, config = {}) {
     const code = failure?.code ? String(failure.code).slice(0, 32) : null
     const reason = failureTextOf(failure)
     // 到期时刻：额度耗尽这类**要人工介入**的失败挡住到日界（until=null）；其余
-    // 失败给一个**软有效期**（SOFT_FAIL_TTL_MS），到期自动回到候选，不必死等日界。
+    // 失败给一个**软有效期**（config.softFailTtlMs，缺省 SOFT_FAIL_TTL_MS=0 即无软有效期），
+    // 到期自动回到候选。软有效期为 0 时一律挡到日界，与额度耗尽同一口径。
     // 见 isFailureRecordLive 与 README 的「当日失败的自愈」一节。
-    const until = isQuotaExhaustedFailure(failure) ? null : now + SOFT_FAIL_TTL_MS
+    const until = isQuotaExhaustedFailure(failure) || softFailTtlMs <= 0 ? null : now + softFailTtlMs
     if (idx >= 0) {
       const cur = failedList[idx]
       cur.count = (cur.count || 1) + 1
@@ -3316,6 +3556,28 @@ export function apply(ctx, config = {}) {
 
   function resetAllFailed() {
     const d = todayKey(); failedList = failedList.filter(f => f.day !== d); saveFailed()
+  }
+
+  /**
+   * 「在跑的请求正常收尾就自愈」：这条路由上刚有一条流正常跑完，放行它的当日失败。
+   *
+   * 只动**当日失败**这一张表，判据与 isFailed / resetFailed 完全同一套（按路由身份，
+   * caa-minimax 的一条成功不会顺手放行 ofm-minimax）。临时失败（上游限流退避）与并发冷却
+   * 不在这里清：它们本来就带到期时刻，到点自己恢复。
+   *
+   * 调用点在 guardedStream 的收尾处，只有「流里确实收到过 finish、且不是 error/aborted」
+   * 才算正常收尾；被调用方提前掐断的流不算。
+   *
+   * @param {string} provider - 这条流实际用的 provider（注册表 id）。
+   * @param {string} model - 这条流实际用的模型。
+   * @returns {boolean} 是否真的清掉了一条失败记录。
+   */
+  function healFailureOnInflightSuccess(provider, model) {
+    if (!provider || !model) return false
+    if (!isFailed(provider, model)) return false
+    resetFailed(provider, model)
+    ctx.logger.info(`[model-failover] ${provider}/${model} 有一条在跑的请求正常收尾，已放行它的当日失败（config.inflightSuccessSelfHeal）`)
+    return true
   }
 
   /** 组内模型按 priority 升序（同优先级保持登记顺序） */
@@ -3906,6 +4168,30 @@ export function apply(ctx, config = {}) {
    * @param {{kind?: string, reason?: {code?: string|null, message?: string}|null, turn?: number|null}} [info] - 写进切换记录（只进 UI）的分类与原因。
    * @returns {Promise<boolean>} 是否已写入（用于失败日志的 switched/switch-failed）
    */
+  /**
+   * 分组前端接管：绑定分组且 route 模式的会话，下发给宿主的 selection 换成
+   * 「mfm-group-front + 分组路由别名」——bili 看到的就是恒定 origin + 恒定 model。
+   *
+   * 只在**三者同时成立**时接管：前端开着（groupFront）、路由已注册、
+   * 且显式打开 config.groupFrontRoute（默认关：适配器尚未真机验证）。
+   * failover 模式、手动选择、没绑分组的会话一律原样走真实候选。
+   *
+   * @param {any} agent - 该会话的 Agent。
+   * @param {{provider: string, model: string, effort?: string}} target - 原本要切到的候选。
+   * @returns {{provider: string, model: string}|null} 前端目标；不接管时为 null。
+   */
+  function frontTargetFor(agent, target) {
+    if (!groupFrontRouteEffective()) return null
+    if (!groupFrontEffective().enabled || groupFrontAdapter === null) return null
+    let resolved
+    try { resolved = effectiveBinding(agent.session) } catch { return null }
+    const binding = resolved?.binding
+    if (!binding || binding.mode !== 'route' || typeof binding.groupId !== 'string') return null
+    const group = groups.find(g => g.id === binding.groupId)
+    if (group === undefined || group.enabled === false) return null
+    return { provider: GROUP_FRONT_PROVIDER_ID, model: lanAliasOf(group) }
+  }
+
   async function applyActiveModel(agent, target, info) {
     const id = String(agent.session.id)
     const model = agent?.model
@@ -3921,8 +4207,12 @@ export function apply(ctx, config = {}) {
     // 写进 selection 的必须是注册表此刻认识的 id（打了门面就是 ofm-qoder 这种），
     // 否则宿主在 prepareCall 阶段报 NO_ADAPTER；而 overrides 记的是裸 id，
     // 因为 /status、日志、分组配置用的都是裸 id，混用会让同一次切换出现两种 id。
-    const selection = { provider: liveProviderIdOf(target.provider), model: target.model }
-    if (target.effort) selection.reasoningEffort = target.effort
+    // 前端接管时只发 provider + model：effort 交给前端按真实候选决定（前端适配器不透传它）。
+    const front = frontTargetFor(agent, target)
+    const selection = front === null
+      ? { provider: liveProviderIdOf(target.provider), model: target.model }
+      : { provider: front.provider, model: front.model }
+    if (front === null && target.effort) selection.reasoningEffort = target.effort
     try {
       model.select(selection)
     } catch (e) {
@@ -5248,37 +5538,73 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * **端点族表**：wire 不在 bili 端点白名单里的渠道，以及把它们改道成 OpenAI 的 shim。
+   *
+   * 为什么需要一张表：bili 的白名单（`MODEL_API_SUFFIX`）只认 `/messages`、
+   * `/chat/completions`、`/completions`、`/responses`、`/conversations` 与
+   * `models/*:generateContent`。**Gemini 与 Responses 是原生可压的**，不该登记在这里；
+   * 真正拿不到压缩的只有这几种 wire：
+   *
+   *  · trae 系 —— SOLO wire（`/api/agent/v3/llm_utils_chat`），靠 trae-compress-shim；
+   *  · 豆包 —— 单数 `/chat/completion`，靠 doubao-compress-shim；
+   *  · accio —— `/api/adk/llm/generateContent`，**目前没有 shim**，恒旁路。
+   *
+   * qoder 系不在这里：它是「加密正文」问题而不是端点问题，判据在 `compressionGapOf`。
+   *
+   * @type {ReadonlyArray<{providers: Set<string>, covered: (id: string) => boolean, reason: string, fix: string}>}
+   */
+  const PROTOCOL_GAP_FAMILIES = [
+    {
+      providers: TRAE_SHIM_PROVIDERS,
+      covered: (id) => shimCovers(id),
+      reason: 'trae 压缩 shim 未接管：TRAE 的端点（SOLO wire）不在 billion-context 的白名单里，'
+        + '没有 shim 改道就没有压缩，上下文会无限膨胀直到上游报上下文超限',
+      fix: '让 trae 压缩 shim 正常接管（检查 127.0.0.1:47011 端口是否被占、/status.traeShim.effective 是否为 true），或把会话切到别的 provider',
+    },
+    {
+      providers: DOUBAO_SHIM_PROVIDERS,
+      covered: (id) => shimCovers(id),
+      reason: '豆包压缩 shim 未接管：豆包对话端点是单数 /chat/completion，不在 billion-context 的白名单里，'
+        + '没有 shim 改道就没有压缩，超长提示会直撞上游参数校验（710020202）',
+      fix: '打开 config.doubaoShim 并确认 /status.doubaoShim.effective 为 true，或把会话切到别的 provider',
+    },
+    {
+      providers: new Set(['accio']),
+      covered: () => false,
+      reason: 'accio 的端点（/api/adk/llm/generateContent）不在 billion-context 的端点白名单里，'
+        + '目前没有对应 shim，这条路由拿不到压缩',
+      fix: '把会话切到能压的 provider（Gemini / Responses / OpenAI 系都原生可压），或接受无压缩并调小上下文',
+    },
+  ]
+
+  /**
    * 这个 provider 的端点**注定**拿不到 bili 压缩，且没有 shim 兜底。
    *
    * 与 {@link compressionGapOf} 的区别：那一条判的是「配置上声明为旁路」，只对
    * `uncompressedProviders` 名单里的 provider 生效；这一条判的是**协议本身**——
-   * TRAE 的推理端点是 SOLO wire（`/api/agent/v3/llm_utils_chat`），不在 bili 的
-   * 端点白名单里，于是它**只能**靠 `trae-compress-shim.mjs` 改道成 OpenAI
+   * 端点族表里的 wire 不在 bili 白名单里，只能靠对应 shim 改道成 OpenAI
    * `/chat/completions` 才吃得到压缩。
    *
-   * 为什么要在 shim 没接管时把它降级：shim 没接管 = TRAE 请求原样直发 = **完全没有
-   * 压缩**。而 bili 一旦生效就会关掉宿主的 compaction-basic，于是历史只涨不降——
-   * 实测 TRAE 的输入 token 冲到 1,026,719（该模型窗口 200K，超 5 倍），上游随后
-   * 持续报 `code=4026`（上下文超限），整条链路不可用。
+   * 为什么要在 shim 没接管时把它降级：shim 没接管 = 请求原样直发 = **完全没有压缩**。
+   * 而 bili 一旦生效就会关掉宿主的 compaction-basic，于是历史只涨不降——实测 TRAE 的
+   * 输入 token 冲到 1,026,719（该模型窗口 200K，超 5 倍），上游随后持续报 `code=4026`
+   * （上下文超限），整条链路不可用。
    *
    * 所以「压缩没了」必须**看得见**：要么 shim 接上（`shimCovers` 为真），要么把这条
    * 路由降为分组里的兜底候选，让它不至于把整轮对话拖死。
    *
    * @param {string} provider - provider id（任意写法）。
-   * @returns {{provider: string, reason: string}|null} 是旁路则返回诊断，否则 null。
+   * @returns {{provider: string, reason: string, fix: string}|null} 是旁路则返回诊断，否则 null。
    */
   function protocolCompressionGapOf(provider) {
     const id = bareProvider(provider)
-    if (!TRAE_SHIM_PROVIDERS.has(id)) return null
+    const family = PROTOCOL_GAP_FAMILIES.find((row) => row.providers.has(id))
+    if (family === undefined) return null
     // 没开压缩代理时谈不上旁路：bili 不在，宿主自己的 compaction-basic 还在用。
     if (!biliCompactionActive()) return null
     // shim 接上了就不是旁路：请求已被改道成 OpenAI，压缩照常发生。
-    if (shimCovers(id)) return null
-    return {
-      provider: id,
-      reason: 'trae 压缩 shim 未接管：TRAE 的端点（SOLO wire）不在 billion-context 的白名单里，'
-        + '没有 shim 改道就没有压缩，上下文会无限膨胀直到上游报上下文超限',
-    }
+    if (family.covered(id)) return null
+    return { provider: id, reason: family.reason, fix: family.fix }
   }
 
   /**
@@ -5416,7 +5742,7 @@ export function apply(ctx, config = {}) {
       if (protocolGap) {
         ctx.logger.warn(`[model-failover] ${gap.provider} 的压缩 shim 未接管：${gap.reason}。已把 ${gap.provider} 降为分组里的兜底候选。`)
         ctx.logger.error(`[model-failover] ${gap.provider} 的请求又一次失败，而它的会话没有上下文压缩（上下文会一路涨到上游报上下文超限）。`)
-        ctx.logger.error('[model-failover] 修法：让 trae 压缩 shim 正常接管（检查 127.0.0.1:47011 端口是否被占、/status.traeShim.effective 是否为 true），或把会话切到别的 provider。')
+        ctx.logger.error(`[model-failover] 修法：${gap.fix ?? '让对应压缩 shim 正常接管'}。`)
       } else {
         ctx.logger.warn(`[model-failover] ${gap.provider} 的模型端点不在 billion-context 的端点白名单里（WASM 加密端点），它的会话没有上下文压缩：已把 ${gap.provider} 降为分组里的兜底候选。`)
         ctx.logger.error(`[model-failover] ${gap.provider} 的请求又一次失败，而它的会话没有上下文压缩（bili 认不出它的加密端点）。`)
@@ -5498,12 +5824,17 @@ export function apply(ctx, config = {}) {
       downgradedModels: downgradedModels.slice(0, 50),
       degradedSessions,
       lastDiagnosis: lastCompressionDiagnosis,
-      // **协议注定旁路**的 provider：TRAE 的端点不在 bili 白名单里，只有 shim 改道才有
+      // **协议注定旁路**的 provider：端点 wire 不在 bili 白名单里，只有 shim 改道才有
       // 压缩。shim 没接管时它已经被降为兜底候选（见 pickCandidate 的 gap 桶），
-      // 这一项让界面能说清「为什么 TRAE 被降级」以及「压缩什么时候会回来」。
-      protocolGaps: [...TRAE_SHIM_PROVIDERS]
+      // 这一项让界面能说清「为什么它被降级」以及「压缩什么时候会回来」。
+      // 按端点族表生成（trae / 豆包 / accio），不再只盯着 TRAE。
+      protocolGaps: PROTOCOL_GAP_FAMILIES
+        .flatMap((family) => [...family.providers])
         .filter((id) => protocolCompressionGapOf(id) !== null)
-        .map((id) => ({ provider: id, reason: protocolCompressionGapOf(id).reason })),
+        .map((id) => {
+          const gap = protocolCompressionGapOf(id)
+          return { provider: id, reason: gap.reason, fix: gap.fix }
+        }),
     }
   }
 
@@ -5545,7 +5876,7 @@ export function apply(ctx, config = {}) {
   /* ============ 失败处理诊断：记录最近若干条判定结果，供 /status 查看 ============ */
   // 排障用：某次失败到底走没走到本插件、为什么没切换，只看日志容易漏，这里留一份
   // 环形记录（最多 20 条）。outcome 取值：inner-retry / no-request-header /
-  // provider-or-model-unknown / account-handoff / no-target / switched / error:<msg>
+  // provider-or-model-unknown / account-handoff / front-outer / no-target / switched / error:<msg>
   const failureLog = []
   function noteFailure(agent, provider, failure, outcome, extra) {
     try {
@@ -5599,6 +5930,13 @@ export function apply(ctx, config = {}) {
     const requestRejected = isRequestRejectedFailure(failure)
     if (requestRejected) {
       ctx.logger.warn(`[model-failover] ${provider}/${model} 的失败是请求被拒（${failure?.code ?? 'unknown'}），换号无意义，直接换模型`)
+    }
+    // bili 的 egress 账本不变量故障：模型、账号、上游都没坏，坏的是本机账本与这一轮报文的
+    // 对应关系。处置只有**换模型**——不写当日失败、也不记临时失败，否则一个完全健康的
+    // 模型会被标成错误模型。
+    const egressInvariant = isEgressInvariantFailure(failure)
+    if (egressInvariant) {
+      ctx.logger.warn(`[model-failover] ${provider}/${model} 被 bili 以 egress_invariant_fault 拒绝（账本行在本轮视图里消失）：不标失败、不换号，只换模型续跑`)
     }
     // 本机链路故障（压缩旁路没起来 / 连接被拒 / socket 断了）：模型与账号池都好，
     // 坏的是本机到账号池之间的那一段路。这类失败**绝不能**写成当日失败——那会把
@@ -5661,7 +5999,7 @@ export function apply(ctx, config = {}) {
         ctx.logger.warn(`[model-failover] ${provider}/${model} 本轮被打断（${failure?.code ?? 'unknown'}），不写当日失败，换到组内其它模型续跑`)
       }
     }
-    if (!capacityFailure && !requestRejected && !infraFailure && throttleHold === null && !degenerateFailure && !interruptedFailure) {
+    if (!capacityFailure && !requestRejected && !infraFailure && throttleHold === null && !degenerateFailure && !interruptedFailure && !egressInvariant) {
       markFailed(provider, model, failure)
       ctx.logger.warn(`[model-failover] ${provider}/${model} 彻底失败（${failure?.code ?? 'unknown'}），已标记为当日失败`)
     }
@@ -5798,6 +6136,85 @@ export function apply(ctx, config = {}) {
   // 在 pre-step 就冻结了（agent/request 已废弃，改它直接抛错）。所以必须让本轮
   // 收尾、由下一轮重新 pre-step 才能读到新 select 的模型。followup 排队一条
   // next-turn 消息正是这个作用，且它是 durable 的（agent/inbox/spliced）。
+  /* ---- 分组前端接管：外层失败只收口，不记账、不换模型 ---- */
+  //
+  // 前端内部（lan-gateway 的候选循环）已经按**真实候选**记过账、换过模型了。外层这一层再走
+  // routeAfterModelFailure 有两个坏处：
+  //  · 记账身份是杂交的：provider 取事件里的 mfm-group-front，model 取 overrides 里的真实
+  //    模型（见下面 agent/request-error 里 rawProvider / model 的取法），落进失败表的是
+  //    `mfm-group-front/<真实模型>`——不对应任何真实路由，失败页里却每个模型都有一条。
+  //  · 换模型是假的：组里没有 mfm-group-front 这个 provider，pickNextScan 一个都排除不掉，
+  //    挑到真实候选后只改了 overrides，实际请求仍发给前端、由前端自己挑。
+  // 所以外层只做两件事：结束这一轮；按连续失败次数决定要不要排队续跑（下一轮仍走前端，
+  // 前端会跳过已经记过账的候选）。超过上限就不再续跑，避免前端一直坏时无限空转。
+  /** sessionId -> 连续的外层失败次数（一轮正常收尾即归零，见 agent/turn-stopping） */
+  const frontOuterFailures = new Map()
+  /** 连续外层失败最多自动续跑几次；超过就不再排队，等用户重发。 */
+  const FRONT_OUTER_MAX_CONTINUATIONS = 2
+
+  /**
+   * 这次失败是不是「分组前端接管」的那一层（外层）。
+   *
+   * 判据是**此刻的 selection** 指向 mfm-group-front，而不是失败事件里的 provider：
+   * 事件可能不带 provider（agent/error 那条入口就只带 agent），带的时候也可能是
+   * overrides 里的真实 provider——两种写法都要认成外层。
+   *
+   * @param {any} agent - 失败的 Agent。
+   * @param {unknown} provider - 失败事件给出的 provider（可能为空）。
+   * @returns {boolean} 是外层失败则为 true。
+   */
+  function isFrontTakeoverFailure(agent, provider) {
+    if (!groupFrontRouteEffective()) return false
+    if (!groupFrontEffective().enabled || groupFrontAdapter === null) return false
+    if (canonicalProvider(String(provider ?? '')) === GROUP_FRONT_PROVIDER_ID) return true
+    try {
+      const live = agent?.model?.current?.()
+      if (live?.provider && canonicalProvider(String(live.provider)) === GROUP_FRONT_PROVIDER_ID) return true
+    } catch { /* 读不到实时 selection 时只按事件里的 provider 判 */ }
+    return false
+  }
+
+  /**
+   * 收口一次分组前端的外层失败：不记账、不换模型，只决定要不要排队续跑。
+   *
+   * @param {any} agent - 失败的 Agent。
+   * @param {string} id - 会话 id。
+   * @param {any} failure - 结构化失败。
+   * @param {number|undefined} turn - 本轮序号；记进 errorTurns 免得另一条入口重复处置。
+   * @param {{id: string, revision: number}|null} [goalRef] - 调用方在 await 之前抓下的 goal ref。
+   * @returns {boolean} 是否排了续跑。
+   */
+  function handleFrontOuterFailure(agent, id, failure, turn, goalRef) {
+    const n = (frontOuterFailures.get(id) ?? 0) + 1
+    frontOuterFailures.set(id, n)
+    if (turn !== undefined) errorTurns.set(id, turn)
+    // 续跑消息里的 from/to：外层请求打的就是「前端 + 分组路由别名」，不是某个真实模型。
+    let routeModel = ''
+    try {
+      const live = agent?.model?.current?.()
+      if (live?.provider && canonicalProvider(String(live.provider)) === GROUP_FRONT_PROVIDER_ID) {
+        routeModel = String(live.model ?? '')
+      }
+    } catch { /* 读不到就退回分组别名 */ }
+    if (routeModel === '') {
+      const binding = effectiveBinding(agent.session)?.binding
+      const group = binding ? groups.find(g => g.id === binding.groupId) : undefined
+      routeModel = group ? lanAliasOf(group) : ''
+    }
+    const target = { provider: GROUP_FRONT_PROVIDER_ID, model: routeModel }
+    noteFailure(agent, GROUP_FRONT_PROVIDER_ID, failure, 'front-outer', {
+      model: routeModel,
+      detail: `外层失败第 ${n} 次：记账与换候选已由前端内部按真实候选完成，外层不记不换`,
+    })
+    if (n > FRONT_OUTER_MAX_CONTINUATIONS) {
+      ctx.logger.warn(`[model-failover] 分组前端外层连续失败 ${n} 次（${failure?.code ?? 'unknown'}），不再自动续跑，等用户重发`)
+      return false
+    }
+    ctx.logger.warn(`[model-failover] 分组前端外层失败（${failure?.code ?? 'unknown'}）：不记账、不换模型，本轮收尾后仍走前端续跑（第 ${n} 次）`)
+    queueContinuation(agent, GROUP_FRONT_PROVIDER_ID, routeModel, target, goalRef ?? goalRevivalOf(agent), 'failed')
+    return true
+  }
+
   const disposeError = ctx.on('agent/request-error', async ({ agent, turn, provider: eventProvider, failure, signal: eventSignal }, next) => {
     // 内层先决定：任何重试策略表态重试，就尊重它（这才是“重试都完成之后”）
     //
@@ -5824,7 +6241,10 @@ export function apply(ctx, config = {}) {
     // 10 秒 × 20 次再撞二十遍；换账号是同一份信封，换模型也是同一份信封，排队续跑
     // 则是把同一次拒绝再排一遍。三种处置全无效，只把一次失败拖成几分钟的空白。
     const egressIdentity = isEgressIdentityFailure(failure)
-    const action = egressIdentity
+    // egress 账本不变量故障同样短路内层重试：它拒的是这一份会话视图，内层按原样重试
+    // 只会拿同一份字节再撞同一本账本。唯一有效的动作是换模型，所以不让内层表态。
+    const egressInvariant = isEgressInvariantFailure(failure)
+    const action = egressIdentity || egressInvariant
       ? undefined
       : (isDegenerateFailure(failure) && !isReasoningLoopFailure(failure) ? undefined : await next())
     if (action?.kind === 'retry') { noteFailure(agent, eventProvider, failure, 'inner-retry'); return action }
@@ -5936,7 +6356,16 @@ export function apply(ctx, config = {}) {
     // 限流/节流也不换号：见上面的 throttleHold。
     // 换号本身默认关闭（config.ofmAccountHandoff）：这里先判开关，关着时一整段
     // 不参与，连判定日志都不写——失败一律走下面的分组路由。
-    const handedTo = (ofmAccountHandoff && !capacityFailure && !requestRejected && throttleHold === null && !degenerateFailure)
+    // egress 账本不变量故障也不换号：换的是同一份凭据，撞的是同一本账本。
+    //
+    // 分组前端接管的外层失败到此为止：记账与换候选已经由前端内部按真实候选做完了，外层
+    // 再记一笔只会造出 `mfm-group-front/<真实模型>` 这种不对应任何路由的记录。放在这里
+    // 是为了保住上面几条——用户按停止、egress 身份冲突仍然直接收尾，不续跑。
+    if (isFrontTakeoverFailure(agent, rawProvider)) {
+      handleFrontOuterFailure(agent, id, failure, turn, null)
+      return endTurn()
+    }
+    const handedTo = (ofmAccountHandoff && !capacityFailure && !requestRejected && throttleHold === null && !degenerateFailure && !egressInvariant)
       ? await handoffToFreeModelAccount(rawProvider, model, failure)
       : null
     if (handedTo) {
@@ -5988,6 +6417,12 @@ export function apply(ctx, config = {}) {
     // 换模型只会拿同一份字节再撞一次，所以只记一笔就退出。
     if (isEgressIdentityFailure(failure)) {
       noteFailure(agent, current.provider, failure, 'egress-identity', { model: current.model })
+      return
+    }
+    // 分组前端接管的外层失败：与 request-error 那条入口同一套收口——不记账、不换模型，
+    // 只按连续失败次数决定要不要续跑。goalRef 必须用上面在 await 之前抓下的那份。
+    if (isFrontTakeoverFailure(agent, current.provider)) {
+      handleFrontOuterFailure(agent, id, failure, turn, goalRef)
       return
     }
     const compressionGap = noteCompressionGap(current.provider, current.model, failure)
@@ -6206,6 +6641,9 @@ export function apply(ctx, config = {}) {
     if (disposed || !agent || !agent.session) return
     const id = String(agent.session.id)
     if (errorTurns.get(id) === turn) return
+    // 分组前端的外层连续失败计数：一轮正常收尾就归零（见 handleFrontOuterFailure）。
+    // 失败轮在上面那行已经 return，所以这里只会清掉「这一轮确实跑完了」的会话。
+    frontOuterFailures.delete(id)
     let provider; let model
     const active = overrides.get(id)
     try {
@@ -6509,6 +6947,13 @@ export function apply(ctx, config = {}) {
   //  · **不碰被禁用的模型。** 它不该被打扰（用户不想用它）。
   //
   // 自愈是**兜底**，不是唯一途径：会话成功一轮仍会立即清（那条路径更即时）。
+  //
+  // ## 开关
+  //
+  // 巡检默认**关闭**（`failedSelfHeal`，见 configFailedSelfHeal 那段）：它会自己推翻
+  // 「当日失败」并往上游发探测，用户要的是失败记录由自己处置。开关关着时本节只做
+  // 过期记录清扫，不发探测；手动「立即探测并放行」（POST /failed/self-heal）不受影响——
+  // 那是用户的显式动作，不是自动自愈。
 
   /** 自愈巡检的最小间隔：同一模型两次探测之间至少隔这么久。 */
   const SELF_HEAL_MIN_INTERVAL_MS = 120_000
@@ -6569,6 +7014,9 @@ export function apply(ctx, config = {}) {
     // **被读到**时才删——没被读到的那些会一直留在 Map 里（内存泄漏，且一直占着
     // 「这条冷却还在」的语义）。这里每轮全表扫一遍，把过期的剔掉。
     pruneExpiredRecords()
+    // 开关关着：**只做上面的清扫，不发任何探测**。定时器照常留着（清扫与自愈无关），
+    // 所以关掉自愈不会连带停掉过期记录回收。
+    if (!failedSelfHeal) return 0
     const d = todayKey()
     // 排序：先探快到期的（软有效期先到期的那条最需要被放行），再按失败时间早的。
     // 不用「失败次数少的先探」——失败次数多恰恰说明它反复坏过，先探它多半还是不通，
@@ -6893,6 +7341,13 @@ export function apply(ctx, config = {}) {
               const limit = concurrencyLimitOf(m.provider, m.model)
               return limit > 0 ? limit : null
             })(),
+            // 用户写死的那个数（不含 defaultConcurrency）；null = 跟随默认。
+            //
+            // 界面回显输入框时**必须**用它，不能自己拿 `provider/原文模型名` 去顶层
+            // modelConcurrency 里查：那张表的键是路由身份 + 归一化模型名（见 rowKeyOf），
+            // 界面按原文查只会命中旧版留下的另一种写法，于是同一个模型读出两个数——
+            // 用户报的「输入 5、配置也成了 5，回头又跳回 20」就是这个。
+            concurrencyExplicit: explicitConcurrencyOf(m.provider, m.model),
             inflight: inflightByModel.get(routeKeyOf(inflightByModel, m.provider, m.model)) ?? 0,
             // 并发冷却现场：非 null 表示它此刻因并发被临时挡在路由之外，到期自动恢复
             capacityCooldown: (() => {
@@ -6933,6 +7388,14 @@ export function apply(ctx, config = {}) {
         ofmAccountHandoff,
         // 会话没跑完就收尾时换模型（输出上限/病态重复等退化类）：开关 + 退化模型的冷却时长
         ofmSwitchOnTurnEnd,
+        // 「当日失败」自动自愈（后台探测巡检）的生效开关与 config 出厂值
+        failedSelfHeal,
+        configFailedSelfHeal,
+        // 软有效期的生效值（毫秒）：缺省 0 = 无软有效期，失败一律挡到日界
+        softFailTtlMs,
+        // 「在跑的请求正常收尾就自愈」模式的生效开关与 config 出厂值
+        inflightSuccessSelfHeal,
+        configInflightSuccessSelfHeal,
         ofmDegenerateCooldownMs,
         ofmHandoffExcludeProviders: [...ofmHandoffExcludedProviders],
         // 积分感知换号：开关、超时、缓存时长，以及最近一次读到的账号积分现场
@@ -6964,6 +7427,8 @@ export function apply(ctx, config = {}) {
         resignBridge: describeResignBridge(),
         // 局域网转发：监听地址、可复制给客户端的 baseUrl、各路由累计与最近请求
         lanGateway: describeLanGateway(),
+        // 分组前端：是否在监听、端口、启动失败原因
+        groupFront: describeGroupFront(),
         // bili 多实例池：接管了哪个端口、几个 lane 活着、粘性表与分流计数
         biliPool: await describeBiliPool(),
         // codearts 自救是否具备执行条件：loader 可见 + 找得到运行中的条目。
@@ -6973,7 +7438,8 @@ export function apply(ctx, config = {}) {
         // 自愈巡检现场：跑了没有、上次探了哪个模型、上次探通没有。
         // 界面据此说明「失败记录会在探通后自动放行」，不必等日界。
         selfHeal: {
-          enabled: selfHealTimer !== null,
+          // 生效值：开关关着时即使定时器还在（它只负责清扫过期记录）也算没开。
+          enabled: failedSelfHeal && selfHealTimer !== null,
           intervalMs: SELF_HEAL_INTERVAL_MS,
           minIntervalMs: SELF_HEAL_MIN_INTERVAL_MS,
           pending: failedList.filter(f => f.day === todayKey() && shouldSelfHeal(f)).length,
@@ -7073,6 +7539,8 @@ export function apply(ctx, config = {}) {
             // 已完成调用的历史分位数，这条跟着「进行中」涨落。
             aggregateTps: liveSpeedOf(routeKeyOf(liveRequests, m.provider, m.model), sampledAt),
             concurrency: limit > 0 ? limit : null,
+            // 显式配置（不含默认值）：界面拿它在「并发」列回显输入框，与写入口同一把钥匙
+            concurrencyExplicit: explicitConcurrencyOf(m.provider, m.model),
             inflight: inflightByModel.get(routeKeyOf(inflightByModel, m.provider, m.model)) ?? 0,
             // 等槽位中的请求数：闸门自己不再排队，这个数只在「整组都满、正在等这个
             // 模型的槽位释放」时才不为 0（见 routeAfterModelFailure 的那条等待）。
@@ -7228,6 +7696,39 @@ export function apply(ctx, config = {}) {
           }
           ctx.logger.info(`[model-failover] 会话收尾换模型：${ofmSwitchOnTurnEnd ? '开' : '关'}${settings.ofmSwitchOnTurnEnd === null ? '（跟随 config）' : ''}`)
         }
+        // 「当日失败」自动自愈（后台探测巡检）：null = 跟随 config 的出厂值（默认关闭）。
+        // 改完立刻生效——巡检每轮都重读 failedSelfHeal，不需要重启宿主。
+        // 手动「立即探测并放行」不受这个开关影响：那是用户显式点出来的。
+        if ('failedSelfHeal' in body) {
+          const raw = body.failedSelfHeal
+          if (raw === null) {
+            settings.failedSelfHeal = null
+            failedSelfHeal = configFailedSelfHeal
+          } else if (typeof raw === 'boolean') {
+            settings.failedSelfHeal = raw
+            failedSelfHeal = raw
+          } else {
+            sendJson(res, 400, { ok: false, error: 'failedSelfHeal 需为布尔值，或 null 表示跟随 config' })
+            return
+          }
+          ctx.logger.info(`[model-failover] 失败模型自动自愈：${failedSelfHeal ? '开' : '关'}${settings.failedSelfHeal === null ? '（跟随 config）' : ''}`)
+        }
+        // 「在跑的请求正常收尾就自愈」：null = 跟随 config 的出厂值（默认开）。
+        // 改完立刻生效——流收尾时实时读 inflightSuccessSelfHeal，不需要重启宿主。
+        if ('inflightSuccessSelfHeal' in body) {
+          const raw = body.inflightSuccessSelfHeal
+          if (raw === null) {
+            settings.inflightSuccessSelfHeal = null
+            inflightSuccessSelfHeal = configInflightSuccessSelfHeal
+          } else if (typeof raw === 'boolean') {
+            settings.inflightSuccessSelfHeal = raw
+            inflightSuccessSelfHeal = raw
+          } else {
+            sendJson(res, 400, { ok: false, error: 'inflightSuccessSelfHeal 需为布尔值，或 null 表示跟随 config' })
+            return
+          }
+          ctx.logger.info(`[model-failover] 在跑请求正常收尾即自愈：${inflightSuccessSelfHeal ? '开' : '关'}${settings.inflightSuccessSelfHeal === null ? '（跟随 config）' : ''}`)
+        }
         // CodeArts 凭据镜像：开关与同步间隔。null = 跟随 config 的出厂值。
         // 改完立刻 reconfigure，不必重启宿主 —— 这是「AK 轮换窗口尽量短」的前提。
         let resignChanged = false
@@ -7290,6 +7791,46 @@ export function apply(ctx, config = {}) {
         saveSettings()
         if (lanEffective().enabled) await startLanGatewayNow()
         sendJson(res, 200, { ok: true, lanGateway: describeLanGateway() })
+      } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
+      return
+    }
+
+    /* ----- 分组前端：总开关、端口、立即启停 ----- */
+    if (path === `${API_PATH}/group-front` && req.method === 'POST') {
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}')
+        let changed = false
+        if ('enabled' in body) {
+          if (typeof body.enabled !== 'boolean') { sendJson(res, 400, { ok: false, error: 'enabled 需为布尔值' }); return }
+          settings.groupFront = body.enabled
+          changed = true
+        }
+        if ('port' in body) {
+          const raw = body.port
+          if (raw === null || raw === '') settings.groupFrontPort = null
+          else {
+            const n = Number(raw)
+            if (!Number.isInteger(n) || n < 1 || n > 65535) { sendJson(res, 400, { ok: false, error: 'port 需为 1..65535 的整数' }); return }
+            settings.groupFrontPort = n
+          }
+          changed = true
+        }
+        if ('route' in body) {
+          if (typeof body.route !== 'boolean') { sendJson(res, 400, { ok: false, error: 'route 需为布尔值' }); return }
+          settings.groupFrontRoute = body.route
+          // 接管开关是每次选模型时现读的，不需要重启前端：只改它就立刻生效。
+          saveSettings()
+          if (!('enabled' in body) && !('port' in body) && body.restart !== true) {
+            sendJson(res, 200, { ok: true, groupFront: describeGroupFront() }); return
+          }
+        }
+        if (body.restart === true) changed = true
+        if (!changed) { sendJson(res, 200, { ok: true, groupFront: describeGroupFront() }); return }
+        // 端口变了要换套接字；只是开关则停下再按当前设置起——同一端口由模块内部接管，调用方看不到闪断。
+        await stopGroupFrontNow()
+        saveSettings()
+        if (groupFrontEffective().enabled) await startGroupFrontNow()
+        sendJson(res, 200, { ok: true, groupFront: describeGroupFront() })
       } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
       return
     }
@@ -7627,7 +8168,14 @@ export function apply(ctx, config = {}) {
         } else {
           modelConcurrency.delete(key)
         }
+        // 同一个模型的历史写法（旧版按原文模型名落键）一并收拾：不清掉的话，
+        // 「清除覆盖」会被 routeKeyOf 的归一化兜底重新翻出那条旧值，输入框跳回旧数字。
+        // 清除连裸名别名一起删——它正是读端又读到数字的那个键。
+        const pruned = pruneModelConcurrencyHistory(cleared ? '' : key, body.provider, body.model, cleared)
         saveModelConcurrency()
+        if (pruned.length > 0) {
+          ctx.logger.info(`[model-failover] 并发上限：清理同一模型的历史写法 ${pruned.length} 条（${pruned.join('、')}）`)
+        }
         const limit = concurrencyLimitOf(body.provider, body.model)
         sendJson(res, 200, {
           ok: true, provider: body.provider, model: body.model,
@@ -8004,6 +8552,8 @@ export function apply(ctx, config = {}) {
           logger: ctx.logger,
           port: minimaxShimPort,
           hosts: minimaxShimHosts,
+          // 默认按端点接管（不看域名）：所有 Anthropic Messages 渠道统一折成 openai wire。
+          allowAllHosts: !anthropicShimStrictHosts,
           providers: anthropicShimProviders,
         })
         const st = minimaxShimHandle.status()
@@ -8111,9 +8661,11 @@ export function apply(ctx, config = {}) {
   /**
    * 局域网请求失败后的记账：与界面会话失败同一套口径。
    *
-   * 三种处置互不相同，混用会让一个好模型整天不参与路由：
+   * 四种处置互不相同，混用会让一个好模型整天不参与路由：
    *  · 并发/容量类 —— 模型没坏，只是这一刻排不上，记一段短冷却；
    *  · 请求被拒（上下文超限、参数不合法）—— 换模型有效，但模型本身没坏，不写当日失败；
+   *  · 限流/节流 —— 上游自己会在一段时间后放行，记带到期时刻的临时失败（与
+   *    `routeAfterModelFailure` 同一口径），绝不写当日失败；
    *  · 其它 —— 真失败，写当日失败，之后的路由挑选会跳过它。
    *
    * @param {{provider: string, model: string}} candidate - 刚失败的候选。
@@ -8146,6 +8698,24 @@ export function apply(ctx, config = {}) {
       ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 本机链路故障（${failure?.code ?? 'unknown'}），${Math.round(INFRA_FAILURE_COOLDOWN_MS / 1000)}s 后自动恢复（不记当日失败）`)
       return
     }
+    // bili 的 egress 账本不变量故障：坏的是本机账本与这一轮报文的对应关系，模型本身没坏。
+    // 与会话侧同一套处置——不记当日失败，直接换模型。
+    if (isEgressInvariantFailure(failure)) {
+      ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 被 bili 以 egress_invariant_fault 拒绝，不记当日失败，直接换模型`)
+      return
+    }
+    // 限流/节流：上游自己会在一段时间后放行（报文里常带 `holding outbound sends until <ISO>`
+    // 或解禁时刻，宿主也可能给出 providerRetryAfterMs）。写进当日失败等于凭一条 591 秒的
+    // 限流把模型停用到下一个日界；改为带到期时刻的临时失败，与会话侧（routeAfterModelFailure
+    // 的 throttleHold 分支）完全同一口径。放在 egress 之后、markFailed 之前：限流判据里
+    // 额度耗尽优先（isQuotaExhaustedFailure），真额度耗尽仍走下面的当日失败。
+    const throttleHold = rateLimitHoldOf(failure)
+    if (throttleHold !== null) {
+      markTemporaryFailure(provider, model, throttleHold, failure?.code ?? null)
+      const waitSeconds = Math.max(1, Math.round((throttleHold.until - Date.now()) / 1000))
+      ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 限流/节流临时失败 ${waitSeconds}s 后自动恢复（不记当日失败）`)
+      return
+    }
     markFailed(provider, model, failure)
     ctx.logger.warn(`[model-failover] 局域网转发：${provider}/${model} 彻底失败（${failure?.code ?? 'unknown'}），已标记为当日失败`)
   }
@@ -8163,6 +8733,11 @@ export function apply(ctx, config = {}) {
     /** 已试过的候选集合用与记账同一口径的键，避免 provider 前缀写法不同时露过同一个模型。 */
     keyOf: (candidate) => failKey(candidate.provider, candidate.model),
     onFailure: lanNoteFailure,
+    /**
+     * 这次失败之后还要不要继续换候选：账号级 hold（bili 按 host+凭据记、报文不带 model）
+     * 对同账号的所有模型都成立，继续换只会把每个候选各记一笔。第一次撞上就停。
+     */
+    stopsRotation: (failure) => isAccountWideHold(failure),
     describeRoutes: lanDescribeRoutes,
   }
 
@@ -8705,12 +9280,174 @@ export function apply(ctx, config = {}) {
     })()
   }
 
-  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default + route key = provider+model with model-name normalization + failure self-heal probe)`)
+  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default + route key = provider+model with model-name normalization + failure self-heal probe (off by default, settings.failedSelfHeal)`)
 
   // 自愈巡检：模型被记成当日失败后就不再参与路由，于是它再也没机会「成功一轮」来自
   // 己清掉那条记录——没有这条巡检，失败记录只能等日界才消失，上游早就恢复的模型
   // 会被一直挡住。巡检发最小探测请求，探通就放行。
   startSelfHeal()
+
+  /* ==================== 分组前端 ==================== */
+  //
+  // 默认关闭（config.groupFront !== true）：前端本身不改任何路由行为，只有会话
+  // 真的被指到它上面才有意义。装不上只告警，行为回到今天。
+  const groupFrontConfigEnabled = config.groupFront === true
+  const groupFrontConfigPort = Number.isInteger(config.groupFrontPort) && config.groupFrontPort > 0 && config.groupFrontPort < 65536
+    ? config.groupFrontPort
+    : GROUP_FRONT_PORT_DEFAULT
+  /** 分组前端句柄（卸载时停掉）。 */
+  let groupFrontHandle = null
+  /** 注册表路由的句柄（前端停掉时一并注销）。 */
+  let groupFrontAdapter = null
+  /** 目录条目（设置页 / 模型选择器靠它显示这个提供商；前端停掉时一并释放）。 */
+  let groupFrontDirectory = null
+  /** 启动失败原因，供 /status 与日志说明。 */
+  let groupFrontStartError = null
+  /**
+   * 前端用的路由解析：与局域网网关的 lanResolveRoute 同一套匹配顺序（别名 → 分组名 → 组 id），
+   * 但**不要求该分组已对局域网开放**——前端是本机自己的会话流量，与局域网开关无关。
+   *
+   * @param {string} name - 会话选中的 model 字段（分组在局域网里配的别名，缺省为分组名）。
+   * @returns {{id: string, name: string, groupId: string}|null} 路由；找不到为 null。
+   */
+  function frontResolveRoute(name) {
+    const wanted = String(name ?? '').trim()
+    if (!wanted) return null
+    const usable = groups.filter(g => g.enabled !== false)
+    const group = usable.find(g => lanAliasOf(g) === wanted)
+      ?? usable.find(g => String(g.name) === wanted)
+      ?? usable.find(g => g.id === wanted)
+    if (group === undefined) return null
+    return { id: lanAliasOf(group), name: lanAliasOf(group), groupId: group.id }
+  }
+
+  /** 前端注入的回调：路由解析换成 frontResolveRoute，其余（候选、记账、llm）与局域网共用。 */
+  const frontRuntime = { ...lanRuntime, resolveRoute: frontResolveRoute }
+
+  /** 会话接管的生效值：settings 里覆盖过就用它，否则跟随 config（groupFrontRoute）。 */
+  function groupFrontRouteEffective() {
+    return typeof settings.groupFrontRoute === 'boolean' ? settings.groupFrontRoute : config.groupFrontRoute === true
+  }
+
+  /** 注册表路由的重试定时器（插件加载时 llm 服务可能还没挂上）。 */
+  let groupFrontRegisterTimer = null
+
+  /**
+   * 尝试把 mfm-group-front 注册进 llm 注册表。
+   * @returns {Promise<boolean>} 是否已注册。
+   */
+  async function registerGroupFrontRoute() {
+    if (groupFrontHandle === null) return false
+    if (groupFrontAdapter !== null) return true
+    try {
+      const adapterModule = await import(GROUP_FRONT_ADAPTER_MODULE + '?v=' + GROUP_FRONT_ADAPTER_BUILD)
+      groupFrontAdapter = adapterModule.registerGroupFrontAdapter({
+        ctx,
+        baseUrl: `http://127.0.0.1:${groupFrontHandle.status().port}/v1`,
+        listRoutes: () => groups.filter(g => g.enabled !== false).map(g => lanAliasOf(g)),
+        logger: ctx.logger,
+      })
+    } catch (err) {
+      groupFrontAdapter = null
+      groupFrontStartError = String(err && err.message ? err.message : err)
+      ctx.logger.warn(`[model-failover] 注册路由 mfm-group-front 失败：${groupFrontStartError}`)
+      return false
+    }
+    if (groupFrontAdapter === null) return false
+    groupFrontStartError = null
+    ctx.logger.info('[model-failover] 已注册路由 mfm-group-front（会话选中它 + 分组路由别名即走前端）')
+    // 目录条目：没有它，注册表里有路由但设置页与模型选择器看不到这个提供商。
+    // displayName 必须非空（宿主要求，空串整批 INVALID_DIRECTORY）。失败只告警。
+    try {
+      const llm = ctx.get('llm')
+      if (llm !== null && llm !== undefined && typeof llm.registerConfigurableProviders === 'function') {
+        groupFrontDirectory = llm.registerConfigurableProviders([{ provider: GROUP_FRONT_PROVIDER_ID, displayName: '分组前端' }])
+        ctx.logger.info('[model-failover] 已注册目录条目「分组前端」（模型选择器与设置页可见）')
+      }
+    } catch (err) {
+      ctx.logger.warn(`[model-failover] 注册分组前端的目录条目失败（界面上可能看不到它）：${String(err && err.message ? err.message : err)}`)
+    }
+    return true
+  }
+
+  /** llm 服务可能晚于插件加载：没注册上就每 2 秒再试，最多 2 分钟。 */
+  function armGroupFrontRegisterRetry() {
+    if (groupFrontRegisterTimer !== null) return
+    let tries = 0
+    groupFrontRegisterTimer = setInterval(() => {
+      tries += 1
+      if (groupFrontHandle === null || tries > 60) {
+        clearInterval(groupFrontRegisterTimer)
+        groupFrontRegisterTimer = null
+        return
+      }
+      void registerGroupFrontRoute().then((ok) => {
+        if (!ok) return
+        clearInterval(groupFrontRegisterTimer)
+        groupFrontRegisterTimer = null
+      })
+    }, 2000)
+  }
+
+  /** 开关与端口的生效值：settings 里覆盖过就用它，否则跟随 config 出厂值。 */
+  function groupFrontEffective() {
+    const enabled = typeof settings.groupFront === 'boolean' ? settings.groupFront : groupFrontConfigEnabled
+    const port = Number.isInteger(settings.groupFrontPort) && settings.groupFrontPort > 0 && settings.groupFrontPort < 65536
+      ? settings.groupFrontPort
+      : groupFrontConfigPort
+    return { enabled, port }
+  }
+
+  /** /status 与界面用的现场：是否在监听、端口、启动失败原因。 */
+  function describeGroupFront() {
+    const eff = groupFrontEffective()
+    const st = groupFrontHandle === null ? null : groupFrontHandle.status()
+    return {
+      enabled: eff.enabled,
+      route: groupFrontRouteEffective(),
+      registered: groupFrontAdapter !== null,
+      port: st?.port ?? eff.port,
+      running: st !== null && st.listening === true,
+      startError: groupFrontStartError,
+    }
+  }
+
+  /** 按当前设置启动；失败只告警（行为回到今天：会话仍直连各渠道）。 */
+  async function startGroupFrontNow() {
+    if (groupFrontHandle !== null) return
+    try {
+      const frontModule = await import(GROUP_FRONT_MODULE + '?v=' + GROUP_FRONT_BUILD)
+      groupFrontHandle = await frontModule.startGroupFront({ port: groupFrontEffective().port, logger: ctx.logger, runtime: frontRuntime })
+      groupFrontStartError = null
+      ctx.logger.info(`[model-failover] 分组前端已就绪：127.0.0.1:${groupFrontHandle.status().port}（model 填组 id；分组内部换模型对 bili 不可见）`)
+      // 注册表里那条指向前端的路由：会话选中它 + 路由别名，就走前端。
+      // 插件加载时 llm 服务可能还没挂上：没注册上就定时重试。
+      if (!(await registerGroupFrontRoute())) {
+        ctx.logger.warn('[model-failover] 分组前端已起，但路由 mfm-group-front 暂时没注册上（llm 服务未就绪）：2 秒后重试')
+        armGroupFrontRegisterRetry()
+      }
+    } catch (err) {
+      groupFrontStartError = String(err && err.message ? err.message : err)
+      ctx.logger.warn(`[model-failover] 分组前端未启动：${groupFrontStartError}（行为回到今天：会话仍直连各渠道）`)
+    }
+  }
+
+  /** 停掉前端（幂等）。 */
+  async function stopGroupFrontNow() {
+    if (groupFrontRegisterTimer !== null) { clearInterval(groupFrontRegisterTimer); groupFrontRegisterTimer = null }
+    const handle = groupFrontHandle
+    groupFrontHandle = null
+    const registration = groupFrontAdapter
+    groupFrontAdapter = null
+    const directory = groupFrontDirectory
+    groupFrontDirectory = null
+    if (directory !== null) { try { directory() } catch { /* 释放失败不该让设置页失败 */ } }
+    if (registration !== null) { try { registration.dispose() } catch { /* 注销失败不该让设置页失败 */ } }
+    if (handle === null) return
+    try { await handle.stop() } catch { /* 关不掉也不该让设置页失败 */ }
+  }
+
+  if (groupFrontEffective().enabled) void startGroupFrontNow()
 
   /* ==================== 清理 ==================== */
   ctx.effect(() => () => {
@@ -8731,6 +9468,7 @@ export function apply(ctx, config = {}) {
     if (traeShimHandle) traeShimHandle.stop()
     if (doubaoShimHandle) doubaoShimHandle.stop()
     void stopLanGatewayNow()
+    void stopGroupFrontNow()
     void stopBiliPoolNow()
     if (biliPoolWatchdogTimer !== null) { clearInterval(biliPoolWatchdogTimer); biliPoolWatchdogTimer = null }
     if (resignBridgeHandle) resignBridgeHandle.stop()

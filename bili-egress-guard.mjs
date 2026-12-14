@@ -31,7 +31,9 @@ import { dirname } from 'node:path'
 const LOG = process.env.BILI_LOG || 'C:\\Users\\Administrator\\.local\\state\\billion-context\\bili.log'
 const GUARD_LOG = process.env.BILI_GUARD_LOG || 'D:\\ai\\dsh\\bili-state\\egress-guard.log'
 const PIDFILE = process.env.BILI_GUARD_PID || 'D:\\ai\\dsh\\bili-state\\egress-guard.pid'
-const PORTS = (process.env.BILI_GUARD_PORTS || '18793,18800,18801,18802,18803,18804')
+// 18794 是宿主自己给 dsh 车道起的实例（bili 的 port-zone.json 里 `lanes.dsh`）。
+// 它不在池的 lane 名单里，但会话确实落在它上面：漏掉它就会每次都判「六台都不认识这条会话」。
+const PORTS = (process.env.BILI_GUARD_PORTS || '18793,18794,18800,18801,18802,18803,18804')
   .split(',').map((n) => Number(n.trim())).filter((n) => Number.isInteger(n) && n > 0)
 const ONCE = process.argv.includes('--once')
 

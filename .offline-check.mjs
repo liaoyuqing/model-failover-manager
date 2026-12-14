@@ -3134,7 +3134,16 @@ ok('㊵ 注册表的值就是 adapter 本身（不带 .adapter 包装）时同�
   ok('㊶ /status.compressionGuard 报出 qoder 路由形态 native-loopback 且不再算旁路',
     (guardPre.qoderRoutes ?? []).some((r) => r.id === 'qoder' && r.kind === 'native-loopback')
     && !(guardPre.shimPending ?? []).includes('qoder'),
-    JSON.stringify({ routes: guardPre.qoderRoutes, pending: guardPre.shimPending, covered: guardPre.shimCovered }))
+    JSON.stringify({ routes: guardPre.qoderRoutes, pending: guardPre.shimPending, covered: guardPre.shimCovered }))  // 端点族表：protocolGaps 不再只盯 TRAE，而要覆盖所有「wire 不在 bili 白名单」的渠道，
+  // 并且每条都要带可执行的修法（界面要能说清「怎么办」）。Gemini / Responses 是原生可压的，
+  // 绝不能出现在这张表里——那会误导用户去关压缩。
+  const gapRows = guardPre.protocolGaps ?? []
+  const gapIds = gapRows.map((row) => row.provider)
+  ok('㊷ /status.compressionGuard.protocolGaps 覆盖端点白名单外的协议（含 accio）且每条带修法',
+    gapIds.includes('accio')
+    && gapRows.every((row) => typeof row.fix === 'string' && row.fix !== '')
+    && !gapIds.includes('gemini') && !gapIds.includes('astudio') && !gapIds.includes('minimax'),
+    JSON.stringify(gapRows))
   if (prevVerdict === undefined) delete globalThis[BILI_KEY]
   else globalThis[BILI_KEY] = prevVerdict
 }
@@ -4799,6 +4808,28 @@ ok('㊸ 自检用的临时分组已清掉',
     && clientText.includes("apiSend(API + '/settings', 'POST', { ofmSwitchOnTurnEnd: !switchOnTurnEnd })")
     && clientText.includes('会话没跑完就换模型'))
 
+  // ---- (八b) 失败模型的自动自愈开关：出厂关、可开、非法值挡下、null 回落 config ----
+  // 自愈巡检会自己推翻「当日失败」并往上游发探测，所以默认关掉、交给用户处置。
+  const heal0 = (await api('GET', '/status')).body
+  ok('自愈开关 出厂默认关闭（config 没写 ofmFailedSelfHeal）',
+    heal0.failedSelfHeal === false && heal0.configFailedSelfHeal === false && heal0.selfHeal?.enabled === false,
+    JSON.stringify({ failedSelfHeal: heal0.failedSelfHeal, enabled: heal0.selfHeal?.enabled }))
+  ok('自愈开关 传 true 立刻生效（不必重启宿主）',
+    (await api('POST', '/settings', { failedSelfHeal: true })).body.ok === true
+    && (await api('GET', '/status')).body.failedSelfHeal === true
+    && (await api('GET', '/status')).body.selfHeal?.enabled === true)
+  ok('自愈开关 传 null 回到「跟随 config」（出厂为关）',
+    (await api('POST', '/settings', { failedSelfHeal: null })).body.ok === true
+    && (await api('GET', '/status')).body.failedSelfHeal === false)
+  ok('自愈开关 非法值被挡下（400），不会把开关写成半开半关',
+    (await api('POST', '/settings', { failedSelfHeal: 'yes' })).status === 400)
+  ok('自愈开关 关闭时巡检不发探测（runSelfHealRound 先判开关再探）',
+    hostText.includes('if (!failedSelfHeal) return 0'))
+  ok('自愈开关 设置页有「失败模型自动自愈」开关，读 /status.failedSelfHeal 并写回 settings',
+    clientText.includes('var failedSelfHeal = !!(status && status.failedSelfHeal)')
+    && clientText.includes("apiSend(API + '/settings', 'POST', { failedSelfHeal: !failedSelfHeal })")
+    && clientText.includes('失败模型自动自愈'))
+
   // ---- (九) 中断会话：不是用户按停止 → 换模型续跑 ----
   // 宿主 cancel(cause) 把原因放在信号 reason 上：user/parent/disposed 是人的或生命周期的
   // 决定，不该被自动换模型覆盖；hook（别家插件掐断）等其余原因算外部打断，要换模型。
@@ -5045,13 +5076,27 @@ ok('㊸ 自检用的临时分组已清掉',
   if (prefixesDecl === null) throw new Error('client.js 里找不到 PROVIDER_PREFIXES')
   const clientHelpers = new Function([
     prefixesDecl[0],
+    extractFn(clientText, 'keyOf'),
     extractFn(clientText, 'providerPrefixOf'),
     extractFn(clientText, 'bareProviderOf'),
     // 模型名归一化：failedIndexOf 依赖它（与 Host 的 route-key.mjs 同一套规则），
     // 这里一并取出来求值——少取一个，㊽b 的几条断言会在运行时抛「未定义」。
     extractFn(clientText, 'normalizeModelKey'),
     extractFn(clientText, 'failedIndexOf'),
-    'return { providerPrefixOf: providerPrefixOf, bareProviderOf: bareProviderOf, failedIndexOf: failedIndexOf }',
+    // 并发上限的读数口径（见下面的 ⑬b）：合法值、字符过滤、以及「按 Host 算好的
+    // 索引回显」这一整套，都用同一批纯函数求值钉住。
+    'var CONC_CONFLICT = {}',
+    extractFn(clientText, 'providerSame'),
+    extractFn(clientText, 'providerIdentityKey'),
+    extractFn(clientText, 'validConc'),
+    extractFn(clientText, 'concDigits'),
+    extractFn(clientText, 'concIndexOfStatus'),
+    extractFn(clientText, 'explicitConcOfStatus'),
+    extractFn(clientText, 'explicitConcAt'),
+    // 模型页签也要走 concStateOf（同一把尺子），而它需要先按「哪一条条目」找到现场。
+    extractFn(clientText, 'concEntryOf'),
+    extractFn(clientText, 'concStateOf'),
+    'return { providerPrefixOf: providerPrefixOf, bareProviderOf: bareProviderOf, failedIndexOf: failedIndexOf, explicitConcAt: explicitConcAt, concEntryOf: concEntryOf, concStateOf: concStateOf, validConc: validConc, concDigits: concDigits }',
   ].join('\n'))()
 
   const mm = 'MiniMax-M3.1-Flash'
@@ -5075,6 +5120,329 @@ ok('㊸ 自检用的临时分组已清掉',
     caaOnly('ofm-minimax', 'MiniMax-M3.1-Other') === null)
   ok('㊽b 界面：源码里留着那条守卫（带前缀的查询不回落到裸名索引）',
     clientText.includes("if (providerPrefixOf(prov) !== '') return null"))
+
+  // ── ⑬b 并发上限的读数口径：写进去的数字必须立刻在同一格回显出来 ─────────────
+  //
+  // 用户报的三件事（打不进去、每敲一键就改一次配置、数字自己跳回去）里，最后一件是
+  // 读键口径不一致造成的：Host 按「路由身份 + 归一化模型名」写（rowKeyOf），界面按
+  // 「原文 provider/原文 model」读，于是同一个模型读出两套数字，新写的那个看不见。
+  // 线上 model-concurrency.json 里就躺着这样的两对：
+  //   my-open-router/deepseek/deepseek-v4.1-flash-1017 = 20（旧写法）
+  //   my-open-router/deepseekdeepseekv41flash1017       = 5 （新写法）
+  const liveConc = {
+    groups: [{ id: 'gc', models: [
+      { provider: 'my-open-router', model: 'deepseek/deepseek-v4.1-flash-1017', concurrencyExplicit: 5, concurrency: 5, inflight: 3 },
+    ] }],
+    modelConcurrency: {
+      'my-open-router/deepseek/deepseek-v4.1-flash-1017': 20,
+      'my-open-router/deepseekdeepseekv41flash1017': 5,
+    },
+  }
+  ok('⑬b 界面：输入 5 之后回显 5（Host 算好的显式值优先，不会跳回旧写法的 20）',
+    clientHelpers.explicitConcAt(liveConc, 'my-open-router', 'deepseek/deepseek-v4.1-flash-1017') === 5,
+    String(clientHelpers.explicitConcAt(liveConc, 'my-open-router', 'deepseek/deepseek-v4.1-flash-1017')))
+  ok('⑬b 界面：同一个模型的另一种写法读到同一个数（归一化后的键才对得上）',
+    clientHelpers.explicitConcAt(liveConc, 'my-open-router', 'deepseekdeepseekv41flash1017') === 5,
+    String(clientHelpers.explicitConcAt(liveConc, 'my-open-router', 'deepseekdeepseekv41flash1017')))
+  // 旧 Host 上「扫得到但不生效」的那种旧写法：entry.concurrency 是 Host 自己算出的生效
+  // 上限（5 = 默认值），而扫表扫出来 1。把它画进输入框，就重演了用户报的「输入 5、
+  // 回头又跳回 20」——那个数根本不生效。以 Host 的生效值为准，判成「没配」。
+  ok('⑬b 界面：旧 Host 上扫到的值与生效值对不上时，不把那个数画进输入框',
+    clientHelpers.concStateOf(
+      { provider: 'caa-modelscope', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', concurrency: 5, inflight: 0 },
+      { modelConcurrency: { 'modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017': 1 } },
+    ).explicit === null,
+    JSON.stringify(clientHelpers.concStateOf(
+      { provider: 'caa-modelscope', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', concurrency: 5, inflight: 0 },
+      { modelConcurrency: { 'modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017': 1 } },
+    )))
+  ok('⑬b 界面：旧 Host 上扫到的值就是生效值时照常显示（不是一律隐藏）',
+    clientHelpers.concStateOf(
+      { provider: 'caa-modelscope', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', concurrency: 3, inflight: 0 },
+      { modelConcurrency: { 'modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017': 3 } },
+    ).explicit === 3)
+
+  ok('⑬b 界面：Host 明确回 null 时就是「没配」，不再去旧键里翻出一个数字',
+    clientHelpers.concStateOf(
+      { provider: 'my-open-router', model: 'deepseek/deepseek-v4.1-flash-1017', concurrencyExplicit: null, concurrency: null, inflight: 0 },
+      liveConc,
+    ).explicit === null)
+  ok('⑬b 界面：同名两条路由各读各的上限（caa- 与 ofm- 不互相顶替）',
+    clientHelpers.explicitConcAt(
+      { groups: [{ id: 'g', models: [
+        { provider: 'caa-minimax', model: mm, concurrencyExplicit: 8 },
+        { provider: 'ofm-minimax', model: mm, concurrencyExplicit: 2 },
+      ] }] },
+      'ofm-minimax', mm,
+    ) === 2)
+  // 旧 Host（没有 concurrencyExplicit）：兜底扫描必须**先严格身份、再放宽**。线上那份表
+  // 里同一模型常躺着「裸名写法」与「带前缀写法」两条，放宽那一趟按插入顺序取第一条，
+  // 于是界面读到的是被淘汰的旧值——清除覆盖之后输入框又跳回数字就是这么来的。
+  const legacyConc = {
+    modelConcurrency: {
+      ['minimax/' + mm]: 20, // 旧写法 / 裸名（先插入）
+      ['caa-minimax/' + mm]: 5, // 当前写入口落下的键
+    },
+  }
+  ok('⑬b 界面：旧 Host 上优先按严格渠道身份读（不被先插入的裸名旧写法顶掉）',
+    clientHelpers.explicitConcAt(legacyConc, 'caa-minimax', mm) === 5,
+    String(clientHelpers.explicitConcAt(legacyConc, 'caa-minimax', mm)))
+  // 同一个渠道下同时躺着「原文写法」与「归一化写法」两条时，读**归一化**那条：
+  // 写入口落的就是它，Host 算生效值用的也是它。线上 my-open-router 的 20 / 5 正是这种
+  // 情形，谁真生效就以谁为准，否则输入框永远显示被淘汰的那个数。
+  const dupConc = {
+    modelConcurrency: {
+      'my-open-router/deepseek/deepseek-v4.1-flash-1017': 20, // 旧界面写的原文键（先插入）
+      'my-open-router/deepseekdeepseekv41flash1017': 5, // 现写入口的归一化键
+    },
+  }
+  ok('⑬b 界面：同一渠道下优先读归一化写法那条键（真生效的那个数）',
+    clientHelpers.explicitConcAt(dupConc, 'my-open-router', 'deepseek/deepseek-v4.1-flash-1017') === 5,
+    String(clientHelpers.explicitConcAt(dupConc, 'my-open-router', 'deepseek/deepseek-v4.1-flash-1017')))
+  // 模型页签没有现成的分组条目，它得先按「哪个条目说的是这个模型」找现场，再走同一把
+  // 尺子。线上就有这种分歧：caa-modelscope 的生效上限是 5（跟随默认），表里却躺着旧写法
+  // 的 1；模型页签若自己查表就会显示 1，而看板显示空——用户眼里就是「输入框里有异常数字」。
+  const tabStatus = {
+    groups: [{
+      id: 'gm',
+      models: [{ provider: 'caa-modelscope', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', concurrencyExplicit: null, concurrency: 5, inflight: 0 }],
+    }],
+    modelConcurrency: { 'modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017': 1 },
+  }
+  const tabModel = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
+  ok('⑬b 界面：模型页签与看板读同一个数（扫到但没生效的旧写法不画进输入框）',
+    clientHelpers.concStateOf(
+      clientHelpers.concEntryOf(tabStatus, 'caa-modelscope', tabModel) ?? { provider: 'caa-modelscope', model: tabModel },
+      tabStatus,
+    ).explicit === null)
+  ok('⑬b 界面：模型页签按裸名写的目录项也能找到对应条目（裸名别名只认同一个裸渠道名）',
+    clientHelpers.concEntryOf(tabStatus, 'modelscope', tabModel)?.provider === 'caa-modelscope')
+  ok('⑬b 界面：别的渠道的同名模型不会命中这一条（严格身份优先）',
+    clientHelpers.concEntryOf(tabStatus, 'ofm-modelscope', tabModel) === null)
+  ok('⑬b 界面：切过来之后，只剩旧写法时仍然读得到（不做一刀切）',
+    clientHelpers.explicitConcAt(
+      { modelConcurrency: { 'my-open-router/deepseek/deepseek-v4.1-flash-1017': 20 } },
+      'my-open-router', 'deepseek/deepseek-v4.1-flash-1017',
+    ) === 20)
+  ok('⑬b 界面：旧 Host 上只有裸名写法可读时才放宽匹配（不是一片空白）',
+    clientHelpers.explicitConcAt(legacyConc, 'ofm-minimax', mm) === 20,
+    String(clientHelpers.explicitConcAt(legacyConc, 'ofm-minimax', mm)))
+
+  ok('⑬b 界面：分组条目写裸名时仍读到带前缀那条的上限（Host 那边同一把钥匙）',
+    clientHelpers.explicitConcAt(
+      { groups: [{ id: 'g', models: [{ provider: 'ofm-qoder', model: 'qfmodel', concurrencyExplicit: 7 }] }] },
+      'qoder', 'QFModel',
+    ) === 7)
+  ok('⑬b 界面：同名两条路由上限不同时，裸名查询不猜（宁可显示跟随默认）',
+    clientHelpers.explicitConcAt(
+      { groups: [{ id: 'g', models: [
+        { provider: 'caa-minimax', model: mm, concurrencyExplicit: 8 },
+        { provider: 'ofm-minimax', model: mm, concurrencyExplicit: 2 },
+      ] }] },
+      'minimax', mm,
+    ) === null)
+  ok('⑬b 界面：2.5 不当成 2 —— 非法值不提交（旧版 Math.floor 会静默取整）',
+    clientHelpers.validConc('2.5') === null && clientHelpers.validConc('25') === 25)
+  ok('⑬b 界面：空 / 0 表示「跟随默认」，1..999 之外一律拒绝',
+    clientHelpers.validConc('') === null && clientHelpers.validConc('0') === null
+    && clientHelpers.validConc('1') === 1 && clientHelpers.validConc('999') === 999
+    && clientHelpers.validConc('1000') === null && clientHelpers.validConc('-3') === null)
+  ok('⑬b 界面：输入框只收数字（粘贴 1a2b 得到 12，负号与小数点都不进草稿）',
+    clientHelpers.concDigits('1a2b') === '12' && clientHelpers.concDigits('-5') === '5'
+    && clientHelpers.concDigits('2.5') === '25')
+  ok('⑬b 界面：源码里没有「每敲一键就提交」的路径',
+    clientText.includes('function concDraftSet(') && clientText.includes('function commitConcurrency(')
+    && !clientText.includes('onChange: function (ev) { commitConcurrency(')
+    && !clientText.includes('onChange: function (ev) { commitGroupConcurrency('))
+  ok('⑬b 界面：并发输入框是 type=text + inputMode=numeric（不是带箭头的 number 框）',
+    (clientText.split("inputMode: 'numeric'").length - 1) >= 4)
+}
+
+// ── ⑬e 并发上限的写入口：同一个模型的历史写法必须一起清掉 ─────────────────────
+//
+// 旧版按「原文模型名」落键、新版按「归一化模型名」落键，线上那份表里同一个模型因此
+// 躺着两条（my-open-router 的 20 与 5）。只写新的那条不够：读端 routeKeyOf 最后一层
+// 会逐键归一化比对，于是「清除覆盖」删掉新键后，旧键立刻又被读回来——用户点了「跟随
+// 默认」，输入框跳回旧数字。这里连同「裸名别名」一起验：它是同名两条路由共读的那一份，
+// 清除时必须真删，否则「跟随默认」当场被别名读回。
+{
+  const concPath = join(dir, 'model-concurrency.json')
+  const concBefore = existsSync(concPath) ? JSON.parse(readFileSync(concPath, 'utf8')) : {}
+  await api('POST', '/groups', { id: 'gprune', name: 'GPrune', models: [
+    { provider: 'caa-pp', model: 'prune-m', priority: 1 },
+    { provider: 'ofm-pp', model: 'prune-m', priority: 2 },
+  ] })
+  writeFileSync(concPath, JSON.stringify({
+    ...concBefore,
+    'caa-pp/prune-m': 3, // 旧写法：原文模型名
+    'caa-pp/prunem': 3, // 新写法：归一化模型名
+    'pp/prunem': 9, // 用户手写的裸名别名（同名两条路由共读）
+  }), 'utf8')
+  let pruneHandler = null
+  {
+    const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+    c.get = baseGet
+    c.on = ctx.on
+    c.inject = (_n, cb) => cb({
+      webServer: { register(spec) { pruneHandler = spec.handler; return () => {} } },
+      effect() {}, interval() { return () => {} },
+    })
+    applyTwice(c, { dataDir: dir })
+  }
+  const pruneCall = async (body) => {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/api/model-failover/model-concurrency'
+    const res = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+    pruneHandler(req, res)
+    req.emit('data', Buffer.from(JSON.stringify(body)))
+    req.emit('end')
+    return { status: res.statusCode, body: JSON.parse((await waitBody(res)) || 'null') }
+  }
+  const concNow = () => JSON.parse(readFileSync(concPath, 'utf8'))
+  await pruneCall({ provider: 'caa-pp', model: 'prune-m', concurrency: 5 })
+  const afterSet = concNow()
+  ok('⑬e 写入时清掉同一路由上旧写法的键（否则清除后会被它读回来）',
+    afterSet['caa-pp/prunem'] === 5 && afterSet['caa-pp/prune-m'] === undefined,
+    JSON.stringify(afterSet))
+  ok('⑬e 写入**不**动裸名别名（那是另一条同名路由也在读的共同别名）',
+    afterSet['pp/prunem'] === 9, JSON.stringify(afterSet))
+  const cleared = await pruneCall({ provider: 'caa-pp', model: 'prune-m', concurrency: null })
+  const afterClear = concNow()
+  ok('⑬e 清除覆盖后表里真的没有这个模型的任何写法（含裸名别名）',
+    cleared.body?.ok === true && afterClear['caa-pp/prunem'] === undefined
+    && afterClear['caa-pp/prune-m'] === undefined && afterClear['pp/prunem'] === undefined,
+    JSON.stringify({ status: cleared.status, body: cleared.body, file: afterClear }))
+  ok('⑬e 清除后的回执写的是「没配」（concurrency 为 null），不是旧数字',
+    cleared.body?.concurrency === null, JSON.stringify(cleared.body))
+  writeFileSync(concPath, JSON.stringify(concBefore), 'utf8')
+  await api('DELETE', '/groups/gprune')
+}
+
+// ── ⑬f 读端：同一个模型的「另一种写法」怎么算，以及哪些旧键**不**该复活 ────────
+//
+// 线上这份表里同一个模型常躺着两条键：旧版按原文模型名落的（`ofm-loomy/deepseek-v4.1-flash-1017`）
+// 与新版按归一化模型名落的（`ofm-loomy/deepseekv41flash1017`）。读端必须与写端同一把钥匙，
+// 否则「输入 5、回头跳回 20」（用户 m00188 的原话）。
+//
+// 但「同一把钥匙」不等于「无限制地认旧写法」。试过把逐键归一化比对那一层放开给带前缀的
+// 调用方，真实数据模拟下来是三条早已失效的旧键当场复活成真上限（caa-modelscope 从跟随默认
+// 5 变成 1、ofm-loomy 变 3、caa-qodercn 变 1）——升级时悄悄改用户配置，比读不到更糟。
+// 所以这里钉住的是**最终语义**：带前缀的查询只认路由身份 + 归一化模型名，旧写法由写入口
+// 的 prune 在一次编辑后清掉；裸渠道名的查询仍然认得自己的旧写法（那是用户当年真配过的）。
+{
+  const concPath = join(dir, 'model-concurrency.json')
+  const concBefore = existsSync(concPath) ? JSON.parse(readFileSync(concPath, 'utf8')) : {}
+  const scanStatusOf = async () => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = '/api/model-failover/status'
+    const res = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+    scanHandler(req, res)
+    req.emit('end')
+    return JSON.parse((await waitBody(res)) || 'null')
+  }
+  const scanRowsOf = async () => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = '/api/model-failover/metrics'
+    const res = { statusCode: 0, body: '', setHeader() {}, end(s) { this.body = s } }
+    scanHandler(req, res)
+    req.emit('end')
+    return JSON.parse((await waitBody(res)) || 'null')
+  }
+  let scanHandler = null
+  // 表在挂载时读进内存：换一份表就得重挂，否则验的是上一份。
+  const remount = () => {
+    const c = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx)
+    c.get = baseGet
+    c.on = ctx.on
+    c.inject = (_n, cb) => cb({
+      webServer: { register(spec) { scanHandler = spec.handler; return () => {} } },
+      effect() {}, interval() { return () => {} },
+    })
+    applyTwice(c, { dataDir: dir })
+  }
+
+  await api('POST', '/groups', { id: 'gscan', name: 'GScan', models: [
+    { provider: 'ofm-loomy', model: 'deepseek-v4.1-flash-1017', priority: 1 },
+    { provider: 'ct-loomy', model: 'deepseek-v4.1-flash-1017', priority: 2 },
+    { provider: 'loomy', model: 'deepseek-v4.1-flash-1017', priority: 3 },
+  ] })
+  writeFileSync(concPath, JSON.stringify({
+    ...concBefore,
+    'ofm-loomy/deepseek-v4.1-flash-1017': 3, // 旧写法：原文模型名
+  }), 'utf8')
+  remount()
+  const oldStatus = await scanStatusOf()
+  const oldList = (oldStatus?.groups ?? []).flatMap(g => (g.models ?? []))
+  const oldTarget = oldList.find(m => m.provider === 'ofm-loomy' && m.model === 'deepseek-v4.1-flash-1017')
+  const oldOther = oldList.find(m => m.provider === 'ct-loomy' && m.model === 'deepseek-v4.1-flash-1017')
+  ok('⑬f 带前缀的查询不再认「原文模型名」的旧键（不用升级时的隐形改配置换一个好看的读数）',
+    oldTarget !== undefined && oldTarget.concurrencyExplicit === null
+    && oldTarget.concurrency === null,
+    JSON.stringify({ entry: oldTarget && { c: oldTarget.concurrency, ce: oldTarget.concurrencyExplicit } }))
+  ok('⑬f 同名另一条路由也不会去读它（严格路由身份，不跨渠道串值）',
+    oldOther !== undefined && oldOther.concurrencyExplicit === null,
+    JSON.stringify({ entry: oldOther && { c: oldOther.concurrency, ce: oldOther.concurrencyExplicit } }))
+  const oldRows = (await scanRowsOf())?.rows ?? []
+  const oldRow = oldRows.find(r => r.provider === 'ofm-loomy' && r.model === 'deepseek-v4.1-flash-1017')
+  ok('⑬f 看板同一行也走同一把钥匙（输入框回显与生效值同源，不会各说各话）',
+    oldRow !== undefined && oldRow.concurrencyExplicit === null
+    && oldRow.concurrency === null,
+    JSON.stringify({ row: oldRow && { c: oldRow.concurrency, ce: oldRow.concurrencyExplicit } }))
+
+  // 归一化写法的键（新 Host 的写入口就落这种）必须读到——这是「输入 5 就回显 5」那一半。
+  writeFileSync(concPath, JSON.stringify({
+    ...concBefore,
+    'ofm-loomy/deepseekv41flash1017': 6,
+  }), 'utf8')
+  remount()
+  const normTarget = ((await scanStatusOf())?.groups ?? []).flatMap(g => (g.models ?? []))
+    .find(m => m.provider === 'ofm-loomy' && m.model === 'deepseek-v4.1-flash-1017')
+  ok('⑬f 归一化模型名的键读到（写端落哪把钥匙，读端就认哪把）',
+    normTarget?.concurrencyExplicit === 6 && normTarget?.concurrency === 6,
+    JSON.stringify({ entry: normTarget && { c: normTarget.concurrency, ce: normTarget.concurrencyExplicit } }))
+
+  // 裸渠道名 + 原文模型名（用户当年按配置里那个裸渠道名配的）仍然生效。这条不能丢：
+  // 线上裸名分组（my-open-router、dsh-opencode-go…）全是这种写法，一律不认等于把用户
+  // 配过的上限全清成默认。
+  writeFileSync(concPath, JSON.stringify({
+    ...concBefore,
+    'loomy/deepseek-v4.1-flash-1017': 4,
+  }), 'utf8')
+  remount()
+  const bareList = ((await scanStatusOf())?.groups ?? []).flatMap(g => (g.models ?? []))
+  const bareTarget = bareList.find(m => m.provider === 'loomy' && m.model === 'deepseek-v4.1-flash-1017')
+  const prefixedSame = bareList.find(m => m.provider === 'ofm-loomy' && m.model === 'deepseek-v4.1-flash-1017')
+  ok('⑬f 裸渠道名 + 原文模型名的旧键对**裸名**的那条路由仍然生效（用户当年就是这么配的）',
+    bareTarget?.concurrencyExplicit === 4 && bareTarget?.concurrency === 4,
+    JSON.stringify({ entry: bareTarget && { c: bareTarget.concurrency, ce: bareTarget.concurrencyExplicit } }))
+  ok('⑬f 而带前缀的那条不去借用它（loomy 与 ofm-loomy 是两条路由，不互相顶替）',
+    prefixedSame?.concurrencyExplicit === null,
+    JSON.stringify({ entry: prefixedSame && { c: prefixedSame.concurrency, ce: prefixedSame.concurrencyExplicit } }))
+
+  // 跨渠道撞名：deepseek-account 与 caa-minimax 的模型名归一化后可能一样
+  // （DeepSeek-Flash ↔ deepseek-flash），但它们是两个渠道、两批账号。裸名别名的放宽
+  // 只该在**同一个裸渠道名**之间生效，否则别人设的上限会悄悄套到这条路由头上。
+  await api('POST', '/groups', { id: 'gcross', name: 'GCross', models: [
+    { provider: 'caa-minimax', model: 'DeepSeek-Flash', priority: 1 },
+    { provider: 'deepseek-account', model: 'deepseek-flash', priority: 2 },
+  ] })
+  writeFileSync(concPath, JSON.stringify({
+    ...concBefore,
+    'deepseek-account/deepseek-flash': 50,
+  }), 'utf8')
+  remount()
+  const crossList = ((await scanStatusOf())?.groups ?? []).flatMap(g => (g.models ?? []))
+  const crossMinimax = crossList.find(m => m.provider === 'caa-minimax' && m.model === 'DeepSeek-Flash')
+  const crossAccount = crossList.find(m => m.provider === 'deepseek-account' && m.model === 'deepseek-flash')
+  ok('⑬f 别的渠道的同名模型不会把上限借过来（裸名别名只认同一个裸渠道名）',
+    crossMinimax?.concurrencyExplicit === null && crossAccount?.concurrencyExplicit === 50,
+    JSON.stringify({ minimax: crossMinimax?.concurrencyExplicit, account: crossAccount?.concurrencyExplicit }))
+  writeFileSync(concPath, JSON.stringify(concBefore), 'utf8')
+  await api('DELETE', '/groups/gcross')
+  await api('DELETE', '/groups/gscan')
 }
 
 // ── ㊾ 临时失败：渠道插件说「账号均在限流中，将于 X 解禁」时按临时失败处理 ──────────
@@ -5537,6 +5905,131 @@ ok('选 本段临时分组已清掉',
     && clientText.includes('function openDashboard() {\n        setOpen(true)\n        setQuery(\'\')\n        setProviderQuery(\'\')')
     && clientText.includes('function closeOverlay() {\n        setOpen(false)\n        setQuery(\'\')\n        setProviderQuery(\'\')')
     && clientText.includes('function openModelPicker() {\n        setOpen(true)\n        setQuery(\'\')\n        setProviderQuery(\'\')'))
+}
+
+// ── egress 账本不变量故障（egress_invariant_fault）─────────────────────────
+//
+// bili 的 500：账本里的一行在这一轮出站视图里整个元素不见了，且不属于它允许的六种
+// 消失原因。它拒的是这一份**会话视图**而不是模型——模型、账号、上游都没坏。所以处置
+// 只有一件：换模型。绝不把它标成错误模型（不写当日失败、不记临时失败），也不让内层
+// 按原样重试（同一份字节只会再撞同一本账本）。
+{
+  const eigGroup = async (models) => (await api('POST', '/groups', {
+    name: 'zz-egress-invariant-' + Math.random().toString(36).slice(2, 8),
+    models,
+  })).body.group.id
+  const eigStatus = async () => (await api('GET', '/status')).body
+  const addEigAgent = (id, model) => {
+    const a = makeAgent(id, {}, model)
+    agents.push(a)
+    // 真实时序：request-error 运行在失败步骤收尾阶段，驱动器仍在跑（status=running）。
+    a.status = 'running'
+    return a
+  }
+
+  // ---- (一) 机器码被改写成 SERVER，只有报文里的 type 能认出 ----
+  const eigG = await eigGroup([
+    { provider: 'p', model: 'ei-a', priority: 1 },
+    { provider: 'p', model: 'ei-b', priority: 2 },
+  ])
+  const eigAgent = addEigAgent('egress-inv-1', 'ei-a')
+  await api('POST', '/session-group', { sessionId: 'egress-inv-1', groupId: eigG, mode: 'route' })
+  let eigInnerCalled = false
+  const eigAction = await errHandler(
+    {
+      agent: eigAgent, turn: 201, step: 1, provider: 'p',
+      failure: {
+        code: 'SERVER',
+        message: '500: {"message":"ledger row rid 6 (msgid e002d60f-8eef-4106-a85b-074d5573a3a6) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)","type":"egress_invariant_fault"}',
+      },
+    },
+    () => { eigInnerCalled = true; return Promise.resolve({ kind: 'retry' }) },
+  )
+  ok('egress 不变量故障：只换模型（切到组内下一个）',
+    switchOf('egress-inv-1') === 'ei-b', `→ ${switchOf('egress-inv-1')}`)
+  ok('egress 不变量故障：不写当日失败（模型没坏，不该被标成错误模型）',
+    !(await eigStatus()).failed.some(f => f.model === 'ei-a'))
+  ok('egress 不变量故障：不记临时失败（只换模型，不打任何冷却）',
+    !(await eigStatus()).temporaryFailures.some(t => t.model === 'ei-a'))
+  ok('egress 不变量故障：不让内层按原样重试（同一份字节只会再撞同一本账本）',
+    eigInnerCalled === false && eigAction === undefined,
+    `innerCalled=${eigInnerCalled} action=${JSON.stringify(eigAction)}`)
+  ok('egress 不变量故障：处置记进 failureLog（switched）',
+    (await eigStatus()).failureLog.some(f => f.model === 'ei-a' && f.outcome === 'switched'))
+
+  // ---- (二) 机器码直接给 EGRESS_INVARIANT_FAULT 也认 ----
+  const eig2G = await eigGroup([
+    { provider: 'p', model: 'ej-a', priority: 1 },
+    { provider: 'p', model: 'ej-b', priority: 2 },
+  ])
+  const eig2Agent = addEigAgent('egress-inv-2', 'ej-a')
+  await api('POST', '/session-group', { sessionId: 'egress-inv-2', groupId: eig2G, mode: 'route' })
+  await errHandler(
+    { agent: eig2Agent, turn: 202, step: 1, provider: 'p', failure: { code: 'EGRESS_INVARIANT_FAULT', message: 'bili egress invariant' } },
+    () => Promise.resolve(undefined),
+  )
+  ok('egress 不变量故障：机器码命中时同样只换模型、不标失败',
+    switchOf('egress-inv-2') === 'ej-b'
+    && !(await eigStatus()).failed.some(f => f.model === 'ej-a'),
+    `→ ${switchOf('egress-inv-2')}`)
+
+  // ---- (三) 对照：同样的 500、不带这个 type，仍按真失败写当日失败 ----
+  const eig3G = await eigGroup([
+    { provider: 'p', model: 'ek-a', priority: 1 },
+    { provider: 'p', model: 'ek-b', priority: 2 },
+  ])
+  const eig3Agent = addEigAgent('egress-inv-3', 'ek-a')
+  await api('POST', '/session-group', { sessionId: 'egress-inv-3', groupId: eig3G, mode: 'route' })
+  await errHandler(
+    { agent: eig3Agent, turn: 203, step: 1, provider: 'p', failure: { code: 'SERVER', message: '500: {"message":"上游内部错误","type":"server_error"}' } },
+    () => Promise.resolve(undefined),
+  )
+  ok('对照：普通 500 仍写当日失败（豁免只给 egress_invariant_fault，不是普遍放宽）',
+    (await eigStatus()).failed.some(f => f.model === 'ek-a'))
+
+  // ---- (四) 子代理会话：沿 parentSession 继承分组，同样只换模型、不标失败 ----
+  // 子代理不能经 sessionController.selectModel（宿主对 origin==='subagent' 硬拒绝），
+  // 换模型只能走 agent.model.select()；分组绑定沿父会话继承。这条新路径与真失败共用
+  // routeAfterModelFailure，所以子代理必须与普通会话表现一致。
+  const subParentId = 'egress-inv-parent'
+  const subG = await eigGroup([
+    { provider: 'p', model: 'es-a', priority: 1 },
+    { provider: 'p', model: 'es-b', priority: 2 },
+  ])
+  await api('POST', '/session-group', { sessionId: subParentId, groupId: subG, mode: 'route' })
+  const subAgent = makeAgent('egress-inv-sub', { origin: 'subagent', parentSession: subParentId }, 'es-a')
+  agents.push(subAgent)
+  subAgent.status = 'running'
+  const subInfo = await sessionInfo('egress-inv-sub')
+  ok('子代理：这条会话确实沿父会话继承分组（不是自己的绑定）',
+    subInfo.effectiveBinding?.groupId === subG && subInfo.effectiveBinding?.inherited === true,
+    JSON.stringify(subInfo.effectiveBinding))
+  let subInnerCalled = false
+  const subAction = await errHandler(
+    {
+      agent: subAgent, turn: 204, step: 1, provider: 'p',
+      failure: {
+        code: 'SERVER',
+        message: '500: {"message":"ledger row rid 6 (msgid e002d60f-8eef-4106-a85b-074d5573a3a6) disappeared from the view with its whole element","type":"egress_invariant_fault"}',
+      },
+    },
+    () => { subInnerCalled = true; return Promise.resolve({ kind: 'retry' }) },
+  )
+  ok('子代理：egress 不变量故障同样只换模型（切到继承分组里的下一个）',
+    switchOf('egress-inv-sub') === 'es-b', `→ ${switchOf('egress-inv-sub')}`)
+  ok('子代理：egress 不变量故障不写当日失败、不记临时失败',
+    !(await eigStatus()).failed.some(f => f.model === 'es-a')
+    && !(await eigStatus()).temporaryFailures.some(t => t.model === 'es-a'))
+  ok('子代理：内层重试同样被短路（不拿同一份字节再撞账本）',
+    subInnerCalled === false && subAction === undefined,
+    `innerCalled=${subInnerCalled} action=${JSON.stringify(subAction)}`)
+  ok('子代理：换模型走的是 agent.model.select()（durable model/selection）',
+    appended.some(a => a.id === 'egress-inv-sub' && a.type === 'model/selection'))
+  subAgent.status = 'idle'
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: subAgent, status: 'idle' })
+  await Promise.resolve()
+  ok('子代理：切换后照常排队续跑（本轮收尾后由下一轮用新模型继续）',
+    followups.some(f => f.id === 'egress-inv-sub'))
 }
 
 const failed = checks.filter(c => !c.pass).length
