@@ -5530,7 +5530,7 @@ window.__ModuleLoader__.load({
       var synced = React.useRef('')
       // 生效值变了（别处保存过、重启后换了值）就同步回显；用户正在输入时不被轮询打断。
       React.useEffect(function () {
-        var key = [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib].join('|')
+        var key = [eff.sharedStore, eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib].join('|')
         if (key === synced.current) return
         synced.current = key
         setDraft({
@@ -5543,7 +5543,7 @@ window.__ModuleLoader__.load({
           healthMs: String(eff.healthMs == null ? '' : eff.healthMs),
           pageCacheKib: String(eff.pageCacheKib == null ? '' : eff.pageCacheKib),
         })
-      }, [eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib])
+      }, [eff.sharedStore, eff.lanes, eff.basePort, eff.lanePort, eff.routerPort, eff.homeMaxBytes, eff.stateDir, eff.healthMs, eff.pageCacheKib])
 
       function send(patch, note) {
         setMsg('')
@@ -5596,18 +5596,18 @@ window.__ModuleLoader__.load({
             ? '路由在 :' + eff.routerPort + ' 接管 bili 的附着入口（模型调用与工具/控制面一起分流），'
               + lanes.length + ' 个实例在跑；分流 ' + spreadText + '；粘住 ' + (router.sticky || 0) + ' 个会话'
               + '；留在默认实例 ' + (router.modelHome || 0) + ' 次'
-              + (router.keptIndexed > 0 ? '（其中 ' + router.keptIndexed + ' 次是老会话，状态就在默认实例上，不搬）' : '')
+              + (router.keptIndexed > 0 ? '（其中 ' + router.keptIndexed + ' 次是共享库里已有的老会话，留在默认实例、不搬）' : '')
               + (router.keptBig > 0 ? '（' + router.keptBig + ' 次体积超过首见上限）' : '')
-              + (router.keptNoIndex > 0 ? '（' + router.keptNoIndex + ' 次因归属扫描没读全而不敢新分配）' : '')
-              + (router.adoptedOwner > 0 ? '；按索引认领回原实例 ' + router.adoptedOwner + ' 次' : '')
-              + (router.degradedHome > 0 ? '；归属实例暂时不可用、临时交给默认实例 ' + router.degradedHome + ' 次（粘性没动）' : '')
+              + (router.keptNoIndex > 0 ? '（' + router.keptNoIndex + ' 次因共享库会话索引没读全而不敢新分配）' : '')
+              + (router.adoptedOwner > 0 ? '；按共享索引把已有会话留在默认实例 ' + router.adoptedOwner + ' 次' : '')
+              + (router.degradedHome > 0 ? '；归属实例暂时不可用、仍先试归属实例 ' + router.degradedHome + ' 次（失败即 503，粘性没动）' : '')
               + (router.forkRouted + router.forkHome > 0
                 ? '；子代理采纳 ' + router.forkRouted + ' 次跟父会话走、' + router.forkHome + ' 次落默认实例'
                 : '')
               + (router.controlLane > 0 ? '；工具/控制面跟会话走 ' + router.controlLane + ' 次' : '')
               + (router.fallbackHome > 0 ? '；lane 拒连回退 ' + router.fallbackHome + ' 次' : '')
               + (router.errors > 0 ? '；出错 ' + router.errors + ' 次' : '')
-              + (router.indexComplete === false ? '。注意：至少一台实例的会话索引读不到，此刻新会话一律留在默认实例' : '')
+              + (router.indexComplete === false ? '。注意：共享库的会话索引读不到，此刻新会话一律留在默认实例' : '')
               + '。'
             : '未接管：' + (pool.reason || pool.routerError || pool.startError || '启动中')
               + '（流量留在 bili 自己的单实例，功能不受影响）'))
@@ -5626,9 +5626,24 @@ window.__ModuleLoader__.load({
             'bili 的压缩是单进程单线程的：库大了就会在它自己的事件循环里 slow-ingest，'
             + '宿主侧表现为「发消息卡很久」和 watcher 注册 2 秒超时。开启后本插件在自己的端口上起一个会话感知路由，'
             + '用 BILLION_CONTEXT_ATTACH 让 bili 附着到它，于是模型调用与工具/控制面一起按会话分流到多个实例，'
-            + '每个实例独立数据库，互不写同一个 index.db；不抢 bili 自己的端口。'
-            + '代价：每个实例约 150–200MB 内存；新库对老会话没有前缀缓存，那一轮会整段重发一次。'
+            + '按会话粘性保证同一会话只有一个写者。'
+            + (eff.sharedStore !== false
+              ? '当前是共享单库模式（推荐）：所有实例共用 bili 自己的 sessions.dir（同一本地 index.db，SQLite WAL，bili 官方支持的同机多实例形态），关闭多实例后会话仍在默认实例的库里，不会“消失”。'
+              : '当前是独立多库模式：每个 lane 用自己的 BILI_SESSIONS_DIR（<状态目录>/lane-N/sessions/index.db），关闭多实例后这些会话不会出现在默认实例的库里，也不会自动合并。')
+            + '代价：每个实例约 150–200MB 内存；共享库下多个进程会争 SQLite 写锁；独立多库只隔离写锁，不隔离会话可见性。'
             + '没装 bili 时本项自动不启用，不影响本插件其它功能。'),
+          e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px', flexWrap: 'wrap' } },
+            e('button', {
+              style: Object.assign({}, S.toggle, eff.sharedStore !== false ? S.toggleOn : {}),
+              'aria-pressed': eff.sharedStore !== false, 'aria-label': 'bili 多实例共用单数据库',
+              onClick: function () {
+                var next = !(eff.sharedStore !== false)
+                send({ sharedStore: next }, next ? '已改用共享单库，正在重建' : '已改用独立多库，正在重建')
+              },
+            }, e('span', { style: Object.assign({}, S.toggleKnob, eff.sharedStore !== false ? S.toggleKnobOn : {}) })),
+            e('span', { style: { fontSize: '11px', opacity: .75 } }, '共享数据库（单 DB 多实例）'),
+            e('span', { style: { fontSize: '11px', opacity: .5 } },
+              eff.sharedStore !== false ? '所有实例共用一个 index.db' : '每个实例一个 index.db（旧会话不合并）')),
           e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', flexWrap: 'wrap' } },
             e('span', { style: { fontSize: '11px', opacity: .6 } }, '实例数'),
             e('input', numInput('lanes', 'lanes', { style: Object.assign({}, S.prio, { width: '46px' }), type: 'number', min: 1, max: 16, 'aria-label': 'bili 实例数', title: '1..16；每个实例约 150–200MB 内存' })),
@@ -5650,7 +5665,7 @@ window.__ModuleLoader__.load({
               style: Object.assign({}, S.prio, { flex: 1, minWidth: '180px' }),
               value: draft.stateDir,
               'aria-label': 'bili 实例状态目录',
-              title: '每个实例一个子目录（lane-N），池清单与粘性表也在里面',
+              title: '池自己的元数据根：lane 日志子目录（lane-N）、池清单与粘性表。会话数据库由 bili 自己的 sessions.dir 决定，不在这里',
               onChange: function (ev) {
                 var next = Object.assign({}, draft); next.stateDir = ev.currentTarget.value; setDraft(next)
               },
@@ -5663,7 +5678,7 @@ window.__ModuleLoader__.load({
               title: '清掉这里所有覆盖，改回 cordis.yml 的 biliPool* 出厂值',
               onClick: function () {
                 send({
-                  enabled: null, lanes: null, basePort: null, lanePort: null, routerPort: null,
+                  enabled: null, sharedStore: null, lanes: null, basePort: null, lanePort: null, routerPort: null,
                   homeMaxBytes: null, healthMs: null, stateDir: null, pageCacheKib: null,
                 }, '已改为跟随 cordis.yml')
               },
@@ -5685,7 +5700,7 @@ window.__ModuleLoader__.load({
           eff.enabled && live && (router.stickyMap || []).length > 0 && e('div', { style: { marginTop: '6px' } },
             e('div', { style: { fontSize: '11px', opacity: .6 } }, '已分流的会话（点端口看那台的 bili 面板）'),
             (router.stickyMap || []).slice(0, 12).map(function (row) {
-              // 显示会话名；索引里还没有名字的（刚分流、归属扫描没读到）退回短 id，
+              // 显示会话名；索引里还没有名字的（刚分流、共享索引没读到）退回短 id，
               // 完整 id 留在悬停提示里，需要复制时照样拿得到。
               var name = row.title || row.id
               return e('div', { key: row.id, style: { fontSize: '11px', display: 'flex', gap: '6px', alignItems: 'center', marginTop: '2px' } },

@@ -6,6 +6,10 @@ One install brings two pieces: it depends on [dsh-llm-error-retry](https://githu
 
 The dialog's **Free channels** tab also gathers the six plugins that add free models, so one click puts dozens of models you can run without paying into the model list.
 
+**Free models.** The Free channels tab installs six channel plugins in one click and adds free-quota models from 23 platforms to the model list — among them Huawei Cloud CodeArts, Tencent CodeBuddy, Alibaba Qoder (Tongyi Lingma), ByteDance TRAE, MiniMax Code, Zhipu ZCode, Gemini Code Assist, Cline, ModelScope and LobsterAI. Many of these platforms come with generous free credits or daily quotas.
+
+**Routing puts several free platforms in one group.** When one runs out of credits or a request fails, the next usable model in the group takes over and continues the same turn, so the session is never interrupted. The same failover can be shared with other programs on your LAN through an OpenAI-compatible endpoint, with switching still done silently on the server.
+
 ## The dialog
 
 ![Models tab](preview-model-selection.png)
@@ -38,7 +42,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 This also installs `dsh-llm-error-retry` (a pinned dependency). Restart DSH afterwards and the model seat becomes the dialog; turn the dialog off in **Settings → Model Failover** to get the compact dropdown back.
 
-Requires DSH `>=0.2.1-0 <0.3.0` (pre-releases such as rc/alpha included).
+Requires DSH `>=0.2.1-0 <4.0.0` (every release and pre-release from 0.2.1 up to, but not including, 4.0.0; rc/alpha included).
 
 ## What it solves
 

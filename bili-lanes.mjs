@@ -1,15 +1,21 @@
 /**
- * bili lane lifecycle: spawn, probe, stop, and describe N independent bili
- * proxy instances.
+ * bili lane lifecycle: spawn, probe, stop, and describe N bili proxy instances.
  *
- * ## Why lanes must not share a sessions directory
+ * ## Store topologies
  *
- * bili accepts `BILI_SESSIONS_DIR` (or `sessions.dir`) as its state root and
- * always names the database `index.db` inside it. Two processes pointed at the
- * same directory do not refuse to start: the second one logs a warning ("both
- * processes will write the same sessions directory", #394) and both keep writing.
- * Compression state is per session and per database, so a shared directory means
- * two writers corrupting one index. Every lane therefore gets its own directory.
+ * `sharedStore: true` (the default) gives every instance bili's own
+ * `sessions.dir` — one local-disk `index.db` (SQLite WAL, #5046/#5082/#5091).
+ * Turning the pool off then never strands conversations in a lane-only store.
+ * What remains hazardous is two instances writing the SAME session at once
+ * (split-brain contest, #3923), so the router keeps one live writer per
+ * conversation via sticky routing. Shared RWX/NFS storage is NOT supported.
+ *
+ * `sharedStore: false` restores the legacy topology: each lane gets its own
+ * `BILI_SESSIONS_DIR` (`<stateDir>/lane-N/sessions`), the default instance keeps
+ * `sessions.dir`. This isolates SQLite write queues at the cost of making a
+ * lane's conversations invisible to the default instance once the pool stops;
+ * the router scans every lane's index and tracks cross-instance splits. Use it
+ * only deliberately, when one shared `index.db` is the bottleneck.
  *
  * ## Why instances are probed instead of trusted
  *
@@ -23,7 +29,7 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -37,6 +43,114 @@ const TUNE_MODULE = fileURLToPath(new URL('./bili-sqlite-tune.mjs', import.meta.
 
 /** Environment variable `bili-sqlite-tune.mjs` reads the requested cache size from. */
 const TUNE_ENV_KEY = 'OFM_BILI_PAGE_CACHE_KIB'
+
+/**
+ * Bili's own state root, where every running proxy writes an instance record.
+ *
+ * The record is the only reliable way to learn the **actual** proxy pid: bili's
+ * `start` command is a launcher that spawns the long-lived proxy and exits, so the
+ * pid returned by `spawn()` belongs to the launcher, not to the process holding
+ * the lane port. Recording the launcher is what left orphan lanes behind after a
+ * host restart.
+ *
+ * @returns {string} Absolute path of `<state>/billion-context`.
+ */
+function biliStateRoot() {
+  const stateHome = process.env['XDG_STATE_HOME'] || join(homedir(), '.local', 'state')
+  return join(stateHome, 'billion-context')
+}
+
+/**
+ * Path of bili's configuration file, matching bili's own resolution order.
+ * @returns {string} Absolute config path.
+ */
+function biliConfigFile() {
+  return process.env['BILI_CONFIG_FILE'] || join(homedir(), '.config', 'billion-context', 'billion-context.json')
+}
+
+/**
+ * Session store every instance must share: `sessions.dir`, else bili's default.
+ * @returns {string} Absolute sessions directory.
+ */
+function sharedSessionsDir() {
+  try {
+    const parsed = JSON.parse(readFileSync(biliConfigFile(), 'utf8'))
+    const configured = parsed?.sessions?.dir
+    if (typeof configured === 'string' && configured.trim() !== '') return resolve(configured.trim())
+  } catch {
+    /* 没有配置文件就走 bili 的默认根 */
+  }
+  const dataHome = process.env['XDG_DATA_HOME'] || join(homedir(), '.local', 'share')
+  return resolve(join(dataHome, 'billion-context', 'sessions'))
+}
+
+/**
+ * Compare two filesystem paths the way this platform does.
+ * @param {string} left First path.
+ * @param {string} right Second path.
+ * @returns {boolean} True when they name the same directory.
+ */
+function samePath(left, right) {
+  const a = resolve(left)
+  const b = resolve(right)
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/**
+ * Read every live bili instance record.
+ * @returns {Array<{port: number, pid: number, sessionsDir: string, origin: string}>} Records.
+ */
+function readBiliInstances() {
+  const dir = join(biliStateRoot(), 'instances')
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return []
+  }
+  const out = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    try {
+      const entry = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+      if (!Number.isInteger(entry?.port) || !Number.isInteger(entry?.pid) || entry.pid <= 0) continue
+      out.push({
+        port: entry.port,
+        pid: entry.pid,
+        sessionsDir: typeof entry.sessionsDir === 'string' ? entry.sessionsDir : '',
+        origin: typeof entry.origin === 'string' ? entry.origin : '',
+      })
+    } catch {
+      /* 损坏的记录跳过 */
+    }
+  }
+  return out
+}
+
+/**
+ * Live bili instance answering on a port.
+ * @param {number} port Lane port.
+ * @returns {{port: number, pid: number, sessionsDir: string, origin: string}|null} Instance, or null.
+ */
+function instanceOnPort(port) {
+  for (const entry of readBiliInstances()) {
+    if (entry.port !== port) continue
+    if (!entry.origin.endsWith(`:${port}`)) continue
+    if (!isAlive(entry.pid)) continue
+    return entry
+  }
+  return null
+}
+
+/**
+ * Resolve the process that actually owns a lane port.
+ * @param {number} port Lane port.
+ * @param {number} fallback Launcher pid.
+ * @returns {number} Proxy pid when known, else the launcher pid.
+ */
+function actualPid(port, fallback) {
+  return instanceOnPort(port)?.pid ?? fallback
+}
 
 /**
  * How hard `ensureHome` tries to reach the default instance before spawning one.
@@ -294,17 +408,21 @@ export async function isProcessBusy(pid, intervalMs = 1500) {
  * Create a lane supervisor bound to one state root.
  *
  * @param {object} options Supervisor options.
- * @param {string} [options.stateDir] State root (lanes, pool.json, sticky file).
+ * @param {string} [options.stateDir] Pool state root (lane logs, pool.json, sticky file).
  * @param {string} options.biliScript Absolute path to bili's `dist/index.js`.
  * @param {string} [options.nodeBin] Node executable (defaults to the current one).
  * @param {number} [options.startTimeoutMs] How long a spawn may take to answer.
  * @param {number} [options.pageCacheKib] SQLite page cache for each instance's
  *   `index.db`, in KiB. 0 (the default) leaves SQLite's own 2 MB default alone.
+ * @param {boolean} [options.sharedStore] True (default) to give every instance
+ *   one `index.db` from bili's config; false to give each lane its own
+ *   `BILI_SESSIONS_DIR`.
  * @param {(line: string) => void} [options.log] Diagnostic sink.
  * @returns {object} Supervisor handle.
  */
 export function createLaneSupervisor(options) {
   const stateDir = resolve(options.stateDir || DEFAULT_STATE_DIR)
+  const sharedStore = options.sharedStore !== false
   const nodeBin = options.nodeBin || process.execPath
   const pageCacheKib = Number.isInteger(options.pageCacheKib) && options.pageCacheKib > 0
     ? options.pageCacheKib
@@ -319,6 +437,29 @@ export function createLaneSupervisor(options) {
    * @returns {Record<string, string>} Variables to merge into the child environment.
    */
   const tuneEnv = () => (pageCacheKib > 0 ? { [TUNE_ENV_KEY]: String(pageCacheKib) } : {})
+  /**
+   * Environment where `BILI_SESSIONS_DIR` is dropped, so bili resolves its own
+   * configured `sessions.dir` — the store where the user's conversations live.
+   * @returns {Record<string, string>} Child environment.
+   */
+  const sharedEnv = () => {
+    const env = { ...process.env, ...tuneEnv() }
+    delete env.BILI_SESSIONS_DIR
+    return env
+  }
+  /** Directory holding one lane's private sessions database (multi-DB mode). */
+  const laneSessionsDir = (name) => join(laneDir(name), 'sessions')
+  /**
+   * Environment for one lane: shared config store in shared mode, its own
+   * `BILI_SESSIONS_DIR` in isolated mode.
+   * @param {string} name Lane name.
+   * @returns {Record<string, string>} Child environment.
+   */
+  const laneEnv = (name) => {
+    const env = sharedEnv()
+    if (!sharedStore) env.BILI_SESSIONS_DIR = laneSessionsDir(name)
+    return env
+  }
   // bili 冷启动不便宜：真机实测 5 个实例并行时，有的要 40–60s 才回 /status（它要迁移/打开
   // 自己的库）。超时太短会把"慢但活着"的实例记成 failed，虽然池启动后会重新探测，
   // 但清单里写 failed 会让人误判。90s 覆盖实测的最慢一次。
@@ -369,8 +510,44 @@ export function createLaneSupervisor(options) {
    */
   const startLane = async (lane) => {
     const dir = laneDir(lane.name)
-    const sessions = join(dir, 'sessions')
-    mkdirSync(sessions, { recursive: true })
+    mkdirSync(dir, { recursive: true })
+    if (!sharedStore) mkdirSync(laneSessionsDir(lane.name), { recursive: true })
+    const sharedDir = sharedStore ? sharedSessionsDir() : laneSessionsDir(lane.name)
+    const occupant = instanceOnPort(lane.port)
+    if (occupant !== null) {
+      const usesShared = sharedStore
+        ? occupant.sessionsDir === '' || samePath(occupant.sessionsDir, sharedDir)
+        : occupant.sessionsDir !== '' && samePath(occupant.sessionsDir, sharedDir)
+      if (usesShared) {
+        const probe = await probePatiently(lane.port)
+        if (!probe.ok) {
+          // 共享库实例占着端口却没答：它在忙或正在启动。**不能再 spawn 第二个**去抢同一个库，
+          // 记成启动中交给守护巡检继续探；真楔死了巡检会按既有规则杀掉重起。
+          return {
+            ok: true,
+            starting: true,
+            pid: occupant.pid,
+            probe,
+            error: `port ${lane.port} is held by pid ${occupant.pid} but did not answer`,
+          }
+        }
+        log(`${lane.name}: 沿用同库实例 pid ${occupant.pid} (port ${lane.port}，库 ${sharedDir})`)
+        return { ok: true, pid: occupant.pid, probe, adopted: true }
+      }
+      log(`${lane.name}: 端口 ${lane.port} 被 pid ${occupant.pid} 占用，其库 ${occupant.sessionsDir || '(unknown)'} 不是目标库 ${sharedDir}，先停掉`)
+      try {
+        process.kill(occupant.pid)
+      } catch {
+        /* 已经退出 */
+      }
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if (!(await portOpen(lane.port))) break
+        await sleep(250)
+      }
+      if (await portOpen(lane.port)) {
+        return { ok: false, pid: occupant.pid, error: `port ${lane.port} is still held by pid ${occupant.pid}` }
+      }
+    }
     const out = openSync(join(dir, 'bili.out.log'), 'a')
     const err = openSync(join(dir, 'bili.err.log'), 'a')
     const child = spawn(
@@ -380,30 +557,36 @@ export function createLaneSupervisor(options) {
         detached: true,
         windowsHide: true,
         stdio: ['ignore', out, err],
-        env: { ...process.env, BILI_SESSIONS_DIR: sessions, ...tuneEnv() },
+        env: laneEnv(lane.name),
       },
     )
     child.unref()
     const deadline = Date.now() + startTimeoutMs
     while (Date.now() < deadline) {
-      if (!isAlive(child.pid)) return { ok: false, pid: child.pid, error: 'process exited during startup' }
+      if (!isAlive(child.pid) && instanceOnPort(lane.port) === null) {
+        return { ok: false, pid: child.pid, error: 'process exited during startup' }
+      }
       const probe = await probeLane(lane.port)
-      if (probe.ok) return { ok: true, pid: child.pid, probe }
+      if (probe.ok) {
+        // 等 bili 把真正的 proxy pid 写进 instance registry；spawn() 拿到的是启动器。
+        await sleep(150)
+        return { ok: true, pid: actualPid(lane.port, child.pid), probe }
+      }
       await sleep(400)
     }
     // ⚠️ 超时**不等于**失败：进程还活着就说明它还在启动。真机 lane-3 的 106 MB WAL 恢复
     // 满 CPU 跑十几分钟，90 秒根本不够。把它记成 failed 会让上层再 spawn 一个去抢同一个库
     // 与端口，或让保活把它当楔死杀掉 —— 那正是这条 lane 永远起不来的根因。
-    if (isAlive(child.pid)) {
+    if (isAlive(child.pid) || instanceOnPort(lane.port) !== null) {
       return {
         ok: true,
         starting: true,
-        pid: child.pid,
+        pid: actualPid(lane.port, child.pid),
         probe: { ok: false, status: 0, ms: 0 },
         error: `no /status within ${startTimeoutMs}ms（进程仍在运行，按启动中处理）`,
       }
     }
-    return { ok: false, pid: child.pid, error: `no /status within ${startTimeoutMs}ms（进程已退出）` }
+    return { ok: false, pid: actualPid(lane.port, child.pid), error: `no /status within ${startTimeoutMs}ms（进程已退出）` }
   }
 
   /**
@@ -428,7 +611,7 @@ export function createLaneSupervisor(options) {
         // 「楔死」并杀掉，等于在用户正用它的时候换掉进程——而它一重启，路由就会拒连。
         const probe = await probePatiently(lane.port)
         if (probe.ok) {
-          kept.set(lane.name, { ...known, action: 'kept', probe })
+          kept.set(lane.name, { ...known, pid: actualPid(lane.port, known.pid), action: 'kept', probe })
           continue
         }
         if (await portOpen(lane.port)) {
@@ -453,20 +636,27 @@ export function createLaneSupervisor(options) {
       pending.push(lane)
     }
 
-    // 并行拉起：5 个实例串行要等 5 次启动，而它们之间没有任何依赖。
-    // 端口各不相同，同时 spawn 不会互相踩。
-    const started = await Promise.all(
-      pending.map(async (lane) => ({ lane, outcome: await startLane(lane) })),
-    )
+    // 共享库模式串行拉起：所有实例打开同一个本地 index.db，同时冷启动会让它们
+    // 排队做 quick_check / 迁移并争 SQLite 写锁（bili #4939 实测首行日志要等几十秒）。
+    // 独立库模式各写各的，沿用并行拉起。
+    let started = []
+    if (sharedStore) {
+      for (const lane of pending) {
+        started.push({ lane, outcome: await startLane(lane) })
+      }
+    } else {
+      started = await Promise.all(pending.map(async (lane) => ({ lane, outcome: await startLane(lane) })))
+    }
     const fresh = new Map()
     for (const { lane, outcome } of started) {
+      const prior = state.lanes.find((entry) => entry.name === lane.name)
       const entry = {
         name: lane.name,
         port: lane.port,
         dir: laneDir(lane.name),
         pid: outcome.pid,
-        startedAt: new Date().toISOString(),
-        action: outcome.starting === true ? 'starting' : outcome.ok ? 'started' : 'failed',
+        startedAt: outcome.adopted === true ? (prior?.startedAt ?? new Date().toISOString()) : new Date().toISOString(),
+        action: outcome.starting === true ? 'starting' : outcome.adopted === true ? 'kept' : outcome.ok ? 'started' : 'failed',
         probe: outcome.probe,
         error: outcome.error,
       }
@@ -521,7 +711,7 @@ export function createLaneSupervisor(options) {
         name: lane.name,
         port: lane.port,
         dir: laneDir(lane.name),
-        pid: known?.pid ?? null,
+        pid: actualPid(lane.port, known?.pid ?? null),
         startedAt: known?.startedAt ?? new Date().toISOString(),
         action: 'kept',
         probe,
@@ -559,7 +749,7 @@ export function createLaneSupervisor(options) {
       dir: laneDir(lane.name),
       pid: outcome.pid,
       startedAt: new Date().toISOString(),
-      action: outcome.starting === true ? 'starting' : outcome.ok ? 'started' : 'failed',
+      action: outcome.starting === true ? 'starting' : outcome.adopted === true ? 'kept' : outcome.ok ? 'started' : 'failed',
       probe: outcome.probe,
       error: outcome.error,
     }
@@ -576,8 +766,9 @@ export function createLaneSupervisor(options) {
    * continue"), so the pool has to provide the default instance the router
    * forwards to. It is started **without** `BILI_SESSIONS_DIR`, so it uses the
    * `sessions.dir` from bili's own config — that is where the user's existing
-   * conversations and their compression state live, and pointing a fresh
-   * instance at an empty directory would make it re-fold every old session.
+   * conversations and their compression state live. In shared mode every lane
+   * resolves the same store; in isolated mode each lane keeps a private one and
+   * the default instance is where conversations stay visible once the pool stops.
    *
    * The instance is deliberately left running when the pool stops: it is exactly
    * the proxy bili would have spawned itself, and bili adopts it again.
@@ -609,8 +800,7 @@ export function createLaneSupervisor(options) {
     mkdirSync(dir, { recursive: true })
     const out = openSync(join(dir, 'bili.out.log'), 'a')
     const err = openSync(join(dir, 'bili.err.log'), 'a')
-    const env = { ...process.env, ...tuneEnv() }
-    delete env.BILI_SESSIONS_DIR
+    const env = sharedEnv()
     const child = spawn(
       nodeBin,
       [...tuneArgv, options.biliScript, 'start', '--host', '127.0.0.1', '--port', String(port)],
@@ -656,13 +846,16 @@ export function createLaneSupervisor(options) {
     const state = readState()
     return Promise.all(
       state.lanes.map(async (lane) => {
-        const alive = isAlive(lane.pid)
+        // spawn() 记录的可能是 bili 启动器；启动器退出后仍由真正 proxy 占着端口，
+        // 所以记录 pid 不活时再问一次 instance registry，别把在服务的 lane 报成死的。
+        const pid = isAlive(lane.pid) ? lane.pid : (instanceOnPort(lane.port)?.pid ?? lane.pid)
+        const alive = isAlive(pid)
         // probe: false 只回答"进程还在不在"，把存活与应答分开：调用方若已有
-        // 一份本轮索引读取结果（路由的归属扫描），就不该再让每台实例读第二次。
+        // 一份本轮索引读取结果（路由的共享索引读取），就不该再让每台实例读第二次。
         const health = alive
           ? (probe ? await probeLane(lane.port) : null)
           : { ok: false, status: 0, ms: 0 }
-        return { ...lane, alive, health }
+        return { ...lane, pid, alive, health }
       }),
     )
   }
@@ -675,17 +868,26 @@ export function createLaneSupervisor(options) {
     const state = readState()
     const stopped = []
     for (const lane of state.lanes) {
-      if (!isAlive(lane.pid)) continue
-      try {
-        process.kill(lane.pid)
-        stopped.push(lane.name)
-      } catch {
-        /* lane already gone */
+      // 记录里可能既有启动器 pid、又有 registry 里的真正 proxy pid。两个都杀：
+      // 老 pool.json 只记了启动器时，真正的 proxy 就是靠这一手才不会被落下。
+      const targets = new Set()
+      if (isAlive(lane.pid)) targets.add(lane.pid)
+      const proxy = instanceOnPort(lane.port)?.pid
+      if (proxy !== undefined && isAlive(proxy)) targets.add(proxy)
+      let signalled = false
+      for (const pid of targets) {
+        try {
+          process.kill(pid)
+          signalled = true
+        } catch {
+          /* lane already gone */
+        }
       }
+      if (signalled) stopped.push(lane.name)
     }
     writeState([])
     return stopped
   }
 
-  return { stateDir, laneDir, pageCacheKib, ensureLanes, ensureLane, ensureHome, status, stopAll, readState, writeState }
+  return { stateDir, laneDir, laneSessionsDir, sharedStore, pageCacheKib, ensureLanes, ensureLane, ensureHome, status, stopAll, readState, writeState }
 }

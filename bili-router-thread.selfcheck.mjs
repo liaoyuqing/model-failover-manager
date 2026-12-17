@@ -142,9 +142,10 @@ const status = await router.status()
 check('status() 带回分流计数', status.modelRouted >= 2 && status.lanes.includes(lane.port), JSON.stringify({ routed: status.modelRouted, lanes: status.lanes }))
 check('status() 带回粘性表', status.stickyMap.some((row) => row.id === 's-new' && row.port === lane.port), JSON.stringify(status.stickyMap))
 const scan = await router.scanNow()
-check('scanNow() 给出每台实例的索引读取结果',
-  scan.ports[String(home.port)]?.ok === true && scan.ports[String(lane.port)]?.ok === true,
+check('scanNow() 只读默认实例的共享索引',
+  scan.ports[String(home.port)]?.ok === true && !(String(lane.port) in scan.ports),
   JSON.stringify(scan.ports))
+check('status() 标明共享库', status.sharedStore === true, JSON.stringify(status.sharedStore))
 
 // ── 4) 归属实例拒连的通知 ────────────────────────────────────────────────────
 const dead = createServer(() => {})

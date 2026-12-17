@@ -16,23 +16,23 @@
  *
  * ## Failure posture
  *
- * Lanes are started first and published to the router only while they answer. With
- * no healthy lane the router still works: every request goes to bili's own
- * instance, exactly as before the pool existed. A missing bili installation stops
- * the pool before anything is spawned or any environment variable is touched.
+ * Lanes are started first and published to the router only while they answer.
+ * By default every instance shares bili's own `sessions.dir` (one local
+ * `index.db`), so a dead lane or a stopped pool never strands conversations in a
+ * lane-only store; the default instance keeps serving the same history. The
+ * explicit `sharedStore: false` topology gives each lane its own
+ * `BILI_SESSIONS_DIR` and tells the router to scan every lane's index. With no
+ * healthy lane the router still works: every request goes to bili's own instance,
+ * exactly as before the pool existed. A missing bili installation stops the pool
+ * before anything is spawned or any environment variable is touched.
  *
  * @module model-failover-manager/bili-pool-host
  */
 
-import { spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 
 import { createLaneSupervisor, isProcessBusy, planLanes, probeHealth, probeLane } from './bili-lanes.mjs'
-
-/** 本文件所在目录：看护脚本和它同放一处。 */
-const HERE = dirname(fileURLToPath(import.meta.url))
 
 /**
  * Start the pool: bring up the lanes, then publish the healthy ones to the router.
@@ -48,11 +48,13 @@ const HERE = dirname(fileURLToPath(import.meta.url))
  * @param {number} params.options.lanes Lane count.
  * @param {number} params.options.basePort First lane port.
  * @param {number} params.options.lanePort bili's own instance port (router home).
- * @param {string} params.options.stateDir State root for lanes and the sticky map.
+ * @param {string} params.options.stateDir Pool state root for lane logs, pool.json and the sticky map.
  * @param {string} params.options.biliScript Absolute path to bili's `dist/index.js`.
  * @param {number} params.options.healthIntervalMs Upstream probe interval.
  * @param {number} [params.options.pageCacheKib] SQLite page cache per instance's
  *   `index.db`, in KiB. 0 leaves SQLite's own default in place.
+ * @param {boolean} [params.options.sharedStore] True (default) for one shared
+ *   `index.db`; false for one `BILI_SESSIONS_DIR` per lane.
  * @param {string} [params.options.reason] Why the router is absent.
  * @returns {Promise<object|null>} Handle with `status()` and `stop()`, or null when disabled.
  */
@@ -70,6 +72,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
         enabled: true,
         attached: false,
         reason,
+        sharedStore: options.sharedStore !== false,
         home: null,
         lanes: [],
         healthy: [],
@@ -78,10 +81,12 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     }
   }
 
+  const sharedStore = options.sharedStore !== false
   const supervisor = createLaneSupervisor({
     stateDir: options.stateDir,
     biliScript: options.biliScript,
     pageCacheKib: options.pageCacheKib,
+    sharedStore,
     log,
   })
   const plan = planLanes(options.lanes, options.basePort)
@@ -92,6 +97,27 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
   let reviveTimer = null
   /** @type {number[]} */
   let healthyPorts = []
+
+  /**
+   * Per-lane stored bytes for the router's multi-DB assignment, or undefined in
+   * shared mode (the router then uses the fixed hash slot).
+   * @returns {Record<number, number>|undefined} Lane port to `index.db` bytes.
+   */
+  const laneWeights = () => {
+    if (sharedStore) return undefined
+    /** @type {Record<number, number>} */
+    const weights = {}
+    for (const lane of supervisor.readState().lanes) {
+      if (typeof lane?.port !== 'number') continue
+      try {
+        weights[lane.port] = statSync(join(supervisor.laneDir(lane.name), 'sessions', 'index.db')).size
+      } catch {
+        /* 还没有库（刚起或还没写入）就当它最轻 */
+        weights[lane.port] = 0
+      }
+    }
+    return weights
+  }
 
   /** 连续多少次探测失败才把一个还活着的 lane 从可用集合里摘掉。 */
   const HEALTH_FAIL_TOLERANCE = 3
@@ -130,7 +156,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
   /**
    * 判定「这一轮没应答」之前，给一台可能只是忙的实例的宽裕时限。
    *
-   * 路由的归属扫描给每台实例的时限很短（它要为新会话的分配负责），而 bili 是
+   * 路由的共享索引读取只打默认实例、时限很短（它要为新会话的存在性判断负责），而 bili 是
    * 在自己的事件循环上用同步存储调用回答索引的——实测一次 ingest 能卡 3.6s。
    * 用扫描的结论直接判失败，会让一台只是在折大会话的 lane 被摘出健康集合、
    * 再被守护按楔死杀掉。
@@ -340,27 +366,6 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     return next
   }
 
-  /**
-   * Stored bytes per lane port, so the router can steer new conversations at the
-   * lightest instance instead of trusting a hash to balance sizes.
-   *
-   * @returns {Record<number, number>} Lane port to `index.db` size in bytes.
-   */
-  const laneWeights = () => {
-    /** @type {Record<number, number>} */
-    const weights = {}
-    for (const lane of supervisor.readState().lanes) {
-      if (typeof lane?.port !== 'number') continue
-      try {
-        weights[lane.port] = statSync(join(supervisor.laneDir(lane.name), 'sessions', 'index.db')).size
-      } catch {
-        /* 还没有库（刚起或还没写入）就当它最轻 */
-        weights[lane.port] = 0
-      }
-    }
-    return weights
-  }
-
   // 默认实例必须由本插件提供：一旦宣告了附着目标，bili 就明确拒绝再派生第二个实例
   // （"explicit attach target … NOT spawning a second instance"），路由的 home 就没有着落。
   // 它用 bili 自己配置里的 sessions.dir 起，老会话的压缩状态原样保留。
@@ -374,6 +379,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
         enabled: true,
         attached: false,
         reason,
+        sharedStore,
         home,
         lanes: [],
         healthy: [],
@@ -411,22 +417,6 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     })
   }
 
-  // egress 身份看护：客户端某一轮算不出信封 id 时 bili 会硬 400，客户端按同一份
-  // body 重试就是死循环。看护订阅 bili 日志，见到该 400 就清掉那条会话的账本，
-  // 让下一轮按当轮 id 重新 bootstrap（细节见 bili-egress-guard.mjs）。
-  /** @type {import('node:child_process').ChildProcess|null} */
-  let guard = null
-  try {
-    guard = spawn(process.execPath, [join(HERE, 'bili-egress-guard.mjs')], {
-      cwd: HERE,
-      stdio: 'ignore',
-      windowsHide: true,
-    })
-    guard.unref()
-    log(`egress 看护已启动（pid ${guard.pid ?? '未知'}）`)
-  } catch (error) {
-    logger.warn(`[model-failover] egress 看护启动失败：${String(error?.message ?? error)}`)
-  }
 
   state.attached = healthyPorts.length > 0
   state.startedAt = new Date().toISOString()
@@ -483,6 +473,7 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     reason: state.reason,
     startedAt: state.startedAt,
     lanePort: options.lanePort,
+    sharedStore: supervisor.sharedStore,
     pageCacheKib: supervisor.pageCacheKib,
     home,
     healthy: healthyPorts,
@@ -511,14 +502,6 @@ export async function startBiliPool({ logger, router, onFatal, options }) {
     healthTimer = null
     if (reviveTimer !== null) clearInterval(reviveTimer)
     reviveTimer = null
-    if (guard !== null) {
-      try {
-        guard.kill()
-      } catch {
-        /* 看护可能已经自行退出：杀不掉不算错误 */
-      }
-      guard = null
-    }
     state.attached = false
     // 先撤分流再停进程：中间那一瞬的请求会回到 bili 自己的实例，而不是打到一个正在退出的 lane。
     if (typeof router.setOwnerDownHandler === 'function') router.setOwnerDownHandler(null)

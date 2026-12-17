@@ -61,7 +61,7 @@ const routerLog = process.env.BILI_CHECK_LOG ? (line) => process.stderr.write(` 
 async function startFake(label, sessions = [{ id: 'indexed-1', requests: 0 }]) {
   /** @type {Array<{method: string, path: string, headers: object, body: string}>} */
   const seen = []
-  const state = { sessions, indexStatus: 200, indexDelayMs: 0, faults: 0, resets: [], closeOnIndex: false }
+  const state = { sessions, indexStatus: 200, indexDelayMs: 0, faults: 0, resets: [], resetSessionLoaded: true, closeOnIndex: false }
   const server = createServer((req, res) => {
     /** @type {Buffer[]} */
     const chunks = []
@@ -98,7 +98,7 @@ async function startFake(label, sessions = [{ id: 'indexed-1', requests: 0 }]) {
         try { sessionId = String(JSON.parse(body)?.sessionId ?? '') } catch { /* 记空串 */ }
         state.resets.push(sessionId)
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, hadLog: true, sessionLoaded: true }))
+        res.end(JSON.stringify({ ok: true, hadLog: true, sessionLoaded: state.resetSessionLoaded }))
         return
       }
       if (state.faults > 0 && !req.url.startsWith('/__bili/')) {
@@ -346,47 +346,49 @@ check('父认不出的 fork 回默认实例', orphanFork.json?.label === 'home',
 const orphanModel = await call(router.port, modelCall('child-orphan'))
 check('父认不出时子会话钉在默认实例', orphanModel.json?.label === 'home', JSON.stringify(orphanModel.json))
 
-// 15) 归属认领：粘性表里没有、但某台实例的索引里有它 → 认领那台，不新分配
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'split-1', requests: 10 }]
-laneB.state.sessions = [
-  { id: 'indexed-1', requests: 0 },
-  { id: 'only-laneB', requests: 3 },
-  { id: 'split-1', requests: 500 },
-]
-const adoptB = await call(router.port, modelCall('only-laneB'))
-check('已在某 lane 上的会话被认领', adoptB.json?.port === laneB.port, JSON.stringify(adoptB.json))
-const adoptSplit = await call(router.port, modelCall('split-1'))
-check('已分裂的会话认请求数最多的实例', adoptSplit.json?.port === laneB.port, JSON.stringify(adoptSplit.json))
-
-// 15b) 索引里写的是 `session-<uuid>`、请求带的是裸 uuid：仍然是同一条会话，必须认领
-//      同一台。按字面量查归属表会查不到，于是被当成新会话——分到别的 lane 或（体积
-//      超限时）丢回默认实例，等于给这条会话造出第二份状态。
-laneA.state.sessions = [
-  { id: 'indexed-1', requests: 0 },
-  { id: 'split-1', requests: 10 },
+// 15) 共享索引里的已有会话留在默认实例；索引按裸 id 归一（三种前缀写法）
+//     所有实例共享同一个 index.db，索引只用于“是否已存在”，不再推断哪台持有。
+home.state.sessions = [
+  { id: 'indexed-1', requests: 5 },
+  { id: 'only-home', requests: 3 },
   { id: 'session-prefixed-only', requests: 4 },
 ]
+const existingHome = await call(router.port, modelCall('only-home'))
+check('共享索引已有的会话留在默认实例', existingHome.json?.label === 'home', JSON.stringify(existingHome.json))
 const adoptBare = await call(router.port, modelCall('prefixed-only'))
-check('索引用带前缀 id、请求用裸 id 时认领同一台', adoptBare.json?.port === laneA.port, JSON.stringify(adoptBare.json))
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'split-1', requests: 10 }]
+check('索引用带前缀 id、请求用裸 id 时认作已有会话并留在默认实例', adoptBare.json?.label === 'home', JSON.stringify(adoptBare.json))
 
-// 16) 索引读不全：新会话不分配 lane（它可能就住在那台没应答的实例上）
-laneB.state.sessions = [...laneB.state.sessions, { id: 'only-laneB-2', requests: 4 }]
-laneB.state.indexStatus = 500
+// 15b) 共享索引里已有、但请求带前缀 id：仍留在默认实例
+home.state.sessions = [
+  { id: 'indexed-1', requests: 5 },
+  { id: 'bare-indexed-only', requests: 2 },
+]
+const prefixedExisting = await call(router.port, modelCall('session-bare-indexed-only'))
+check('索引用裸 id、请求带前缀时认作已有会话并留在默认实例', prefixedExisting.json?.label === 'home', JSON.stringify(prefixedExisting.json))
+
+// 16) 共享索引读不到：新会话不分配 lane（无法判断是不是已有会话）
+home.state.sessions = [
+  { id: 'indexed-1', requests: 5 },
+  { id: 'only-home-2', requests: 4 },
+]
+home.state.indexStatus = 500
 const noIndex = await call(router.port, modelCall('s-fresh'))
-check('索引读不全时新会话留在默认实例', noIndex.json?.label === 'home', JSON.stringify(noIndex.json))
-const hiddenOwner = await call(router.port, modelCall('only-laneB-2'))
-check('读不到的那台上的会话不会被误分配到别处', hiddenOwner.json?.label === 'home', JSON.stringify(hiddenOwner.json))
-const stickyStill = await call(router.port, modelCall('only-laneB'))
-check('索引坏了不影响已经粘住的会话', stickyStill.json?.port === laneB.port, JSON.stringify(stickyStill.json))
-laneB.state.indexStatus = 200
+check('共享索引读不到时新会话留在默认实例', noIndex.json?.label === 'home', JSON.stringify(noIndex.json))
+const hiddenOwner = await call(router.port, modelCall('only-home-2'))
+check('索引读不到时已有会话也留在默认实例', hiddenOwner.json?.label === 'home', JSON.stringify(hiddenOwner.json))
+const stickyStill = await call(router.port, modelCall('s-new'))
+check('索引坏了不影响已经粘住的会话', stickyStill.json?.port === pinned, JSON.stringify(stickyStill.json))
+check('状态如实反映索引读不到', router.status().indexOk === false && router.status().indexComplete === false, JSON.stringify(router.status().scan))
+home.state.indexStatus = 200
 const backAgain = await call(router.port, modelCall('s-fresh'))
 check('索引恢复后新会话又能分配', backAgain.json?.label === 'laneA' || backAgain.json?.label === 'laneB', JSON.stringify(backAgain.json))
+home.state.sessions = [{ id: 'indexed-1', requests: 5 }]
 
 // 17) 会话名：设置页列名字而不是 id，完整 id 留在悬停提示里
-const titlesBefore = { a: laneA.state.sessions, b: laneB.state.sessions }
-laneA.state.sessions = [{ id: 'session-titled', requests: 7, title: '修复 bili 并发' }]
-laneB.state.sessions = [{ id: 'bare-titled', requests: 9, title: '索引用无前缀 id' }]
+home.state.sessions = [
+  { id: 'session-titled', requests: 7, title: '修复 bili 并发' },
+  { id: 'bare-titled', requests: 9, title: '索引用无前缀 id' },
+]
 await call(router.port, modelCall('session-titled'))
 await call(router.port, modelCall('session-bare-titled'))
 const titledRows = router.status().stickyMap
@@ -396,24 +398,27 @@ check('索引用无前缀 id 时也取得到名字', titledRows.find((row) => ro
   JSON.stringify(titledRows.find((row) => row.id === 'session-bare-titled')))
 check('索引里没有的会话退回空名字（界面显示 id）', titledRows.find((row) => row.id === 's-new')?.title === '',
   JSON.stringify(titledRows.find((row) => row.id === 's-new')))
-laneA.state.sessions = titlesBefore.a
-laneB.state.sessions = titlesBefore.b
+home.state.sessions = [{ id: 'indexed-1', requests: 5 }]
 
-// 17b) 按库大小均衡：哈希只均衡会话条数，库体积得看权重
+// 17b) 共享库不再按库体积加权；setLanes 的旧权重参数被忽略，scanNow 只读默认实例
 router.setLanes([laneA.port, laneB.port], { [laneA.port]: 300 * 1024 * 1024, [laneB.port]: 10 * 1024 * 1024 })
-const lighter = await call(router.port, modelCall('s-weight-1'))
-check('新会话分到库最小的那台', lighter.json?.port === laneB.port, JSON.stringify(lighter.json))
-router.setLanes([laneA.port, laneB.port], { [laneA.port]: 1024, [laneB.port]: 900 * 1024 * 1024 })
-const lighterFlipped = await call(router.port, modelCall('s-weight-2'))
-check('库大小反过来时分到另一台', lighterFlipped.json?.port === laneA.port, JSON.stringify(lighterFlipped.json))
+const unweighted = await call(router.port, modelCall('s-weight-1'))
+check('权重参数被忽略、仍按槽位哈希分到某个 lane', unweighted.json?.label === 'laneA' || unweighted.json?.label === 'laneB', JSON.stringify(unweighted.json))
 router.setLanes([laneA.port, laneB.port], {})
-const unweighted = await call(router.port, modelCall('s-weight-3'))
-check('没有权重时退回哈希分配', unweighted.json?.label === 'laneA' || unweighted.json?.label === 'laneB', JSON.stringify(unweighted.json))
+const unweighted2 = await call(router.port, modelCall('s-weight-2'))
+check('无权重时仍能分配 lane', unweighted2.json?.label === 'laneA' || unweighted2.json?.label === 'laneB', JSON.stringify(unweighted2.json))
 const scan = await router.scanNow()
-check('scanNow 给出每台实例的索引读取结果',
-  scan.ports[String(laneA.port)]?.ok === true && scan.ports[String(laneB.port)]?.ok === true
-    && typeof scan.ports[String(laneA.port)]?.ms === 'number',
+check('scanNow 只读默认实例的共享索引',
+  scan.ports[String(home.port)]?.ok === true
+    && typeof scan.ports[String(home.port)]?.ms === 'number'
+    && !(String(laneA.port) in scan.ports)
+    && !(String(laneB.port) in scan.ports),
   JSON.stringify(scan))
+check('状态标明共享库且不再报告分裂/退役',
+  router.status().sharedStore === true
+    && (router.status().splitSessions ?? []).length === 0
+    && (router.status().retiredLanes ?? []).length === 0,
+  JSON.stringify({ sharedStore: router.status().sharedStore, split: router.status().splitSessions, retired: router.status().retiredLanes }))
 
 // 18) 升级类请求原样接到默认实例（不能被 HTTP 转发拆开）
 const upgraded = await new Promise((resolve, reject) => {
@@ -444,6 +449,8 @@ check('粘性表落盘且带版本号', persisted?.v === 4 && typeof persisted?.
 
 // 18c) egress 身份冲突（bili 的 400）：先清账本，再用原样字节重放一次，客户端只看到成功
 const faultLane = pinned === laneA.port ? laneA : laneB
+// 共享库多进程下 responder 可能没加载该会话：hadLog=true 但 sessionLoaded=false 也算清账成功。
+faultLane.state.resetSessionLoaded = false
 faultLane.state.faults = 1
 faultLane.state.resets.length = 0
 faultLane.seen.length = 0
@@ -462,10 +469,11 @@ check('限速期内不再清账本', faultLane.state.resets.length === 0, JSON.s
 check('限速期内如实回传 400', cooled.status === 400, `${cooled.status} ${cooled.text}`)
 check('状态里记到被限速的次数', router.status().egressResetSkipped >= 1, JSON.stringify(router.status().egressResetSkipped))
 faultLane.state.faults = 0
+faultLane.state.resetSessionLoaded = true
 
 // 换一条没被限速的会话：连续两次冲突也只重放一次，绝不无限重放
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 's-egress-2', requests: 1 }]
-laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+// 只发布 laneA，保证这条新会话落在它上面。
+router.setLanes([laneA.port])
 laneA.state.faults = 2
 laneA.state.resets.length = 0
 laneA.seen.length = 0
@@ -476,45 +484,41 @@ check('只重放一次（上游只收到两条请求）',
   JSON.stringify(laneA.seen.map((row) => row.path)))
 check('这条会话的账本只清一次', laneA.state.resets.length === 1, JSON.stringify(laneA.state.resets))
 laneA.state.faults = 0
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }]
-laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+router.setLanes([laneA.port, laneB.port])
 
-// 18d) 会话分裂：两台各持一份时，只认一台，两种 id 写法都钉在它上面
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'split-bare', requests: 9 }]
-laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }, { id: 'session-split-bare', requests: 2 }]
+// 18d) 共享库模式下同一个会话的两种 id 写法都留在默认实例（不再有跨实例分裂检测）
+home.state.sessions = [
+  { id: 'indexed-1', requests: 5 },
+  { id: 'split-bare', requests: 9 },
+]
 const splitPrefixed = await call(router.port, modelCall('session-split-bare'))
 const splitBare = await call(router.port, modelCall('split-bare'))
-check('分裂会话两种 id 写法都去同一台',
-  splitPrefixed.json?.port === laneA.port && splitBare.json?.port === laneA.port,
-  `${splitPrefixed.json?.port} / ${splitBare.json?.port} 期望 ${laneA.port}`)
-const splitRows = router.status().splitSessions ?? []
-check('状态里列出会话分裂及其副本',
-  splitRows.some((row) => row.id === 'split-bare' && row.copies.length === 2),
-  JSON.stringify(splitRows))
-laneA.state.sessions = [{ id: 'indexed-1', requests: 0 }]
-laneB.state.sessions = [{ id: 'indexed-1', requests: 0 }]
+check('共享库已存在的会话两种 id 写法都去默认实例',
+  splitPrefixed.json?.label === 'home' && splitBare.json?.label === 'home',
+  `${splitPrefixed.json?.label} / ${splitBare.json?.label}`)
+check('共享库不再列出分裂会话', (router.status().splitSessions ?? []).length === 0, JSON.stringify(router.status().splitSessions))
+home.state.sessions = [{ id: 'indexed-1', requests: 5 }]
 
-// 19) lane 端口没人听时，新会话留在默认实例（这一项必须放最后：路由会记住见过的端口，
-//     之后每次归属扫描都会因为这台读不到而判定"读不全"）
+// 19) lane 端口没人听时，新会话先被分到它、拒连后由默认实例接手并改钉在默认实例
 const dead = createServer(() => {})
 await new Promise((resolve) => dead.listen(0, '127.0.0.1', resolve))
 const deadPort = dead.address().port
 await new Promise((resolve) => dead.close(resolve))
 router.setLanes([deadPort])
 const fallback = await call(router.port, modelCall('s-dead'))
-check('lane 不可用时新会话留在默认实例', fallback.json?.label === 'home', JSON.stringify(fallback.json))
+check('新会话分到的 lane 拒连时由默认实例接手', fallback.json?.label === 'home', JSON.stringify(fallback.json))
+check('并把该会话改钉在默认实例',
+  router.status().stickyMap.find((row) => row.id === 's-dead')?.port === home.port,
+  JSON.stringify(router.status().stickyMap.find((row) => row.id === 's-dead')))
 
-// 20) 永久读不到、且已经不在发布列表里的 lane：扫够三次后移出扫描目标，新会话恢复分流。
-//     不这样做的话，一台永久死掉的 lane 会让"索引读不全"永远成立，池悄悄退回单实例。
+// 20) 共享库模式只读默认实例索引：关闭一条不再使用的 lane 不影响新会话分流
 router.setLanes([laneA.port])
 await laneB.close()
-for (let round = 0; round < 3; round += 1) {
-  await call(router.port, modelCall(`s-retire-${round}`))
-}
 const afterRetire = await call(router.port, modelCall('s-after-retire'))
-check('永久不可读且已撤下的 lane 被移出扫描目标后，新会话恢复分流',
-  afterRetire.json?.label === 'laneA', JSON.stringify(afterRetire.json))
-check('退役的 lane 出现在状态里', (router.status().retiredLanes ?? []).length > 0, JSON.stringify(router.status().retiredLanes))
+check('关闭未发布 lane 后新会话照常分到发布的 lane', afterRetire.json?.label === 'laneA', JSON.stringify(afterRetire.json))
+const scanAfterClose = await router.scanNow()
+check('关闭 lane 后共享索引仍只报告默认实例', Object.keys(scanAfterClose.ports).length === 1 && scanAfterClose.ports[String(home.port)]?.ok === true, JSON.stringify(scanAfterClose))
+check('共享库模式不产生退役 lane', (router.status().retiredLanes ?? []).length === 0, JSON.stringify(router.status().retiredLanes))
 
 // 21) fork 的目标实例拒连：回退默认实例，并把子会话改钉在默认实例
 //     （用第二个路由 + 预置粘性表，才能让 fork 指向一个已经不存在的端口）
@@ -563,8 +567,6 @@ rmSync(stateDir2, { recursive: true, force: true })
 // 21b) 还没有状态的新会话分到的 lane 拒连：默认实例接手，并且**改钉**在默认实例。
 //      不改钉的话，下一轮它又会被分回那台（那时它已经在默认实例上有状态了），于是
 //      同一条会话在两台之间来回喂，两份状态互相覆盖。
-const laneC = await startFake('laneC', [{ id: 'indexed-1', requests: 0 }])
-laneC.state.closeOnIndex = true
 const stateDir4 = mkdtempSync(join(tmpdir(), 'bili-router-check4-'))
 const router3 = startBiliRouter({
   port: 0,
@@ -575,14 +577,13 @@ const router3 = startBiliRouter({
   log: routerLog,
 })
 await sleep(50)
-router3.setLanes([laneC.port])
+router3.setLanes([deadPort])
 const repinned = await call(router3.port, modelCall('s-repin'))
 check('新会话的 lane 拒连时由默认实例接手', repinned.json?.label === 'home', JSON.stringify(repinned.json))
 check('并把它改钉在默认实例',
   router3.status().stickyMap.find((row) => row.id === 's-repin')?.port === home.port,
   JSON.stringify(router3.status().stickyMap.find((row) => row.id === 's-repin')))
 router3.stop()
-await Promise.race([laneC.close(), sleep(300)])
 rmSync(stateDir4, { recursive: true, force: true })
 
 // 22) 停掉路由后端口不再应答
@@ -736,6 +737,110 @@ await new Promise((resolve) => keptServer.close(resolve))
 try { process.kill(revivedRow.pid) } catch {}
 rmSync(reviveDir, { recursive: true, force: true })
 
+// 25) 共享库启动：lane 不继承 BILI_SESSIONS_DIR，且多条 lane 串行拉起
+//     所有实例必须打开 bili 配置里的同一个 index.db；同时冷启动会争 SQLite 写锁。
+const sharedDir = mkdtempSync(join(tmpdir(), 'bili-lane-shared-'))
+const sharedLog = join(sharedDir, 'events.ndjson')
+const sharedScript = join(sharedDir, 'shared-lane.mjs')
+writeFileSync(sharedScript, [
+  "import { appendFileSync } from 'node:fs'",
+  "import { createServer } from 'node:http'",
+  "const argv = process.argv.slice(2)",
+  "const port = Number(argv[argv.indexOf('--port') + 1])",
+  "appendFileSync(process.env.BILI_TEST_LOG, JSON.stringify({ event: 'start', port, sessionsDir: process.env.BILI_SESSIONS_DIR ?? null }) + '\\n')",
+  "const server = createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ sessions: [] })) })",
+  "setTimeout(() => { server.listen(port, '127.0.0.1', () => appendFileSync(process.env.BILI_TEST_LOG, JSON.stringify({ event: 'ready', port }) + '\\n')) }, 250)",
+  "setInterval(() => {}, 1 << 30)",
+].join('\n'), 'utf8')
+const sharedPortA = await freePort()
+const sharedPortB = await freePort()
+const previousSessionsEnv = process.env.BILI_SESSIONS_DIR
+process.env.BILI_SESSIONS_DIR = 'should-be-dropped'
+process.env.BILI_TEST_LOG = sharedLog
+const sharedSupervisor = createLaneSupervisor({ stateDir: sharedDir, biliScript: sharedScript, startTimeoutMs: 10000 })
+const sharedRows = await sharedSupervisor.ensureLanes([
+  { name: 'lane-shared-0', port: sharedPortA },
+  { name: 'lane-shared-1', port: sharedPortB },
+])
+const events = readFileSync(sharedLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+check('lane 启动时去掉了 BILI_SESSIONS_DIR', events.filter((row) => row.event === 'start').every((row) => row.sessionsDir === null), JSON.stringify(events))
+check('两条共享库 lane 都拉起成功', sharedRows.length === 2 && sharedRows.every((row) => row.action === 'started'), JSON.stringify(sharedRows))
+const readyA = events.findIndex((row) => row.event === 'ready' && row.port === sharedPortA)
+const startB = events.findIndex((row) => row.event === 'start' && row.port === sharedPortB)
+check('第二条 lane 等第一条就绪后才启动（串行）', readyA >= 0 && startB > readyA, JSON.stringify(events))
+sharedSupervisor.stopAll()
+if (previousSessionsEnv === undefined) delete process.env.BILI_SESSIONS_DIR
+else process.env.BILI_SESSIONS_DIR = previousSessionsEnv
+delete process.env.BILI_TEST_LOG
+await sleep(100)
+
+// 25b) 独立多库启动：每条 lane 获得自己的 BILI_SESSIONS_DIR
+const isoLaneDir = mkdtempSync(join(tmpdir(), 'bili-lane-iso-'))
+const isoLaneLog = join(isoLaneDir, 'events.ndjson')
+const isoPortA = await freePort()
+const isoPortB = await freePort()
+process.env.BILI_TEST_LOG = isoLaneLog
+const isoSupervisor = createLaneSupervisor({ stateDir: isoLaneDir, biliScript: sharedScript, startTimeoutMs: 10000, sharedStore: false })
+const isoRows = await isoSupervisor.ensureLanes([
+  { name: 'lane-iso-0', port: isoPortA },
+  { name: 'lane-iso-1', port: isoPortB },
+])
+const isoEvents = readFileSync(isoLaneLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+const isoStarts = isoEvents.filter((row) => row.event === 'start')
+check('独立多库 lane 各自带 BILI_SESSIONS_DIR', isoStarts.length === 2 && isoStarts.every((row) => typeof row.sessionsDir === 'string' && /lane-iso-[01][\\/]sessions$/.test(row.sessionsDir)), JSON.stringify(isoStarts))
+check('独立多库两条 lane 都拉起成功', isoRows.length === 2 && isoRows.every((row) => row.action === 'started'), JSON.stringify(isoRows))
+isoSupervisor.stopAll()
+delete process.env.BILI_TEST_LOG
+await sleep(100)
+rmSync(isoLaneDir, { recursive: true, force: true })
+rmSync(sharedDir, { recursive: true, force: true })
+
+// 26) 多 DB 多实例：逐实例索引、归属认领、体积加权、分裂固定归属与不可读 lane 退役
+const isoDir = mkdtempSync(join(tmpdir(), 'bili-router-iso-'))
+const isoHome = await startFake('isoHome', [{ id: 'iso-home', requests: 2 }])
+const isoA = await startFake('isoA', [{ id: 'iso-a', requests: 4 }])
+const isoB = await startFake('isoB', [{ id: 'iso-b', requests: 6 }])
+const isoRouter = startBiliRouter({
+  port: 0,
+  homePort: isoHome.port,
+  stateDir: isoDir,
+  sharedStore: false,
+  indexTtlMs: 0,
+  log: routerLog,
+})
+await sleep(50)
+isoRouter.setLanes([isoA.port, isoB.port], { [isoA.port]: 100, [isoB.port]: 100 })
+const isoHomeCall = await call(isoRouter.port, modelCall('iso-home'))
+check('多 DB 模式从默认实例认领已有会话', isoHomeCall.json?.label === 'isoHome', JSON.stringify(isoHomeCall.json))
+const isoACall = await call(isoRouter.port, modelCall('iso-a'))
+const isoBCall = await call(isoRouter.port, modelCall('iso-b'))
+check('多 DB 模式从各自 lane 认领已有会话', isoACall.json?.label === 'isoA' && isoBCall.json?.label === 'isoB', `${isoACall.json?.label}/${isoBCall.json?.label}`)
+const isoStatus0 = isoRouter.status()
+check('多 DB 模式标记 sharedStore=false 并扫描所有实例', isoStatus0.sharedStore === false && Object.keys(isoStatus0.scan.ports).length === 3, JSON.stringify(isoStatus0.scan.ports))
+const isoBeforeWeights = isoStatus0.stickyMap.length
+isoRouter.setLanes([isoA.port, isoB.port], { [isoA.port]: 300 * 1024 * 1024, [isoB.port]: 10 * 1024 * 1024 })
+const isoWeighted = await call(isoRouter.port, modelCall('iso-weight'))
+check('多 DB 模式新会话落到库更小的 lane', isoWeighted.json?.label === 'isoB', `${isoWeighted.json?.label} sticky=${isoBeforeWeights}`)
+isoA.state.sessions.push({ id: 'iso-split', requests: 5 })
+isoB.state.sessions.push({ id: 'iso-split', requests: 50 })
+const isoSplit = await call(isoRouter.port, modelCall('iso-split'))
+const isoSplitStatus = isoRouter.status()
+check('多 DB 模式分裂会话固定到副本更完整的一边', isoSplit.json?.label === 'isoB' && isoSplitStatus.splitSessions.some((row) => row.copies.length === 2), JSON.stringify(isoSplitStatus.splitSessions))
+isoB.state.indexStatus = 500
+const isoBlocked = await call(isoRouter.port, modelCall('iso-blocked'))
+check('多 DB 模式任一 lane 索引不可读时新会话留在默认实例', isoBlocked.json?.label === 'isoHome', JSON.stringify(isoBlocked.json))
+isoB.state.indexStatus = 200
+isoRouter.setLanes([isoA.port])
+isoB.state.indexStatus = 500
+for (let round = 0; round < 3; round += 1) await call(isoRouter.port, modelCall(`iso-retire-${round}`))
+const isoAfterRetire = await call(isoRouter.port, modelCall('iso-after-retire'))
+const isoRetiredStatus = isoRouter.status()
+check('多 DB 模式连续不可读且已下线的 lane 退出扫描后新会话恢复分流', isoRetiredStatus.retiredLanes.includes(isoB.port) && isoAfterRetire.json?.label === 'isoA', `${JSON.stringify(isoRetiredStatus.retiredLanes)} -> ${isoAfterRetire.json?.label}`)
+isoRouter.stop()
+await isoHome.close()
+await isoA.close()
+await isoB.close()
+rmSync(isoDir, { recursive: true, force: true })
 await home.close()
 await laneA.close()
 rmSync(stateDir, { recursive: true, force: true })

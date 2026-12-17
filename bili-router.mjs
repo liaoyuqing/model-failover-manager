@@ -27,20 +27,25 @@
  * - Control traffic with no known conversation stays on bili's own instance:
  *   watcher registration, manifest, `/status` and shutdown have a single owner,
  *   and a tool call for a conversation this router never routed belongs there.
- * - A first-sight model request only moves to a lane when bili's own session
- *   index does not list the conversation **and** the body is small enough that it
- *   cannot be carrying an existing history. Moving a large established session to
- *   an empty instance makes that instance re-fold the whole transcript, which on
- *   a real 4.2M-token session never converged.
+ * - All instances share bili's local `sessions.dir` (one `index.db`), so the
+ *   shared session index is read once from the default instance: it answers
+ *   whether a first-sight conversation already exists and supplies titles, but it
+ *   no longer tells which lane "owns" a conversation. A conversation already in
+ *   that index stays on the default instance unless it is already sticky.
+ * - A brand-new, small conversation may move to a lane (fixed hash slot). The
+ *   shared store means every lane sees the same history; sticky routing keeps one
+ *   live writer per conversation, as bili's #3923 split-brain hazard still applies
+ *   when two instances serve the same session concurrently.
  * - `/__bili/plugin/register` is fanned out to the home instance and every lane,
  *   so each instance knows the plugin; the home instance's answer is returned.
  * - A lane that refuses the connection before any byte is sent is retried, and
- *   what happens then depends on whether the conversation has state anywhere: a
- *   conversation pinned to that lane fails honestly (503) and the pool is told to
- *   repair the lane — forwarding it elsewhere would give it a second copy of its
- *   fold state — while a conversation that has no state yet moves to the default
+ *   what happens then depends on whether the conversation is sticky: a conversation
+ *   pinned to that lane fails honestly (503) and the pool is told to repair the
+ *   lane — forwarding it elsewhere could race the still-live owner on the same
+ *   session — while a conversation that has no state yet moves to the default
  *   instance and is re-pinned there. Once bytes are in flight the request is
- *   never replayed: a model call is not idempotent.
+ *   never replayed: a model call is not idempotent. Conversation state itself is
+ *   never lost either way: it lives in the shared `index.db`.
  *
  * Bodies are streamed, never buffered, except for small control JSON whose
  * conversation id only exists in the body (`/__bili/plugin/tool` sends
@@ -76,7 +81,7 @@ const FORK_PATH = '/__bili/plugin/fork'
 /** Body keys that name the two sides of a fork; the router must follow the parent. */
 const FORK_ID_KEYS = ['parentConversationId', 'childConversationId']
 
-/** bili's own session index — the only trustworthy answer to "where does this live". */
+/** bili's own session index — the shared store's list of existing conversations. */
 const INDEX_PATH = '/__bili/sessions'
 
 /** Largest control body worth reading to find a conversation id. */
@@ -167,9 +172,9 @@ const STATUS_REFRESH_MS = 60_000
  * tick starts counting the lane as failing.
  */
 const INDEX_TIMEOUT_MS = 5_000
-/** Consecutive unreadable scans after which an unpublished lane leaves the scan targets. */
+/** Consecutive unreadable scans after which an unpublished lane leaves the scan targets (multi-DB mode). */
 const RETIRE_AFTER = 3
-/** How often a retired lane is probed for coming back. */
+/** How often a retired lane is probed for coming back (multi-DB mode). */
 const RETIRED_PROBE_MS = 30_000
 const STICKY_MAX = 32768
 const STICKY_PERSIST_MAX = 16384
@@ -236,8 +241,11 @@ function bareId(id) {
  * request whose spelling differs from the indexed one looks like a brand-new
  * conversation, and a new conversation is either assigned to a fresh lane or —
  * when its body is over `homeMaxBytes` — parked on the default instance. Both
- * outcomes give the conversation a **second** copy of state, which is exactly
- * the split-brain bili refuses to work with.
+ * outcomes give the same conversation two sticky entries (and potentially two
+ * live writers), which is exactly the split-brain contest bili detects (#3923).
+ *
+ * The store itself is shared by all instances, so this is about live writers,
+ * not about losing persisted conversation state.
  *
  * @param {string} id Conversation id in any spelling.
  * @returns {string[]} Distinct spellings, the given one first.
@@ -302,6 +310,9 @@ export function detectBiliInstall(configured, ambient = {}) {
  * @param {object} options Router options.
  * @param {number} options.port Port to bind on loopback.
  * @param {number} options.homePort bili's own instance (its lane port).
+ * @param {boolean} [options.sharedStore] True when all instances share one bili
+ *   sessions directory (single DB); false for one `BILI_SESSIONS_DIR` per lane
+ *   (multi DB). Defaults to true.
  * @param {string} [options.stateDir] Where the sticky map is persisted.
  * @param {number} [options.homeMaxBytes] Largest first-sight model body allowed onto a lane.
  * @param {number} [options.indexTtlMs] How long an ownership scan stays fresh.
@@ -317,6 +328,7 @@ export function detectBiliInstall(configured, ambient = {}) {
 export function startBiliRouter({
   port,
   homePort,
+  sharedStore = true,
   stateDir,
   homeMaxBytes = DEFAULT_HOME_MAX_BYTES,
   indexTtlMs = INDEX_TTL_MS,
@@ -368,9 +380,8 @@ export function startBiliRouter({
    */
   let ownerDownHandler = null
   /**
-   * Bytes of stored state per lane port, published by the pool host.
-   *
-   * Empty until the host supplies it; assignment then falls back to hashing.
+   * Bytes of stored state per lane port (multi-DB mode only). Empty in shared
+   * mode; assignment then uses the fixed hash slot.
    * @type {Map<number, number>}
    */
   let laneWeights = new Map()
@@ -451,12 +462,9 @@ export function startBiliRouter({
   /**
    * Assign a lane to a conversation this router has never seen.
    *
-   * With per-lane weights published, the lightest lane wins: what has to stay
-   * balanced is stored bytes, not conversation count — one long conversation can
-   * outweigh twenty short ones, and a pure hash happily stacks the long ones on
-   * one instance. Ties, and the no-weights case, fall back to a fixed slot count
-   * rather than the live lane count, so publishing fewer lanes cannot reshuffle
-   * which slot an id hashes to.
+   * All lanes share one `index.db`, so there is no per-lane stored size to
+   * balance. A fixed slot count spreads conversations evenly and, unlike the live
+   * lane count, keeps a conversation's slot stable when fewer lanes are published.
    *
    * @param {string} id Conversation id.
    * @returns {number} Chosen lane port.
@@ -464,7 +472,7 @@ export function startBiliRouter({
   const assign = (id) => {
     const slot = hashKey(id) % SLOT_COUNT
     let chosen = lanes[slot % lanes.length]
-    if (laneWeights.size > 0) {
+    if (!sharedStore && laneWeights.size > 0) {
       let bestWeight = Number.POSITIVE_INFINITY
       for (let offset = 0; offset < lanes.length; offset += 1) {
         const port = lanes[(slot + offset) % lanes.length]
@@ -495,7 +503,7 @@ export function startBiliRouter({
     scheduleSave()
   }
 
-  // ── 归属扫描：这条会话的状态到底在哪台 ───────────────────────────────────────
+  // ── 共享索引：这条会话是否已存在（只读默认实例） ─────────────────────────────
   /**
    * Read a JSON document from a loopback port with a hard deadline.
    * @param {number} target Port to read from.
@@ -551,11 +559,11 @@ export function startBiliRouter({
 
   /** @type {Map<string, {port: number, requests: number}>} */
   let ownerMap = new Map()
-  /** Conversation titles from the last scan, keyed by both id spellings. */
+  /** Conversation titles from the last shared-index read, keyed by both id spellings. */
   let titleMap = new Map()
   /**
-   * Per-port outcome of the last scan, so health checks can reuse it instead of
-   * asking every instance for its session index a second time.
+   * Outcome of the last shared-index read (default instance), so callers can see
+   * whether the existence check/title source is currently readable.
    * @type {Map<number, {ok: boolean, ms: number}>}
    */
   let scanPorts = new Map()
@@ -564,22 +572,15 @@ export function startBiliRouter({
   let ownerComplete = false
   /** @type {Promise<boolean>|null} */
   let ownerInFlight = null
-  /** Every lane port ever published, so a momentarily unhealthy lane is still scanned. */
+  /** Every lane port ever published (multi-DB mode), so unhealthy lanes are still scanned. */
   const seenLanes = new Set()
-  /** Consecutive scans that could not read a port's index. */
+  /** Consecutive scans that could not read a port's index (multi-DB mode). */
   const unreadable = new Map()
   /** Ports dropped from `seenLanes`; probed at most once per `RETIRED_PROBE_MS`. */
   const retired = new Map()
-  /**
-   * Conversations the last scan found on more than one instance.
-   *
-   * A split means two instances each hold part of the history, so neither can
-   * replay a turn byte-exactly; the router keeps sending to one of them and
-   * reports the rest instead of silently interleaving them.
-   * @type {Map<string, Array<{port: number, requests: number}>>}
-   */
+  /** Conversations found on more than one instance (multi-DB mode). */
   let splitMap = new Map()
-  /** Splits already logged, so one split is reported once instead of every scan. */
+  /** Splits already logged, so one split is reported once. */
   const reportedSplits = new Set()
   /** Last ledger reset per conversation, so a fault storm cannot rewrite it repeatedly. */
   const egressResetAt = new Map()
@@ -608,17 +609,33 @@ export function startBiliRouter({
     egressResetAt.set(id, now)
     const bare = bareId(id)
     const spellings = [...new Set([id, bare, `session-${bare}`])]
+    let accepted = false
     for (const sessionId of spellings) {
       try {
         const res = await readJsonPost(port, EGRESS_RESET_PATH, { sessionId }, EGRESS_RESET_TIMEOUT_MS)
-        if (res.status >= 200 && res.status < 300 && /"sessionLoaded"\s*:\s*true/.test(res.body.toString('utf8'))) {
+        if (res.status < 200 || res.status >= 300) continue
+        let parsed = null
+        try {
+          parsed = JSON.parse(res.body.toString('utf8'))
+        } catch {
+          /* 2xx 非 JSON 也算接口接受 */
+        }
+        if (parsed !== null && parsed?.ok === false) continue
+        if (parsed?.hadLog === true || parsed?.sessionLoaded === true) {
           stats.egressResets += 1
           log(`egress 账本已清：${sessionId} @ ${port}`)
           return true
         }
+        accepted = true
       } catch {
         /* 换一种写法再试；都失败就交给日志看护兜底 */
       }
+    }
+    if (accepted) {
+      // 共享库多进程下 responder 的 `sessionLoaded` 可能为 false，只要 reset 2xx 被接受即可。
+      stats.egressResets += 1
+      log(`egress 账本 reset 已被接受：${id} @ ${port}`)
+      return true
     }
     log(`egress 账本清不掉：${id} @ ${port}（三种 id 写法都没被接受）`)
     return false
@@ -652,117 +669,179 @@ export function startBiliRouter({
   }
 
   /**
-   * Read every instance's session index.
+   * Read the shared session index once from the default instance.
    *
-   * @returns {Promise<boolean>} True when at least one index was readable; the
-   *   `ownerComplete` flag says whether all of them were.
+   * Every lane opens the same `index.db`, so all of them return the same rows.
+   * Scanning each lane and interpreting the copies as ownership claims would mark
+   * every conversation as split across every instance. One read answers both
+   * "does this conversation already exist" and "what is its title".
+   *
+   * @returns {Promise<boolean>} True when the shared index was readable.
+   */
+  const refreshSharedOwners = async () => {
+    const startedAt = Date.now()
+    try {
+      const res = await readJson(homePort, INDEX_PATH, INDEX_TIMEOUT_MS)
+      if (res.status < 200 || res.status >= 300) {
+        ownerOk = false
+        ownerComplete = false
+        scanPorts = new Map([[homePort, { ok: false, ms: Date.now() - startedAt }]])
+        return false
+      }
+      const parsed = JSON.parse(res.body.toString('utf8'))
+      const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : []
+      /** @type {Map<string, {port: number, requests: number}>} */
+      const next = new Map()
+      /** @type {Map<string, string>} */
+      const nextTitles = new Map()
+      for (const session of sessions) {
+        const id = cleanId(session?.id)
+        if (id === '') continue
+        const key = bareId(id)
+        const title = typeof session?.title === 'string' ? session.title.trim() : ''
+        if (title !== '') {
+          nextTitles.set(id, title)
+          if (key !== id) nextTitles.set(key, title)
+        }
+        const requests = Number.isFinite(Number(session?.requests)) ? Number(session.requests) : 0
+        // 归属表按裸 id 记并把所有已有会话指向默认实例：共享库里没有"哪台持有"
+        // 这个问题；粘性已钉在 lane 的会话优先走粘性，其余已有会话留在默认实例。
+        const current = next.get(key)
+        if (current === undefined || requests > current.requests) next.set(key, { port: homePort, requests })
+      }
+      ownerMap = next
+      titleMap = nextTitles
+      scanPorts = new Map([[homePort, { ok: true, ms: Date.now() - startedAt }]])
+      ownerAt = Date.now()
+      ownerOk = true
+      ownerComplete = true
+      return true
+    } catch {
+      ownerOk = false
+      ownerComplete = false
+      scanPorts = new Map([[homePort, { ok: false, ms: Date.now() - startedAt }]])
+      return false
+    }
+  }
+
+  /**
+   * Read every instance's session index (multi-DB mode). Each lane owns a
+   * separate `BILI_SESSIONS_DIR`, so the owner scan can attribute a conversation
+   * to the lane that actually holds its rows.
+   *
+   * @returns {Promise<boolean>} True when at least one index was readable;
+   *   `ownerComplete` says whether all of them were.
+   */
+  const refreshIsolatedOwners = async () => {
+    const targets = [homePort, ...[...seenLanes].filter((port) => port !== homePort)]
+    const rows = await Promise.all(targets.map(async (target) => {
+      const startedAt = Date.now()
+      try {
+        const res = await readJson(target, INDEX_PATH, INDEX_TIMEOUT_MS)
+        if (res.status < 200 || res.status >= 300) {
+          return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
+        }
+        const parsed = JSON.parse(res.body.toString('utf8'))
+        return {
+          target,
+          ok: true,
+          sessions: Array.isArray(parsed?.sessions) ? parsed.sessions : [],
+          ms: Date.now() - startedAt,
+        }
+      } catch {
+        return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
+      }
+    }))
+    const readable = rows.filter((row) => row.ok)
+    if (readable.length === 0) {
+      ownerOk = false
+      ownerComplete = false
+      scanPorts = new Map(rows.map((row) => [row.target, { ok: false, ms: row.ms }]))
+      return false
+    }
+    /** @type {Map<string, {port: number, requests: number}>} */
+    const next = new Map()
+    /** @type {Map<string, string>} */
+    const nextTitles = new Map()
+    /** Every instance that reports a conversation, keyed by the bare id. */
+    const copies = new Map()
+    for (const row of readable) {
+      for (const session of row.sessions) {
+        const id = cleanId(session?.id)
+        if (id === '') continue
+        const key = bareId(id)
+        const title = typeof session?.title === 'string' ? session.title.trim() : ''
+        if (title !== '') {
+          nextTitles.set(id, title)
+          if (key !== id) nextTitles.set(key, title)
+        }
+        const requests = Number.isFinite(Number(session?.requests)) ? Number(session.requests) : 0
+        // 归属表按裸 id 记：同一个会话在索引里可能写成 `session-<uuid>`，而请求
+        // 带的是裸 uuid。只按索引那一种写法记，另一半流量就会把它当成新会话。
+        const current = next.get(key)
+        if (current === undefined || requests > current.requests) next.set(key, { port: row.target, requests })
+        const perPort = copies.get(key) ?? new Map()
+        perPort.set(row.target, Math.max(perPort.get(row.target) ?? 0, requests))
+        copies.set(key, perPort)
+      }
+    }
+    // 分裂会话：两台各持一部分历史，任何一台都拼不回字节一致的回合。挑一台当唯一归属
+    // （优先粘性里已经在喂的那台，否则请求数最多），并把两种 id 写法都钉到它上面，
+    // 否则请求带哪种写法就会喂到哪台，两份状态继续互相覆盖。副本一律不动，只认归属。
+    /** @type {Map<string, Array<{port: number, requests: number}>>} */
+    const nextSplits = new Map()
+    for (const [key, perPort] of copies) {
+      if (perPort.size < 2) continue
+      const list = [...perPort.entries()].map(([port, requests]) => ({ port, requests }))
+      const stuck = stickyPort(key)
+      const pinned = stuck !== undefined && list.some((copy) => copy.port === stuck) ? stuck : undefined
+      const owner = pinned ?? list.reduce((best, copy) => (copy.requests > best.requests ? copy : best), list[0]).port
+      const requests = Math.max(...list.map((copy) => copy.requests))
+      next.set(key, { port: owner, requests })
+      nextSplits.set(key, list)
+      if (reportedSplits.has(key)) continue
+      reportedSplits.add(key)
+      stats.splits += 1
+      log(`会话分裂：${key} 同时存在于 ${list.map((copy) => `${copy.port}(${copy.requests})`).join('、')}；只喂 ${owner}，其余副本保留但不再接收新回合`)
+    }
+    splitMap = nextSplits
+    // 永久读不到、且已经不在发布列表里的 lane 移出扫描目标：留着它会让「读不全」永远成立，
+    // 新会话就再也分不到 lane 了。仍在发布列表里的不归这里管——健康探测摘掉它之后才轮到退役。
+    for (const row of rows) {
+      if (row.ok) {
+        unreadable.delete(row.target)
+        continue
+      }
+      if (row.target === homePort || lanes.includes(row.target)) continue
+      const streak = (unreadable.get(row.target) ?? 0) + 1
+      if (streak < RETIRE_AFTER) {
+        unreadable.set(row.target, streak)
+        continue
+      }
+      seenLanes.delete(row.target)
+      unreadable.delete(row.target)
+      retired.set(row.target, Date.now())
+      log(`归属扫描：lane ${row.target} 连续 ${RETIRE_AFTER} 次读不到索引且已不在发布列表里，移出扫描目标（每 ${Math.round(RETIRED_PROBE_MS / 1000)} 秒试探一次，回来就重新纳入）`)
+    }
+    ownerMap = next
+    titleMap = nextTitles
+    scanPorts = new Map(rows.map((row) => [row.target, { ok: row.ok, ms: row.ms }]))
+    ownerAt = Date.now()
+    ownerOk = true
+    ownerComplete = rows.every((row) => row.ok || retired.has(row.target))
+    void probeRetired()
+    return true
+  }
+
+  /**
+   * Refresh the owner map using the configured store topology.
+   * @returns {Promise<boolean>} Whether the read produced a usable map.
    */
   const refreshOwners = () => {
     if (ownerInFlight !== null) return ownerInFlight
-    const targets = [homePort, ...[...seenLanes].filter((port) => port !== homePort)]
     ownerInFlight = (async () => {
       try {
-        const rows = await Promise.all(targets.map(async (target) => {
-          const startedAt = Date.now()
-          try {
-            const res = await readJson(target, INDEX_PATH, INDEX_TIMEOUT_MS)
-            if (res.status < 200 || res.status >= 300) {
-              return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
-            }
-            const parsed = JSON.parse(res.body.toString('utf8'))
-            return {
-              target,
-              ok: true,
-              sessions: Array.isArray(parsed?.sessions) ? parsed.sessions : [],
-              ms: Date.now() - startedAt,
-            }
-          } catch {
-            return { target, ok: false, sessions: [], ms: Date.now() - startedAt }
-          }
-        }))
-        const readable = rows.filter((row) => row.ok)
-        if (readable.length === 0) {
-          ownerOk = false
-          ownerComplete = false
-          scanPorts = new Map(rows.map((row) => [row.target, { ok: false, ms: row.ms }]))
-          return false
-        }
-        /** @type {Map<string, {port: number, requests: number}>} */
-        const next = new Map()
-        /** @type {Map<string, string>} */
-        const nextTitles = new Map()
-        /** Every instance that reports a conversation, keyed by the bare id. */
-        const copies = new Map()
-        for (const row of readable) {
-          for (const session of row.sessions) {
-            const id = cleanId(session?.id)
-            if (id === '') continue
-            const key = bareId(id)
-            const title = typeof session?.title === 'string' ? session.title.trim() : ''
-            if (title !== '') {
-              nextTitles.set(id, title)
-              if (key !== id) nextTitles.set(key, title)
-            }
-            const requests = Number.isFinite(Number(session?.requests)) ? Number(session.requests) : 0
-            // 归属表按裸 id 记：同一个会话在索引里可能写成 `session-<uuid>`，而请求
-            // 带的是裸 uuid。只按索引那一种写法记，另一半流量就会把它当成新会话。
-            const current = next.get(key)
-            // 已经分裂过的会话认请求数最多的那台：那台才是在跑的状态。
-            if (current === undefined || requests > current.requests) next.set(key, { port: row.target, requests })
-            const perPort = copies.get(key) ?? new Map()
-            perPort.set(row.target, Math.max(perPort.get(row.target) ?? 0, requests))
-            copies.set(key, perPort)
-          }
-        }
-        // 分裂会话：两台各持一部分历史，任何一台都拼不回字节一致的回合。挑一台当唯一归属
-        // （优先粘性里已经在喂的那台，否则请求数最多），并把两种 id 写法都钉到它上面，
-        // 否则请求带哪种写法就会喂到哪台，两份状态继续互相覆盖。副本一律不动，只认归属。
-        /** @type {Map<string, Array<{port: number, requests: number}>>} */
-        const nextSplits = new Map()
-        for (const [key, perPort] of copies) {
-          if (perPort.size < 2) continue
-          const list = [...perPort.entries()].map(([port, requests]) => ({ port, requests }))
-          const stuck = stickyPort(key)
-          const pinned = stuck !== undefined && list.some((copy) => copy.port === stuck) ? stuck : undefined
-          const owner = pinned ?? list.reduce((best, copy) => (copy.requests > best.requests ? copy : best), list[0]).port
-          const requests = Math.max(...list.map((copy) => copy.requests))
-          next.set(key, { port: owner, requests })
-          nextSplits.set(key, list)
-          if (reportedSplits.has(key)) continue
-          reportedSplits.add(key)
-          stats.splits += 1
-          log(`会话分裂：${key} 同时存在于 ${list.map((copy) => `${copy.port}(${copy.requests})`).join('、')}；只喂 ${owner}，其余副本保留但不再接收新回合`)
-        }
-        splitMap = nextSplits
-        // 永久读不到、且已经不在发布列表里的 lane 移出扫描目标：留着它会让「读不全」永远成立，
-        // 新会话就再也分不到 lane 了。仍在发布列表里的不归这里管——健康探测摘掉它之后才轮到退役。
-        for (const row of rows) {
-          if (row.ok) {
-            unreadable.delete(row.target)
-            continue
-          }
-          if (row.target === homePort || lanes.includes(row.target)) continue
-          const streak = (unreadable.get(row.target) ?? 0) + 1
-          if (streak < RETIRE_AFTER) {
-            unreadable.set(row.target, streak)
-            continue
-          }
-          seenLanes.delete(row.target)
-          unreadable.delete(row.target)
-          retired.set(row.target, Date.now())
-          log(`归属扫描：lane ${row.target} 连续 ${RETIRE_AFTER} 次读不到索引且已不在发布列表里，移出扫描目标（每 ${Math.round(RETIRED_PROBE_MS / 1000)} 秒试探一次，回来就重新纳入）`)
-        }
-        ownerMap = next
-        titleMap = nextTitles
-        scanPorts = new Map(rows.map((row) => [row.target, { ok: row.ok, ms: row.ms }]))
-        ownerAt = Date.now()
-        ownerOk = true
-        // 判定「读全了没有」要看**退出扫描之后**还剩几台读不到：本次扫描里刚退役掉的那台
-        // 已经不在目标集合里了，再把它算进"读不全"会让这一轮白白拒绝分流，而且下一轮才
-        // 恢复正常——这台实例自己要等一个请求周期才能用上。
-        ownerComplete = rows.every((row) => row.ok || retired.has(row.target))
-        void probeRetired()
-        return true
+        return sharedStore ? await refreshSharedOwners() : await refreshIsolatedOwners()
       } finally {
         ownerInFlight = null
       }
@@ -771,7 +850,9 @@ export function startBiliRouter({
   }
 
   /**
-   * Look up which instance already holds a conversation.
+   * Look up whether a conversation already exists in the shared store. The
+   * returned port is always the default instance (sticky routing overrides it for
+   * conversations already pinned to a lane).
    * @param {string} id Conversation id.
    * @returns {Promise<{ok: boolean, complete: boolean, port: number|undefined}>} Lookup result.
    */
@@ -1107,19 +1188,16 @@ export function startBiliRouter({
    *
    * The policy is the whole point of this function. A lane refusing the
    * connection is the one moment where it is tempting to just send the request
-   * somewhere else — and for a conversation that already has folded state on
-   * that lane, "somewhere else" means the default instance grows a **second**
-   * copy of the same conversation. bili then reports `split-brain` and, because
-   * fold decisions are invisible across instances, the next turn is forwarded
-   * with the history replayed raw: on a session that had already been folded
-   * down to a few hundred KiB that is megabytes of un-compressed context, which
-   * is exactly how a 2M-token body reaches an upstream with a 1M window and
-   * comes back as `context window exceeds limit`.
+   * somewhere else — but the shared `index.db` does NOT make that safe while the
+   * pinned owner may still be alive: two instances serving the same session
+   * concurrently compete over its rows (#3923, split-brain). Conversation data
+   * stays intact in the shared store either way; what has to be protected is the
+   * single live writer and its in-memory fold state / prefix cache.
    *
    * So:
-   * - `fail` — the conversation is pinned to that instance (sticky, or adopted
-   *   from an index). Retry the owner, then answer 503 and tell the pool to
-   *   repair it. Never touch another instance, never rewrite the pin.
+   * - `fail` — the conversation is pinned to that instance. Retry the owner, then
+   *   answer 503 and tell the pool to repair it. Never touch another instance,
+   *   never rewrite the pin; the history remains safe in the shared index.
    * - `repin` — a conversation that was *just* assigned to a lane and has no
    *   state anywhere yet. The default instance is a safe home for it, and it is
    *   re-pinned there so it cannot flip back later and end up on two instances.
@@ -1153,7 +1231,7 @@ export function startBiliRouter({
     const detail = String(lastError?.message ?? lastError)
     if (refusal === 'fail') {
       stats.ownerDown += 1
-      log(`归属实例 ${target} 拒连（${detail}）：这条会话的折叠状态只在它上面，绝不改发默认实例（那会造出第二份状态）；已通知池立刻修复`)
+      log(`归属实例 ${target} 拒连（${detail}）：绝不改发默认实例（避免与原实例并发写同一会话，触发 bili split-brain）；会话数据仍在共享库中；已通知池立刻修复`)
       if (ownerDownHandler !== null) {
         try {
           ownerDownHandler(target)
@@ -1323,7 +1401,7 @@ export function startBiliRouter({
         return
       }
       // 那台没通过健康探测也先试它；连接建不起来时**如实失败**（`refusal: 'fail'`），
-      // 绝不改发默认实例——那等于给这条会话造出第二份状态。
+      // 绝不改发默认实例——原实例可能仍活着，两个写者会争同一会话。
       if (usable(owner)) stats.controlLane += 1
       else {
         stats.degradedHome += 1
@@ -1363,8 +1441,8 @@ export function startBiliRouter({
         return
       }
       // 归属没变，只是那台此刻没应答：仍然先试它，连接建不起来就**如实失败**，
-      // 并且**绝不改写粘性**。改发默认实例等于把会话撕成两份，两边各折一遍、
-      // 前缀缓存互相作废，而折叠状态丢了的那一轮会把整段历史原样发给上游。
+      // 并且**绝不改写粘性**。会话数据在共享库里不会丢，但改发默认实例可能让
+      // 原实例与默认实例并发写同一会话；先由池把原实例修回来。
       stats.degradedHome += 1
       stats.ownerTried += 1
       await forward(req, res, known, body, null, { ...replay, refusal: 'fail' })
@@ -1373,7 +1451,7 @@ export function startBiliRouter({
 
     const scan = await ownerAnywhere(id)
     if (scan.port !== undefined) {
-      // 这条会话已经在某台上有状态（粘性表丢了、或是路由重启后第一次见它）：认领，别新分配。
+      // 索引里已经有这条会话（粘性表丢了、或是路由重启后第一次见它）：认领，别新分配。
       adopt(id, scan.port)
       stats.adoptedOwner += 1
       if (scan.port === homePort) {
@@ -1383,7 +1461,6 @@ export function startBiliRouter({
         return
       }
       if (!usable(scan.port)) {
-        // 同上：认领来的归属同样只试它，连接建不起来就如实失败。
         stats.degradedHome += 1
         stats.ownerTried += 1
         await forward(req, res, scan.port, body, null, { ...replay, refusal: 'fail' })
@@ -1394,8 +1471,7 @@ export function startBiliRouter({
       return
     }
 
-    // 索引读不全（或全读不到）时不给新会话分配 lane：它可能就住在那台没应答的实例上，
-    // 分配过去只会造出第二份状态。留在默认实例是安全的一侧。
+    // 共享索引读不到时无法判断它是不是老会话，不给新会话分配 lane，留在默认实例。
     if (!scan.ok || !scan.complete || lanes.length === 0) {
       stats.modelHome += 1
       stats.keptNoIndex += 1
@@ -1418,7 +1494,7 @@ export function startBiliRouter({
     stats.modelRouted += 1
     const target = assign(id)
     // 新会话在哪儿都没有状态：分到的 lane 拒连时改由默认实例接手，并把它改钉在默认实例，
-    // 免得它下一轮又回到那台、两台各长出一份状态。
+    // 免得它下一轮又被分回那台不可用的 lane。
     await forward(req, res, target, body, null, { ...replay, refusal: 'repin', id })
   }
 
@@ -1495,15 +1571,14 @@ export function startBiliRouter({
      * decides which instances may take traffic right now.
      *
      * @param {number[]} ports Healthy lane ports.
-     * @param {Record<number, number>} [weights] Stored bytes per lane port, used to
-     *   spread new conversations towards the lightest instance. Omit to keep the
-     *   previous weights; pass an empty object to drop them.
+     * @param {Record<number, number>} [weights] Per-lane stored bytes (multi-DB
+     *   mode only); ignored when all lanes share one `index.db`.
      * @returns {void}
      */
     setLanes(ports, weights) {
       lanes = ports.filter((value) => Number.isInteger(value) && value > 0)
       for (const value of lanes) seenLanes.add(value)
-      if (weights === undefined) return
+      if (sharedStore || weights === undefined) return
       const next = new Map()
       for (const value of lanes) {
         const weight = weights[value] ?? weights[String(value)]
@@ -1522,12 +1597,8 @@ export function startBiliRouter({
       ownerDownHandler = typeof handler === 'function' ? handler : null
     },
     /**
-     * Per-instance index read results, refreshed when older than the index TTL.
-     *
-     * The pool's health check calls this instead of probing each instance itself:
-     * the scan already pays for one index read per instance, and bili answers it
-     * from synchronous storage work, so a second read per health tick is pure
-     * contention.
+     * Shared-index read result, refreshed when older than the index TTL. With one
+     * `index.db` only the default instance is queried.
      *
      * @returns {Promise<{at: number, ports: Record<string, {ok: boolean, ms: number}>}>} Scan result.
      */
@@ -1540,8 +1611,8 @@ export function startBiliRouter({
     },
     /** @returns {object} Live router status. */
     status: () => {
-      // 会话名来自归属扫描，而扫描平时只在有请求要判归属时才跑。设置页只读状态、不发流量，
-      // 所以这里在扫描过期时后台补一次，下一次轮询就能显示名字；不阻塞本次返回。
+      // 会话名来自共享索引，而索引平时只在有请求判会话是否存在时才读。设置页只读状态、不发流量，
+      // 所以这里在索引过期时后台补一次，下一次轮询就能显示名字；不阻塞本次返回。
       if (refreshOnStatus && indexTtlMs > 0 && !(ownerOk && Date.now() - ownerAt <= statusRefreshMs)) {
         void refreshOwners()
       }
@@ -1575,6 +1646,7 @@ export function startBiliRouter({
         unmatched: stats.unmatched,
         errors: stats.errors,
         lastError: stats.lastError,
+        sharedStore,
         byPort: { ...stats.byPort },
         sticky: sticky.size,
         scan: {
@@ -1589,12 +1661,16 @@ export function startBiliRouter({
         indexOk: ownerOk,
         indexComplete: ownerComplete,
         indexedSessions: ownerMap.size,
-        splitSessions: [...splitMap.entries()].slice(0, 50).map(([id, copies]) => ({
-          id,
-          title: titleMap.get(id) ?? titleMap.get(`session-${id}`) ?? '',
-          copies: copies.map((copy) => ({ port: copy.port, requests: copy.requests })),
-        })),
-        retiredLanes: [...retired.keys()],
+        // Shared store: every instance reads the same rows, so cross-instance
+        // "copies" cannot be attributed to one lane. Kept empty for API stability.
+        splitSessions: sharedStore
+          ? []
+          : [...splitMap.entries()].slice(0, 50).map(([id, copies]) => ({
+            id,
+            title: titleMap.get(id) ?? titleMap.get(`session-${id}`) ?? '',
+            copies: copies.map((copy) => ({ port: copy.port, requests: copy.requests })),
+          })),
+        retiredLanes: sharedStore ? [] : [...retired.keys()],
         startedAt: stats.startedAt,
       }
     },

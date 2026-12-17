@@ -72,12 +72,13 @@
  * 正文是明文，只是路径名对不上，所以真正的解法是把请求改道成 bili 认得的协议跑一趟
  * （见 doubao-compress-shim.mjs / trae-compress-shim.mjs），而不是认命降级。
  */
+import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 // CodeArts 凭据镜像：把 dsh-codearts 轮换中的 AK/SK 持续写进 billion-context 重签用的 ref
 // （见 codearts-resign-bridge.mjs 顶部）。原先是一个独立插件，并入本插件后由这里挂载。
 import { startCodeartsResignBridge, normalizeIntervalSeconds } from './codearts-resign-bridge.mjs'
@@ -125,6 +126,8 @@ import { startMetricsWriter } from './metrics-writer.mjs'
 // 必须静态导入——它要在 bili 的插件完成附着校验**之前**同步绑好端口并宣告
 // BILLION_CONTEXT_ATTACH，动态 import 的那一拍就可能来不及。
 import { detectBiliInstall, DEFAULT_HOME_MAX_BYTES } from './bili-router.mjs'
+// bili egress 账本找回：按当前实例清掉冲突会话的账本，见 bili-egress-recovery.mjs 顶部。
+import { resetBiliEgress } from './bili-egress-recovery.mjs'
 // 路由本体跑在独立线程里（见 bili-router-thread.mjs 顶部）：同一个进程内换线程，
 // 静态导入同样成立，而每请求那一跳不再和宿主的事件循环抢时间。
 import { startBiliRouterThread } from './bili-router-thread.mjs'
@@ -1233,6 +1236,13 @@ export function apply(ctx, config = {}) {
   if (biliPoolRaw !== undefined && typeof biliPoolRaw !== 'boolean') {
     ctx.logger.warn(`[model-failover] config.biliPool=${JSON.stringify(biliPoolRaw)} 非法（需布尔值），回退 false`)
   }
+  // 存储拓扑：true（出厂）= 所有实例共用一个本地 index.db（关池不丢会话）；
+  // false = 每个 lane 独立 BILI_SESSIONS_DIR，隔离写锁但关池后 lane 会话对默认实例不可见。
+  const biliPoolSharedStoreRaw = config.biliPoolSharedStore
+  const biliPoolSharedStore = typeof biliPoolSharedStoreRaw === 'boolean' ? biliPoolSharedStoreRaw : true
+  if (biliPoolSharedStoreRaw !== undefined && typeof biliPoolSharedStoreRaw !== 'boolean') {
+    ctx.logger.warn(`[model-failover] config.biliPoolSharedStore=${JSON.stringify(biliPoolSharedStoreRaw)} 非法（需布尔值），回退 true`)
+  }
   const biliPoolLanesRaw = config.biliPoolLanes
   const biliPoolLanes = Number.isInteger(biliPoolLanesRaw) && biliPoolLanesRaw >= 1 && biliPoolLanesRaw <= 16 ? biliPoolLanesRaw : 2
   if (biliPoolLanesRaw !== undefined && biliPoolLanes !== biliPoolLanesRaw) {
@@ -1264,8 +1274,8 @@ export function apply(ctx, config = {}) {
     ctx.logger.warn(`[model-failover] config.biliPoolHomeMaxBytes=${JSON.stringify(biliPoolHomeMaxBytesRaw)} 非法（需正整数），回退 ${DEFAULT_HOME_MAX_BYTES}`)
   }
   // 状态根：每个 lane 一个子目录，池清单 pool.json 与粘性表 sticky.json 也在这里。
-  // 与 bili 自己的 sessions.dir 同根不同文件（lane 在子目录里），不会和宿主自带的
-  // 那个 index.db 抢写。
+  // 共享库模式下 lane 的 sessions 子目录不再使用（旧库留档）；隔离模式才在各 lane 子目录下
+  // 建独立 index.db，此时它不会再和宿主自带的那个库抢写。
   const biliPoolStateDir = typeof config.biliPoolStateDir === 'string' && config.biliPoolStateDir.trim()
     ? config.biliPoolStateDir.trim()
     : join(process.env['DSH_HOME'] || join(homedir(), '.dsh'), 'bili-state')
@@ -1674,7 +1684,7 @@ export function apply(ctx, config = {}) {
     // 与局域网网关同一套语义：设置页改过就以存下的值为准，改完立刻重建池、不必重启宿主。
     biliPool: null, biliPoolLanes: null, biliPoolBasePort: null, biliPoolLanePort: null,
     biliPoolStateDir: null, biliPoolHealthMs: null, biliPoolRouterPort: null, biliPoolHomeMaxBytes: null,
-    biliPoolPageCacheKib: null,
+    biliPoolPageCacheKib: null, biliPoolSharedStore: null,
     // 账号换号开关：null = 跟随 config 的出厂值（默认关闭），改过就以存下的值为准。
     ofmAccountHandoff: null,
     ofmSwitchOnTurnEnd: null,
@@ -1731,7 +1741,7 @@ export function apply(ctx, config = {}) {
    * 每次启停/读状态都重新算一遍，所以设置页里改完立刻生效，不必重启宿主。
    * 非法值一律当成「没覆盖」而不是报错：池的旋钮不该让插件起不来。
    *
-   * @returns {{enabled: boolean, lanes: number, basePort: number, lanePort: number, routerPort: number, homeMaxBytes: number, healthMs: number, stateDir: string, script: string, pageCacheKib: number}}
+   * @returns {{enabled: boolean, lanes: number, basePort: number, lanePort: number, routerPort: number, homeMaxBytes: number, healthMs: number, stateDir: string, script: string, pageCacheKib: number, sharedStore: boolean}}
    *   生效的池参数。
    */
   function biliPoolEffective() {
@@ -1740,6 +1750,7 @@ export function apply(ctx, config = {}) {
       (Number.isInteger(value) && value >= min && value <= max ? value : fallback)
     return {
       enabled: pickBool(settings.biliPool, biliPoolEnabled),
+      sharedStore: pickBool(settings.biliPoolSharedStore, biliPoolSharedStore),
       lanes: pickInt(settings.biliPoolLanes, biliPoolLanes, 1, 16),
       basePort: pickInt(settings.biliPoolBasePort, biliPoolBasePort, 1, 65535),
       lanePort: pickInt(settings.biliPoolLanePort, biliPoolLanePort, 1, 65535),
@@ -2770,6 +2781,53 @@ export function apply(ctx, config = {}) {
     if (!failure) return false
     if (String(failure.code ?? '').toUpperCase() === 'EGRESS_IDENTITY') return true
     return /egress_identity/.test(String(failure.message ?? ''))
+  }
+
+  /** 同一会话本轮是否已经清过账本并重试，防止 400 循环把一轮拖死。 */
+  const egressRecoveryAt = new Map()
+  const EGRESS_RECOVERY_COOLDOWN_MS = 30_000
+
+  /**
+   * egress_identity 的现场恢复：清掉该会话在 bili 实例上的 egress 账本。
+   *
+   * 同一会话同一轮只允许恢复一次；重试后仍撞上同样的 400 就收尾，交给用户重发。
+   * 多实例池关闭时错误来自 bili 自己的 lane（例如 18794），不再依赖池启用的日志看护。
+   *
+   * @param {any} agent Failing agent.
+   * @param {string} id Conversation id.
+   * @param {number|undefined} turn Current turn number.
+   * @param {string} provider Effective provider id.
+   * @param {string} model Current model name.
+   * @param {any} failure Failure object.
+   * @returns {Promise<'retried'|'already-retried'|'failed'>} What the caller should do.
+   */
+  async function recoverEgressIdentity(agent, id, turn, provider, model, failure) {
+    const now = Date.now()
+    const key = turn ?? -1
+    const prev = egressRecoveryAt.get(id)
+    if (prev !== undefined && prev.turn === key && now - prev.at < EGRESS_RECOVERY_COOLDOWN_MS) {
+      return 'already-retried'
+    }
+    if (egressRecoveryAt.size > 256) egressRecoveryAt.clear()
+    egressRecoveryAt.set(id, { turn: key, at: now })
+    let result
+    try {
+      result = await resetBiliEgress(id)
+    } catch (error) {
+      result = { ok: false, attempts: 0, error: String(error?.message ?? error) }
+    }
+    if (result?.ok === true) {
+      const detail = `reset ${result.port ?? '?'}${result.hadLog ? ' hadLog' : result.sessionLoaded ? ' sessionLoaded' : ''}`
+      noteFailure(agent, provider, failure, 'egress-identity-recovered', { model, detail })
+      ctx.logger.warn(`[model-failover] ${provider}/${model} 被 bili 以 egress_identity 拒绝：已清会话 ${id} 的 egress 账本（${detail}），本轮重试一次`)
+      return 'retried'
+    }
+    noteFailure(agent, provider, failure, 'egress-identity', {
+      model,
+      detail: result?.error ?? `reset 尝试 ${result?.attempts ?? 0} 次未成功`,
+    })
+    ctx.logger.warn(`[model-failover] ${provider}/${model} 被 bili 以 egress_identity 拒绝：未能清掉会话 ${id} 的 egress 账本（尝试 ${result?.attempts ?? 0} 次），本轮收尾`)
+    return 'failed'
   }
 
   /**
@@ -6280,14 +6338,18 @@ export function apply(ctx, config = {}) {
       return action
     }
 
-    // egress 身份冲突到此为止：不标模型失败（模型没坏）、不换号、不换模型、不排队续跑。
-    // 路由侧（bili-router）遇到同一个 400 会先清账本再原样重放一次，所以正常时这条
-    // 分支根本走不到；走到这里说明重放也没成，唯一有效动作是结束这一轮、让用户重发。
+    // egress 身份冲突：不标模型失败、不换号、不换模型、不排队续跑。
+    // 先清该会话的 bili egress 账本并原样重试一次；同一轮只允许一次，重试仍撞墙才收尾。
+    // 多实例池关闭时错误来自 bili 自己的 lane，这条路径同样生效。
     if (egressIdentity) {
-      noteFailure(agent, provider, failure, 'egress-identity', { model })
-      ctx.logger.warn(
-        `[model-failover] ${provider}/${model} 被 bili 以 egress_identity 拒绝（本轮字节未记账）：不换模型、不换账号、不续跑，直接收尾`,
-      )
+      const recovery = await recoverEgressIdentity(agent, id, turn, provider, model, failure)
+      if (recovery === 'retried') return { kind: 'retry' }
+      if (recovery === 'already-retried') {
+        noteFailure(agent, provider, failure, 'egress-identity', { model, detail: '清账后重试仍冲突' })
+        ctx.logger.warn(
+          `[model-failover] ${provider}/${model} 被 bili 以 egress_identity 拒绝：清账重试后仍冲突，本轮收尾、让用户重发`,
+        )
+      }
       return endTurn()
     }
 
@@ -6413,10 +6475,26 @@ export function apply(ctx, config = {}) {
       return
     }
     ctx.logger.warn(`[model-failover] ${current.provider}/${current.model} 请求未能发出（${failure.code}：${failure.message}），按模型失败路由`)
-    // 同一个 egress 身份冲突也可能从这里上来（请求没起来就抛）：同样是终态，
-    // 换模型只会拿同一份字节再撞一次，所以只记一笔就退出。
+    // 同一个 egress 身份冲突也可能从这里上来（请求没起来就抛）：换模型只会拿同一份字节
+    // 再撞一次；这里 best-effort 清账本，用户重发即可，本轮不路由、不标模型失败。
     if (isEgressIdentityFailure(failure)) {
-      noteFailure(agent, current.provider, failure, 'egress-identity', { model: current.model })
+      let result
+      try {
+        result = await resetBiliEgress(id)
+      } catch (error) {
+        result = { ok: false, attempts: 0, error: String(error?.message ?? error) }
+      }
+      if (result?.ok === true) {
+        const detail = `reset ${result.port ?? '?'}${result.hadLog ? ' hadLog' : result.sessionLoaded ? ' sessionLoaded' : ''}`
+        noteFailure(agent, current.provider, failure, 'egress-identity-recovered', { model: current.model, detail })
+        ctx.logger.warn(`[model-failover] ${current.provider}/${current.model} 被 bili 以 egress_identity 拒绝：已清会话 ${id} 的 egress 账本（${detail}），请重发本轮`)
+      } else {
+        noteFailure(agent, current.provider, failure, 'egress-identity', {
+          model: current.model,
+          detail: result?.error ?? `reset 尝试 ${result?.attempts ?? 0} 次未成功`,
+        })
+        ctx.logger.warn(`[model-failover] ${current.provider}/${current.model} 被 bili 以 egress_identity 拒绝：未能清掉会话 ${id} 的 egress 账本（尝试 ${result?.attempts ?? 0} 次）`)
+      }
       return
     }
     // 分组前端接管的外层失败：与 request-error 那条入口同一套收口——不记账、不换模型，
@@ -7884,6 +7962,14 @@ export function apply(ctx, config = {}) {
           settings.biliPool = body.enabled
           changed = true
         }
+        if ('sharedStore' in body) {
+          if (body.sharedStore !== null && typeof body.sharedStore !== 'boolean') {
+            sendJson(res, 400, { ok: false, error: 'sharedStore 需为布尔值，或 null 表示跟随 config' })
+            return
+          }
+          settings.biliPoolSharedStore = body.sharedStore
+          changed = true
+        }
         if ('lanes' in body) {
           if (!takeInt('biliPoolLanes', 1, 16, '实例数')) return
           changed = true
@@ -8829,6 +8915,43 @@ export function apply(ctx, config = {}) {
   let biliRouterNote = ''
   /** 最近一次 bili 安装检测结果（/status 直接回传，没装 bili 时界面要能看到原因）。 */
   let biliDetected = null
+  /** bili egress 日志看护子进程；只要装了 bili 就常驻，不再依赖多实例池开关。 */
+  let egressGuard = null
+
+  /**
+   * 起 bili egress 日志看护（单实例）。池关闭时 bili 自己的 lane 报错也由 host 侧
+   * 的清账重试兜底，这个看护负责日志里出现的、没有走到请求失败钩子的那类 400。
+   *
+   * @returns {void}
+   */
+  function startBiliEgressGuard() {
+    if (egressGuard !== null || process.env.BILI_EGRESS_GUARD === '0') return
+    let detected = biliDetected
+    if (detected === null) {
+      try {
+        detected = detectBiliInstall(biliPoolScript)
+      } catch {
+        detected = { installed: false }
+      }
+    }
+    if (detected?.installed !== true) return
+    try {
+      const script = join(dirname(fileURLToPath(import.meta.url)), 'bili-egress-guard.mjs')
+      const child = spawn(process.execPath, [script], {
+        cwd: dirname(script),
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      child.on('error', (error) => {
+        ctx.logger.warn(`[model-failover] bili egress 看护启动失败：${String(error?.message ?? error)}`)
+      })
+      child.unref()
+      egressGuard = child
+      ctx.logger.info(`[model-failover] bili egress 看护已启动（pid ${child.pid ?? '未知'}）`)
+    } catch (error) {
+      ctx.logger.warn(`[model-failover] bili egress 看护启动失败：${String(error?.message ?? error)}`)
+    }
+  }
   /**
    * 记下「本插件接管了附着宣告」，并把原值留给还原用。
    *
@@ -8912,7 +9035,7 @@ export function apply(ctx, config = {}) {
     // 上一次挂载可能没来得及还原环境变量（`void stopBiliPoolNow()` 不等待）。先把自己
     // 留下的那条收干净，否则它会被当成「原值」在绑定失败时原样还回去。
     if (ownedAttachValue !== null) restoreAttachEnv()
-    const signature = `${eff.routerPort}|${eff.lanePort}|${eff.stateDir}|${eff.homeMaxBytes}`
+    const signature = `${eff.routerPort}|${eff.lanePort}|${eff.stateDir}|${eff.homeMaxBytes}|${eff.sharedStore}`
     if (biliRouter !== null && biliRouterSig === signature) return
     const portChanged = biliRouter !== null
     if (biliRouter !== null) {
@@ -8927,7 +9050,8 @@ export function apply(ctx, config = {}) {
         homePort: eff.lanePort,
         stateDir: eff.stateDir,
         homeMaxBytes: eff.homeMaxBytes,
-        // 设置页要显示会话名，而名字来自归属扫描；设置页只读状态、不发流量，
+        sharedStore: eff.sharedStore,
+        // 设置页要显示会话名，而名字来自共享索引；设置页只读状态、不发流量，
         // 所以让 status() 在扫描过期时自己补一次。
         refreshOnStatus: true,
         ...(typeof options.readyTimeoutMs === 'number' ? { readyTimeoutMs: options.readyTimeoutMs } : {}),
@@ -9000,6 +9124,7 @@ export function apply(ctx, config = {}) {
           biliScript: biliDetected?.script ?? eff.script,
           healthIntervalMs: eff.healthMs,
           pageCacheKib: eff.pageCacheKib,
+          sharedStore: eff.sharedStore,
         },
       })
       biliPoolStartError = null
@@ -9082,6 +9207,7 @@ export function apply(ctx, config = {}) {
       effective: { ...eff, script: undefined },
       config: {
         enabled: biliPoolEnabled,
+        sharedStore: biliPoolSharedStore,
         lanes: biliPoolLanes,
         basePort: biliPoolBasePort,
         lanePort: biliPoolLanePort,
@@ -9093,6 +9219,7 @@ export function apply(ctx, config = {}) {
       },
       overrides: {
         enabled: settings.biliPool !== null,
+        sharedStore: settings.biliPoolSharedStore !== null,
         lanes: settings.biliPoolLanes !== null,
         basePort: settings.biliPoolBasePort !== null,
         lanePort: settings.biliPoolLanePort !== null,
@@ -9223,6 +9350,8 @@ export function apply(ctx, config = {}) {
   }
   // 巡检与总开关无关地开着：设置页稍后把池打开时也该有自愈，关闭时它自己空转返回。
   startBiliPoolWatchdog()
+  // 日志看护同样与池开关无关：池关闭时 bili 自己的 lane（例如 18794）报 egress_identity 也要有人清账本。
+  startBiliEgressGuard()
   /* ==================== CodeArts 凭据镜像 ==================== */
   //
   // 把 dsh-codearts 账号库里的 AK/SK/token 持续写进 bili 重签用的 credentials ref。
@@ -9471,6 +9600,10 @@ export function apply(ctx, config = {}) {
     void stopGroupFrontNow()
     void stopBiliPoolNow()
     if (biliPoolWatchdogTimer !== null) { clearInterval(biliPoolWatchdogTimer); biliPoolWatchdogTimer = null }
+    if (egressGuard !== null) {
+      try { egressGuard.kill() } catch { /* 看护可能已自行退出 */ }
+      egressGuard = null
+    }
     if (resignBridgeHandle) resignBridgeHandle.stop()
     if (routeDisposer) routeDisposer()
     // 兜底闹钟随插件一起结束：卸载后既没人投递，也不该再留定时器

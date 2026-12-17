@@ -7,13 +7,17 @@
  * restarting DSH.
  *
  * Usage:
- *   node bili-pool.mjs start [--lanes 2] [--base-port 18800]
- *   node bili-pool.mjs ensure [--lanes 2] [--base-port 18800]
+ *   node bili-pool.mjs start [--lanes 2] [--base-port 18800] [--isolated]
+ *   node bili-pool.mjs ensure [--lanes 2] [--base-port 18800] [--isolated]
  *   node bili-pool.mjs status [--json]
  *   node bili-pool.mjs stop
  *
+ * By default all instances share bili's `sessions.dir` (one `index.db`).
+ * `--isolated` (or `BILI_POOL_SHARED_STORE=0`) gives each lane its own
+ * `BILI_SESSIONS_DIR`.
+ *
  * Env: BILI_POOL_STATE, BILI_POOL_BASE_PORT, BILI_POOL_LANES, BILI_POOL_NODE,
- *      BILI_POOL_SCRIPT.
+ *      BILI_POOL_SCRIPT, BILI_POOL_SHARED_STORE.
  */
 
 import { readFileSync } from 'node:fs'
@@ -30,6 +34,9 @@ function parseArgs(argv) {
   const options = {
     lanes: Number(process.env.BILI_POOL_LANES || DEFAULT_LANES),
     basePort: Number(process.env.BILI_POOL_BASE_PORT || DEFAULT_BASE_PORT),
+    sharedStore: process.env.BILI_POOL_SHARED_STORE === undefined
+      ? undefined
+      : process.env.BILI_POOL_SHARED_STORE !== '0' && process.env.BILI_POOL_SHARED_STORE !== 'false',
     json: false,
   }
   for (let index = 0; index < argv.length; index += 1) {
@@ -42,6 +49,10 @@ function parseArgs(argv) {
       index += 1
     } else if (flag === '--json') {
       options.json = true
+    } else if (flag === '--isolated') {
+      options.sharedStore = false
+    } else if (flag === '--shared-store') {
+      options.sharedStore = true
     }
   }
   return options
@@ -49,6 +60,17 @@ function parseArgs(argv) {
 
 const [command, ...rest] = process.argv.slice(2)
 const options = parseArgs(rest)
+
+/** @returns {object} Settings written by the host, or an empty object. */
+function readHostSettings() {
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  try {
+    return JSON.parse(readFileSync(join(dshHome, 'model-failover-manager', 'settings.json'), 'utf8'))
+  } catch {
+    /* 没装宿主或还没写过设置，用默认值 */
+    return {}
+  }
+}
 
 /**
  * State root this CLI should look at.
@@ -61,16 +83,22 @@ const options = parseArgs(rest)
  */
 function resolveStateDir() {
   if (process.env.BILI_POOL_STATE) return process.env.BILI_POOL_STATE
-  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
-  try {
-    const settings = JSON.parse(readFileSync(join(dshHome, 'model-failover-manager', 'settings.json'), 'utf8'))
-    if (typeof settings.biliPoolStateDir === 'string' && settings.biliPoolStateDir.trim() !== '') {
-      return settings.biliPoolStateDir.trim()
-    }
-  } catch {
-    /* 没装宿主或还没写过设置，用默认值 */
+  const settings = readHostSettings()
+  if (typeof settings.biliPoolStateDir === 'string' && settings.biliPoolStateDir.trim() !== '') {
+    return settings.biliPoolStateDir.trim()
   }
   return DEFAULT_STATE_DIR
+}
+
+/**
+ * Store topology this CLI should use: explicit env wins, then Settings, then
+ * shared (the safe default that never strands history in a lane-only DB).
+ * @returns {boolean} True for one shared `index.db`.
+ */
+function resolveSharedStore() {
+  if (typeof options.sharedStore === 'boolean') return options.sharedStore
+  const settings = readHostSettings()
+  return settings.biliPoolSharedStore !== false
 }
 
 // 入口脚本按与宿主相同的探测顺序找：显式 env → 本机 DSH profile 里的 bili。
@@ -79,6 +107,7 @@ const supervisor = createLaneSupervisor({
   stateDir: resolveStateDir(),
   biliScript: detected.script ?? '',
   nodeBin: process.env.BILI_POOL_NODE || process.execPath,
+  sharedStore: resolveSharedStore(),
   log: (line) => process.stdout.write(`${line}\n`),
 })
 if (command === 'start' || command === 'ensure') {
@@ -128,6 +157,6 @@ switch (command) {
     break
   }
   default:
-    process.stdout.write('usage: node bili-pool.mjs <start|ensure|status|stop> [--lanes N] [--base-port P] [--json]\n')
+    process.stdout.write('usage: node bili-pool.mjs <start|ensure|status|stop> [--lanes N] [--base-port P] [--isolated] [--json]\n')
     process.exitCode = 2
 }

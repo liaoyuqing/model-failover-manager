@@ -27,14 +27,13 @@
 
 import { openSync, readSync, fstatSync, closeSync, appendFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { biliEgressPorts } from './bili-egress-recovery.mjs'
 
 const LOG = process.env.BILI_LOG || 'C:\\Users\\Administrator\\.local\\state\\billion-context\\bili.log'
 const GUARD_LOG = process.env.BILI_GUARD_LOG || 'D:\\ai\\dsh\\bili-state\\egress-guard.log'
 const PIDFILE = process.env.BILI_GUARD_PID || 'D:\\ai\\dsh\\bili-state\\egress-guard.pid'
-// 18794 是宿主自己给 dsh 车道起的实例（bili 的 port-zone.json 里 `lanes.dsh`）。
-// 它不在池的 lane 名单里，但会话确实落在它上面：漏掉它就会每次都判「六台都不认识这条会话」。
-const PORTS = (process.env.BILI_GUARD_PORTS || '18793,18794,18800,18801,18802,18803,18804')
-  .split(',').map((n) => Number(n.trim())).filter((n) => Number.isInteger(n) && n > 0)
+// 端口每次现查：bili 的 instance registry + port-zone.json（BILI_GUARD_PORTS 可覆盖），
+// 这样 18794 这类宿主车道与池关闭后仍活着的默认实例都能找到。
 const ONCE = process.argv.includes('--once')
 
 /** 同一会话两次 reset 的最小间隔：重写账本不便宜，抖动时不能连着来。 */
@@ -69,7 +68,7 @@ function note(line) {
  */
 async function ownerPort(sessionId) {
   const bare = sessionId.replace(/^session-/, '')
-  for (const port of PORTS) {
+  for (const port of biliEgressPorts()) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/__bili/sessions`, { signal: AbortSignal.timeout(4000) })
       const body = await res.json()
@@ -120,7 +119,7 @@ async function resetSession(sessionId) {
     return `skip ${sessionId}（全局 ${GLOBAL_MAX_PER_HOUR}/h 已用完；考虑关掉 egressPlane）`
   }
   const owner = await ownerPort(sessionId)
-  if (owner === null) return `skip ${sessionId}（六台都不认识这条会话）`
+  if (owner === null) return `skip ${sessionId}（当前没有实例认识这条会话）`
   const { port, id } = owner
   try {
     const res = await fetch(`http://127.0.0.1:${port}/__bili/egress/reset`, {
@@ -246,6 +245,6 @@ if (ONCE) {
 } else {
   lockOrExit()
   initPosition()
-  note(`看护启动 pid=${process.pid} 起点=${position} 端口=${PORTS.join(',')}`)
+  note(`看护启动 pid=${process.pid} 起点=${position} 端口=${biliEgressPorts().join(',')}`)
   setInterval(() => { void poll() }, 2000)
 }

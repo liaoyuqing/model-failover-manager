@@ -18,6 +18,7 @@
  *   ⑦ 手动标记失败 / ⑧ 禁用参与路由
  */
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -326,6 +327,8 @@ ctx.on('agent/error', ({ agent }) => {
 
 // 主实例把「失败时换账号」开到旧行为：⑩ / ⑩b 验的是换号机制本身（选号、写冷却、
 // 积分感知）。出厂默认关这件事由 ㊿ 用独立实例单独验，两边不互相牵连。
+// 离线自检不拉起真实的 egress 日志看护子进程（后面的用例会用假 HTTP 实例验恢复路径）。
+process.env.BILI_EGRESS_GUARD = '0'
 applyTwice(ctx, { dataDir: dir, ofmAccountHandoff: true })
 
 // 插件在本进程只挂一次，所以直接取唯一那份监听器（下方 agent/error 的取法同理）。
@@ -6032,6 +6035,111 @@ ok('选 本段临时分组已清掉',
     followups.some(f => f.id === 'egress-inv-sub'))
 }
 
+
+// ── egress_identity 400：进程内清账并重试一次（不依赖多实例池）────────────────
+// 用户报告：多实例池关闭时，bili 自己的 lane（例如 18794）在 fold-reconcile drift 后报
+// `egress_identity — content-derived id ... re-minted over ledger row`，客户端按同 body
+// 重试就是死循环。这里用假 bili 实例验证 host 会清账本并让本轮最多重试一次。
+{
+  const resetHits = []
+  const egressServer = createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => { body += chunk })
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/__bili/egress/reset') {
+        let sessionId = ''
+        try { sessionId = String(JSON.parse(body)?.sessionId ?? '') } catch { /* 记空串 */ }
+        resetHits.push(sessionId)
+        // 共享库多进程下常见：账本删了（hadLog=true），但响应实例没有加载该会话（sessionLoaded=false）。
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, hadLog: true, sessionLoaded: false }))
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+  })
+  await new Promise((resolve) => egressServer.listen(0, '127.0.0.1', resolve))
+  const egressPort = egressServer.address().port
+  const previousEgressPorts = process.env.BILI_EGRESS_PORTS
+  process.env.BILI_EGRESS_PORTS = String(egressPort)
+  // 离线自检前半段把 globalThis.fetch 换成了 codearts 桩；这里要真正打到本地假 bili 实例。
+  const testSavedFetch = globalThis.fetch
+  globalThis.fetch = realFetch
+  try {
+    const recGroup = (await api('POST', '/groups', {
+      name: 'zz-egress-identity-' + Math.random().toString(36).slice(2, 8),
+      models: [
+        { provider: 'p', model: 'er-a', priority: 1 },
+        { provider: 'p', model: 'er-b', priority: 2 },
+      ],
+    })).body.group.id
+    const recAgent = makeAgent('egress-rec-1', {}, 'er-a')
+    agents.push(recAgent)
+    recAgent.status = 'running'
+    await api('POST', '/session-group', { sessionId: 'egress-rec-1', groupId: recGroup, mode: 'route' })
+    // route 绑定本身会把会话切到组内首个可用模型（er-a）；记录它，后面只验失败处理没再切。
+    const selectionsOf = (sid) => appended.filter(a => a.id === sid && a.type === 'model/selection').length
+    const recSelectionsBefore = selectionsOf('egress-rec-1')
+    const recFailure = {
+      code: 'EGRESS_IDENTITY',
+      message: 'session-egress-rec-1: egress_identity — content-derived id h_new re-minted over ledger row row-1 (identical content, new hash id) — the request lost its envelope ids and the session is about to re-base under hash ids (400 → reanchor; bytes were not recorded)',
+    }
+    let recInner = 0
+    const recAction = await errHandler(
+      { agent: recAgent, turn: 301, step: 1, provider: 'p', failure: recFailure },
+      () => { recInner += 1; return Promise.resolve({ kind: 'retry' }) },
+    )
+    const recStatus = (await api('GET', '/status')).body
+    ok('egress 身份冲突：先清会话账本并返回一次 retry',
+      recAction?.kind === 'retry' && resetHits.includes('egress-rec-1'),
+      `action=${JSON.stringify(recAction)} resets=${JSON.stringify(resetHits)}`)
+    ok('egress 身份冲突：不换模型、不写当日失败（模型没坏）',
+      selectionsOf('egress-rec-1') === recSelectionsBefore
+      && recAgent.model.current()?.model === 'er-a'
+      && !recStatus.failed.some(f => f.model === 'er-a')
+      && !recStatus.temporaryFailures.some(t => t.model === 'er-a'),
+      `selections=${recSelectionsBefore}->${selectionsOf('egress-rec-1')} current=${recAgent.model.current()?.model} failed=${JSON.stringify(recStatus.failed)} temp=${JSON.stringify(recStatus.temporaryFailures)}`)
+    ok('egress 身份冲突：不让内层按原样重试（本轮只由插件重试一次）', recInner === 0, `inner=${recInner}`)
+    ok('egress 身份冲突：诊断记为 egress-identity-recovered',
+      recStatus.failureLog.some(f => f.sessionId === 'egress-rec-1' && f.outcome === 'egress-identity-recovered'))
+
+    const hitsBeforeSecond = resetHits.length
+    const recSecond = await errHandler(
+      { agent: recAgent, turn: 301, step: 1, provider: 'p', failure: recFailure },
+      () => { recInner += 1; return Promise.resolve({ kind: 'retry' }) },
+    )
+    const recStatus2 = (await api('GET', '/status')).body
+    ok('egress 身份冲突：同一轮第二次不再清账、也不再 retry（收尾让用户重发）',
+      recSecond === undefined && resetHits.length === hitsBeforeSecond,
+      `second=${JSON.stringify(recSecond)} resets=${hitsBeforeSecond}->${resetHits.length}`)
+    ok('egress 身份冲突：同轮二次仍不换模型，诊断记 egress-identity',
+      selectionsOf('egress-rec-1') === recSelectionsBefore
+      && recAgent.model.current()?.model === 'er-a'
+      && recStatus2.failureLog.some(f => f.sessionId === 'egress-rec-1' && f.outcome === 'egress-identity'
+        && String(f.detail ?? '').includes('重试仍冲突')))
+
+    const aeAgent = makeAgent('egress-ae-1', {}, 'er-a')
+    agents.push(aeAgent)
+    aeAgent.status = 'running'
+    await agentErrorHandler({
+      agent: aeAgent, turn: 302, step: 1,
+      error: llmErr('EGRESS_IDENTITY', 'egress_identity — content-derived id h_new re-minted over ledger row row-1'),
+    })
+    const aeStatus = (await api('GET', '/status')).body
+    ok('egress 身份冲突：agent/error 入口也清账本、不路由不标失败',
+      resetHits.includes('egress-ae-1')
+      && switchOf('egress-ae-1') === null
+      && aeStatus.failureLog.some(f => f.sessionId === 'egress-ae-1' && f.outcome === 'egress-identity-recovered')
+      && !aeStatus.failed.some(f => f.model === 'er-a'),
+      `resets=${JSON.stringify(resetHits)} switch=${switchOf('egress-ae-1')}`)
+  } finally {
+    globalThis.fetch = testSavedFetch
+    if (previousEgressPorts === undefined) delete process.env.BILI_EGRESS_PORTS
+    else process.env.BILI_EGRESS_PORTS = previousEgressPorts
+    await new Promise((resolve) => egressServer.close(resolve))
+  }
+}
 const failed = checks.filter(c => !c.pass).length
 console.log(`\n${checks.length - failed}/${checks.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

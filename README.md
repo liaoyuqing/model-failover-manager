@@ -2,6 +2,8 @@
 
 DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择弹窗，并在模型彻底失败后自动切换到组内下一个可用模型。依赖 [dsh-llm-error-retry](https://github.com/liaoyuqing/dsh-llm-error-retry)，并在弹窗里内嵌它的「错误重试」页签——一次安装即可用。
 
+**免费模型**：免费渠道页签一键安装六个渠道插件，把华为云 CodeArts、腾讯 CodeBuddy、阿里 Qoder（通义灵码）、字节 TRAE、MiniMax Code、智谱 ZCode、Gemini Code Assist、Cline、魔搭 ModelScope、有道 LobsterAI 等 23 个平台的免费额度模型接进模型列表。**模型路由**把多个免费平台的模型编进同一个分组：某个平台积分用完或请求失败时，自动切到组内下一个可用模型并继续本轮，会话不再中断。也**支持局域网转发**：把分组以 OpenAI 兼容接口开放给同网段其它程序，切换仍在服务端静默完成。
+
 > 界面里叫「模型故障转移」。设置入口：**设置 → 模型故障转移**。
 
 ![模型页签：左侧供应商列表，右侧模型清单，顶部是路由分组、绑定模式与新会话默认](docs/preview-model-selection.png)
@@ -651,11 +653,16 @@ bili 的压缩是**单进程、单线程**的：`node:sqlite` 是同步 API，�
 ```
 DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127.0.0.1:18999  本插件路由
                                                               ├─▶ 18793  bili 自己的实例（默认/home，池负责拉起）
-                                                              ├─▶ 18800  lane-0 / index.db
-                                                              └─▶ 18801  lane-1 / index.db
+                                                              ├─▶ 18800  lane-0 ─┐
+                                                              └─▶ 18801  lane-1 ─┴─▶ 共用 bili 的 sessions.dir/index.db
 ```
 
-**默认实例必须由池自己提供**：一旦宣告了附着目标，bili 就明确拒绝再派生第二个实例（`explicit attach target … unreachable — NOT spawning a second instance; re-checks continue`），路由的 home 就没有着落，所有请求会 `ECONNREFUSED`。所以池在起 lane 之前先把 `biliPoolLanePort` 上的默认实例拉起来（端口上已经有人应答就沿用），并且**不给它设 `BILI_SESSIONS_DIR`**——它用 bili 自己配置里的 `sessions.dir`，老会话与它们的压缩状态原样保留。池停止时默认实例**故意留着**：它就是 bili 本来会自己拉起的那个代理，池撤掉后宿主会重新收养它。默认实例起不来时，池撤回附着宣告并收掉路由，让宿主退回它自带的单实例。
+**默认实例必须由池自己提供**：一旦宣告了附着目标，bili 就明确拒绝再派生第二个实例（`explicit attach target … unreachable — NOT spawning a second instance; re-checks continue`），路由的 home 就没有着落，所有请求会 `ECONNREFUSED`。所以池在起 lane 之前先把 `biliPoolLanePort` 上的默认实例拉起来（端口上已经有人应答就沿用），并且**不给它设 `BILI_SESSIONS_DIR`**——它用 bili 自己配置里的 `sessions.dir`，老会话与它们的压缩状态原样保留。池停止时默认实例**故意留着**：它就是 bili 本来会自己拉起的那个代理，池撤掉后宿主会重新收养它。默认实例起不来时，池撤回附着宣告并收掉路由，让宿主退回它自带的单实例。**默认（单 DB 多实例）下所有 lane 同样不设 `BILI_SESSIONS_DIR`**，和默认实例共用 bili 配置里的 `sessions.dir`（同一个本地 `index.db`）；所以关掉池只是停掉 lane 进程，会话数据仍留在默认实例可读的共享库里。把 `biliPoolSharedStore` 设为 `false` 则切到下面的多 DB 多实例拓扑。
+
+**两种存储拓扑（`biliPoolSharedStore`，默认 `true`）**：
+
+- **单 DB 多实例（共享，默认）**：默认实例与全部 lane 共用 bili 配置里的 `sessions.dir`（同一份本地 `index.db`，SQLite WAL，bili 官方支持同机多进程打开，#5046/#5082/#5091；不支持 RWX/NFS）。同一会话仍只能有一个活写者（#3923），由粘性路由保证。关闭多实例后会话仍在默认实例库里，不会“消失”。
+- **多 DB 多实例（隔离，`false`）**：每个 lane 设 `BILI_SESSIONS_DIR=<biliPoolStateDir>/lane-N/sessions`，默认实例仍用 bili 配置的库。写锁彼此隔离，但 lane 库里产生的会话不进入默认实例库；关闭多实例后这些会话不会出现在默认实例，旧库也不会自动合并（只留档）。路由会恢复逐实例索引扫描、按库体积加权分配、跨实例分裂检测与读不到的 lane 退役。只在确认共享库写锁是瓶颈时使用。
 
 **为什么前四版都失败了**（都是实测，不是推测）：
 
@@ -666,31 +673,32 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 
 路由这一版把 2 和 4 一起解决了：控制面进了分流点（工具跟着会话走），并且老会话不搬家。
 
-**`sticky.json` 的 `v` 从 3 升到 4，旧表整表作废**：v3 的槽位算法与"探测失败就重新分配"是绑在一起的，升级后不能沿用它的映射，否则会把已经分裂的会话继续按旧映射乱派。v4 启动时粘性表为空，靠归属扫描把每条会话收回它此刻真正有状态的那台，顺带把已经分裂的状态愈合掉（一个会话只认一台）。
+**`sticky.json` 的 `v` 从 3 升到 4，旧表整表作废**：v3 的槽位算法与"探测失败就重新分配"是绑在一起的，升级后不能沿用它的映射。v4 启动时粘性表为空；第一次见到的已有会话凭共享索引留在默认实例，新会话才会被分配到 lane（一个会话只认一条粘性）。
 
-- **粘性**：按会话 id（`x-bili-plugin-conversation`，兜底 `x-bili-session`）钉死在一个实例上；压缩状态按会话存在**各自**的 `index.db` 里，会话漂移等于丢缓存前缀、整段重发。粘性表落盘（`sticky.json`，`v:4`），重启后前缀缓存仍落在同一台。**粘性只会被"这条会话第一次被认领"写一次，之后任何健康抖动都不许改写它**：归属的那台暂时没通过探测时，这一条仍然先发给它；连接建不起来时**如实失败**（503，`ownerDown` 计数）并通知池立刻修复那台，粘性原样留着。改发默认实例等于让默认实例也长出一份状态，那正是"压缩状态被撕成两份"的根因（真机 2026-12-10：`bili.log` 里几十条 `split-brain`，随后那一轮把 2M token 原样发给 1M 窗口的 minimax，回 `context window exceeds limit (2013)`）。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
-- **id 的两种写法是同一条会话**：bili 的插件车道把会话存成 `session-<uuid>`、模型车道存成裸 `<uuid>`，而请求可能带其中任何一种。粘性表与归属表现在按**裸 id 归一**查（三种写法都试）：按字面量查会让另一半流量认不出这条会话，于是被当成新会话——分到别的 lane，或在体积超过 `biliPoolHomeMaxBytes` 时被丢回默认实例，两条路都会给它造出第二份状态。
-- **分裂会话只喂一台**：归属扫描会把"同一会话在多台实例上各有索引行"这件事记成 `copies`；一旦发现，路由挑一台当唯一归属（优先粘性里已经在喂的那台，否则请求数最多的），并把两种 id 写法（裸 id 与 `session-` 前缀）都钉到它上面——不这样做的话，请求带哪种写法就会喂到哪台，两份状态继续互相覆盖。副本自己不删、只是不再接收新回合；`/__bili/status` 的 `splitSessions` 列出这些会话、它们各副本的端口与请求数，首次发现时打一条日志。
-- **归属扫描**：除了粘性表，路由还会扫**默认实例 + 所有见过的 lane** 的会话索引（`/__bili/sessions`，TTL 5 秒、单台超时 2 秒——bili 是在自己的事件循环上用同步存储调用回答它的，实测一次 ingest 能卡 3.6s，时限太短会把"忙"读成"读不到"），按 `requests` 最大的那台认领"索引里已经有它"的会话（`adoptedOwner` 计数）。它与粘性表互为兜底：粘性表丢了（比如升级作废了旧表）也能靠扫描把会话收回原位，而不是当新会话重新分配。**扫描读不全时绝不新分配**（`keptNoIndex` 计数）：读不到的那台上可能就住着这个会话，猜错就是撕状态，宁可留在默认实例。
-- **死掉的 lane 会退役**：一台永久读不到索引、且已经不在发布列表里的 lane，连续三次扫描都读不到就**移出扫描目标**（状态里的 `retiredLanes`），之后每 30 秒试探一次、能读到就重新纳入。不这样做的话"读不全"会永远成立，一台死 lane 就能让整个池悄悄退回单实例。仍在发布列表里的 lane 不归这条规则管——先由健康探测摘掉，才轮到退役。
-- **停了会自己回来（守护巡检）**：`ensureLanes` 只在池重建时跑一次，所以进程死掉之后没有任何人会再拉起它——健康探测只把它从发布列表里摘掉，路由就把全部流量交给默认实例，界面上的表现就是「lane 停了、而且不会恢复」（2026-12-09 真机：18800 / 18801 停了一天）。现在另有一个守护定时器（周期取 `biliPoolHealthMs`，最少 5 秒）逐条修复：**判定依据是端口而不是 pid**——Windows 几分钟就会把 pid 号发给别的进程，早死的 lane 留下的 pid 常常「还活着」而端口 `ECONNREFUSED`；反过来端口应答就是权威证据（池也可能继承一个不是它 spawn 的实例）。触发条件两种：进程记录已失效且端口不应答，或者进程还在但**连续 60 个健康间隔**（默认 5 分钟）都不应答应答（这个阈值比摘除用的 3 次宽松得多：bili 折长会话时探测超时是常态，按三次就杀等于在用户正用它时换掉进程——真机 2026-12-10 就是按 60 秒的阈值把正在折 10 MiB 会话的 lane 一轮一轮杀掉，每次重启又让路由拒连、进而把会话撕成两份）。判定"这一轮没应答"之前还会给一次 5 秒的宽裕探测（扫描读不到时单独再探一次），`ensureLanes` / `ensureLane` 判楔死之前同样先耐心探三次。重启走 `ensureLane`，规则与全量那一遍完全一致：端口有人应答就 kept、pid 回收了绝不杀、真楔死才 kill。**一次只修一条**（几条同时冷启动会互相抢 CPU，把还活着的 lane 一起拖慢），失败按 30s → 1m → 2m → 5m → 10m 退避，起不来就把原因写进 `/status.biliPool.revive`（`attempts` / `nextAt` / `error`）。路由一旦看到某条会话的归属实例拒连，会**立刻**通知池修那一条，不等下一个健康间隔。
+- **粘性**：按会话 id（`x-bili-plugin-conversation`，兜底 `x-bili-session`）钉死在一个实例上。共享单库模式下所有实例共享同一个 `index.db`，所以会话漂移不会丢数据；多 DB 模式下数据留在各自 lane 库，粘性负责把请求持续送到那一台。粘性保护的是同一会话只有一个**活写者**（避免 bili #3923 split-brain contest）和该实例内存里的折叠态/前缀缓存。粘性表落盘（`sticky.json`，`v:4`），重启后仍落在同一台。**粘性只会被"这条会话第一次被认领"写一次，之后任何健康抖动都不许改写它**：归属的那台暂时没通过探测时，这一条仍然先发给它；连接建不起来时**如实失败**（503，`ownerDown` 计数）并通知池立刻修复那台，粘性原样留着。共享单库模式会话数据不会因此丢失，关闭多实例后默认实例照样能读到；多 DB 模式数据仍在原 lane 库，但默认实例看不到。不能在原实例可能仍存活时改发默认实例，否则会并发写同一会话。**会话索引不可用时绝不新分配**（`keptNoIndex` 计数）：无法判断是不是老会话，宁可留在默认实例。
+- **id 的两种写法是同一条会话**：bili 的插件车道把会话存成 `session-<uuid>`、模型车道存成裸 `<uuid>`，而请求可能带其中任何一种。粘性表与共享索引都按**裸 id 归一**查（三种写法都试）：按字面量查会让另一半流量认不出这条会话，于是被当成新会话——分到别的 lane，或在体积超过 `biliPoolHomeMaxBytes` 时被丢回默认实例，两条路都会让同一个会话出现两条粘性/两个写者，撞上 bili #3923。共享库下数据不会分叉，但写者仍必须唯一。
+- **共享单库（默认）**：bili 官方支持同机多个进程打开同一个本地盘 `index.db`（SQLite WAL，#5046/#5082/#5091）；不支持 RWX/NFS。默认模式让默认实例与全部 lane 都使用 bili 配置里的 `sessions.dir`，不再设 `BILI_SESSIONS_DIR`。因此关掉多实例只是停 lane，默认实例仍能读到全部会话。**不要**让两个实例并发写同一会话（bili 的 #3923 split-brain contest 仍会触发），这正是粘性路由存在的原因。旧版本留下的 `lane-N/sessions/index.db` 在共享模式下不加载、不删除，作为备份留档。`biliPoolSharedStore=false` 时每个 lane 重新启用私有 `BILI_SESSIONS_DIR`，这些旧库会被重新使用，而共享库里的会话不会复制过来。
+- **会话索引读取**：共享模式下路由只读一次默认实例的 `/__bili/sessions`（TTL 5 秒、单次超时 5 秒），用来判断首见会话是否已存在、以及取会话标题；不再逐实例扫描，也不做跨实例分裂检测（`splitSessions`/`retiredLanes` 恒为空）。粘性表丢了也不怕：索引里已有的会话留在默认实例（`adoptedOwner` 计数），只有新的小会话才会分到 lane。**索引读不到时绝不新分配**（`keptNoIndex` 计数）。多 DB 模式下恢复逐实例扫描：每台索引各自报告会话，按请求数与粘性认领归属；同一会话出现在多台时记入 `splitSessions` 并只喂一台；连续 3 轮读不到且已不在发布列表的 lane 会被移出扫描目标，记入 `retiredLanes`，之后每 30 秒试探一次，恢复后重新纳入。
+- **共享模式不按索引退役 lane**：共享模式只读默认实例，没有"读不到的 lane"需要移出扫描目标，lane 是否可用只由池的健康探测/守护判断，死了会被重新拉起（见下一条）。多 DB 模式保留退役机制。
+- **停了会自己回来（守护巡检）**：`ensureLanes` 只在池重建时跑一次，所以进程死掉之后没有任何人会再拉起它——健康探测只把它从发布列表里摘掉，路由就把全部流量交给默认实例，界面上的表现就是「lane 停了、而且不会恢复」（2026-12-09 真机：18800 / 18801 停了一天）。现在另有一个守护定时器（周期取 `biliPoolHealthMs`，最少 5 秒）逐条修复：**判定依据是端口而不是 pid**——Windows 几分钟就会把 pid 号发给别的进程，早死的 lane 留下的 pid 常常「还活着」而端口 `ECONNREFUSED`；反过来端口应答就是权威证据（池也可能继承一个不是它 spawn 的实例）。触发条件两种：进程记录已失效且端口不应答，或者进程还在但**连续 60 个健康间隔**（默认 5 分钟）都不应答应答（这个阈值比摘除用的 3 次宽松得多：bili 折长会话时探测超时是常态，按三次就杀等于在用户正用它时换掉进程——真机 2026-12-10 就是按 60 秒的阈值把正在折 10 MiB 会话的 lane 一轮一轮杀掉，每次重启又让路由拒连、导致该会话中断）。判定"这一轮没应答"之前还会给一次 5 秒的宽裕探测，`ensureLanes` / `ensureLane` 判楔死之前同样先耐心探三次。重启走 `ensureLane`，规则与全量那一遍完全一致：端口有人应答就 kept、pid 回收了绝不杀、真楔死才 kill。**一次只修一条**（几条同时冷启动会互相抢 CPU，把还活着的 lane 一起拖慢），失败按 30s → 1m → 2m → 5m → 10m 退避，起不来就把原因写进 `/status.biliPool.revive`（`attempts` / `nextAt` / `error`）。路由一旦看到某条会话的归属实例拒连，会**立刻**通知池修那一条，不等下一个健康间隔。
 - **启动中不算失败，也绝不许重 spawn**：真机 2026-12-11 的 lane-3 `index.db-wal` 有 **106 MB**（其它 lane 只有 26–41 MB），启动期的 WAL 恢复满 CPU 跑十几分钟，而 `startTimeoutMs` 只有 90 秒。于是三条规则叠加成「永远起不来」：超时记 `failed` → 保活按「进程活着但端口不应答」连续 60 次判楔死、**kill 掉重起**（106 MB WAL 又从头恢复）→ `ensureLane` 在「进程活着、端口还没开」时**再 spawn 第二个**去抢同一个库。现在：① 超时但进程仍在 ⇒ 记 `starting`（不是 failed），不杀不重 spawn，继续观察；② 进程活着 + 端口未开 + 距 `startedAt` 还在 **20 分钟启动宽限期**内 ⇒ 按「启动中」处理，同样不杀不重 spawn；③ **楔死判定先看 CPU**：进程在满负荷工作（两次采样间 CPU 持续增长）就按「忙」放过，连续 40 次（约 20 分钟）仍不应答才真的重启。
 - **子代理（fork）跟随父会话**：`POST /__bili/plugin/fork` 的 body 用 `parentConversationId` / `childConversationId`，路由按**父**的归属选实例，并把**子**会话粘到同一台——否则子代理的模型请求会被当新会话分到别的 lane，父会话折叠好的块继承不到（bili 在目标实例上找不到父就 `starting fresh`）。父认不出就整条走默认实例并把子钉在默认实例；目标实例拒连则回退默认实例并把子改钉在默认实例。fork body 带父前缀可能很大，路由只读前 64 KiB 取 id、其余流式转发。
 - **工具调用只在 body 里带会话 id**：`POST /__bili/plugin/tool` 一个会话头都不带，只有 `{conversationId}`。路由因此会**读小型控制请求的 body**（≤64 KiB）取身份；模型请求绝不缓冲。
-- **控制面认会话、不认回合**：已经分到某个实例的会话，它的控制面就去那台（粘性表和归属扫描都认）；认不出会话的（watcher 注册、`/status`、manifest、关机）留在 bili 自己的默认实例上，那里是它 attach 的家。**绝不拿 `x-bili-turn-id` 选实例**。
+- **控制面认会话、不认回合**：已经分到某个实例的会话，它的控制面就去那台（粘性表和共享索引都认）；认不出会话的（watcher 注册、`/status`、manifest、关机）留在 bili 自己的默认实例上，那里是它 attach 的家。**绝不拿 `x-bili-turn-id` 选实例**。
 - **插件注册扇出**：`/__bili/plugin/register` 同时发给默认实例和全部 lane（响应取默认实例那份），每台都认这个插件。
-- **老会话不搬**：首次见到的会话要过两道闸——所有实例的会话索引里都没有它，且请求体不超过 `biliPoolHomeMaxBytes`（默认 1 MiB）；体积未知（chunked）也一律留在原地。
-- **槽位固定**：新会话按 `hash(会话 id) % 16 % 当前 lane 数` 选槽位。lane 数量变化只会让一部分会话换槽位，而不是像旧版那样**全部**会话重新洗牌。
+- **老会话不搬**：首次见到的会话要过两道闸——会话索引里没有它（多 DB 模式逐实例扫描），且请求体不超过 `biliPoolHomeMaxBytes`（默认 1 MiB）；体积未知（chunked）也一律留在默认实例。
+- **槽位固定**：新会话按 `hash(会话 id) % 16 % 当前 lane 数` 选槽位。lane 数量变化只会让一部分会话换槽位，而不是像旧版那样**全部**会话重新洗牌。共享模式下不按各 lane 库体积加权（所有实例看到的是同一个库）；多 DB 模式下仍按各 lane `index.db` 体积选最轻的 lane。
 - **不缓存流**：请求体可达数 MiB，SSE 逐帧直通，首字延迟不受影响。
-- **失败姿态**：lane 在**一个字节都没发出去**之前拒连时，按"这条会话有没有状态"分三种处置——**已有归属的会话**（粘性或索引认领来的）重试那台几次后**如实回 503**，并通知池立刻修复它，绝不改发别的实例；**刚分配、哪儿都没有状态的新会话**改由默认实例接手，并**改钉**在默认实例（不改钉的话下一轮它又会被分回那台，那时它已经有状态了）；没有归属的控制面流量照旧回默认实例（`fallbackHome` 计数）。一旦已经发出字节，绝不重放（重放等于重复一次非幂等生成）。一个 lane 都没有时路由照样工作，一切交给默认实例。
-- **lane 目录互不共享**：每个 lane 用自己的 `BILI_SESSIONS_DIR`（`<stateDir>/lane-N/sessions`）。bili 对"两个进程写同一个 sessions 目录"只 warn 不拦（#394），靠自律。默认实例不设这个变量，用的是 bili 自己的 `sessions.dir`。
+- **失败姿态**：lane 在**一个字节都没发出去**之前拒连时，按"这条会话有没有粘性"分三种处置——**已有归属的会话**（粘性钉住的）重试那台几次后**如实回 503**，并通知池立刻修复它，绝不改发别的实例；**刚分配、尚未粘住的新会话**改由默认实例接手，并**改钉**在默认实例（不改钉的话下一轮它又会被分回那台，那时它已经有状态了）；没有归属的控制面流量照旧回默认实例（`fallbackHome` 计数）。一旦已经发出字节，绝不重放（重放等于重复一次非幂等生成）。一个 lane 都没有时路由照样工作，一切交给默认实例。
+- **默认共享单库**：默认实例与每个 lane 都不设 `BILI_SESSIONS_DIR`，统一使用 bili 配置里的 `sessions.dir`（当前是 `D:/ai/dsh/bili-state/index.db`）。`<stateDir>/lane-N` 只剩日志和旧版备份；旧版 `lane-N/sessions/index.db` 保留不动但不再加载。bili 0.1.219 仍会对同一 sessions 目录打印 #394 警告（不阻断）；官方现行文档（#5046/#5082/#5091）明确支持多进程写同一个本地 index.db，真正禁止的是同会话并发写（#3923）与共享 RWX/NFS。切到多 DB 模式时，每个 lane 使用 `<stateDir>/lane-N/sessions/index.db`，默认实例仍用配置库。
+- **`pool.json` 记真正占端口的 pid**：bili 的 `start` 是启动器，`spawn()` 拿到的 pid 会在实例就绪后退出，真正长驻的 proxy 由它派生并写进 bili 的 instance registry（`~/.local/state/billion-context/instances/*.json`）。池在启动/收养 lane 时从 registry 读出真实 pid 再落 `pool.json`；重启后若记录 pid 已死但端口上有实例应答，会核对它的 `sessionsDir` 是否就是当前模式的目标库，是则直接沿用并更新记录，库不匹配的实例则先停掉再起。这样关池时不会再留下占着 lane 端口、继续读旧目录的孤儿进程。
 - **健康探测走本地接口，且先用便宜端点**：存活判定先打 `/__bili/health`（实例从内存回答，实测 15ms），只有它不应答才退到 `/__bili/sessions`（要读整张会话索引，实测默认实例 ~350ms，而且是同步存储调用，会卡住实例自己的事件循环）。两个都是实例自己回答的本地接口，不是通用路径——不认识的路径会被 bili 转发到模型上游，存活判定就会依赖网络与上游心情，还会把 bili 日志刷满转发的 403。判定口径仍是「有 HTTP 响应且不是 5xx 就算活着」。**进程没了立即摘除；活着但没应答要连续三次才摘**——单次探测超时就把 lane 摘掉，会让它上面所有会话一起"失忆"。池启动与单条修复用的耐心探测（`probePatiently`）与健康巡检同一口径：先 health、不应答再索引读。
-- **面板是单实例视角**：bili 的 `/__bili/` 面板只显示**它自己库里**的会话。被分到 lane 的会话要看它得去那台的端口；设置页的池卡片直接列出"会话 → 端口"，点端口即开对应实例的面板。
+- **面板看到同一份会话**：共享模式下所有实例读同一个 `index.db`，bili 的 `/__bili/` 面板在任意实例上都能列出全部会话；多 DB 模式下各实例面板只列出自己库里的会话。设置页仍列出"会话 → 路由端口"便于排查粘性。
 
 代价与前提，打开前先认：
 
 1. 每个 lane 是独立进程，空载约 150–200 MB RSS；`lanes: 2` 大约多占 300–400 MB。
-2. 每个 lane 一个独立库，**跨实例不共享压缩状态**。新库对老会话没有前缀缓存，那一轮会整段重发一次。
+2. 共享单库模式下所有实例共用同一个 `index.db`：会话数据不再随关闭多实例而"消失"，但多个进程同时写会争 SQLite 写锁（同一时刻仍只有一个写者），WAL 可能长得更大；旧的 lane 独立库不自动合并，只作为备份留档。切到独立多库模式后写锁隔离，但 lane 产生的会话不会进入默认库，关闭多实例后默认实例看不到它们。
 3. 它替换的是宿主原本那条压缩链路，属于换实现而不是加开关——所以出厂关闭。
 4. **路由是单点**：bili 对「显式附着目标不可达」的处理是**不再派生第二个实例**，所以路由必须在 bili 完成附着校验之前就绑好端口，而默认实例也必须由池提供（见上）。绑定失败或默认实例起不来时，本插件立刻撤回环境变量并把原因写进 `/status`，此时宿主退回它自带的单实例，功能不受影响。
 5. **换路由端口要重启宿主**：bili 只在 attach 校验时读一次 origin。改 `biliPoolRouterPort` / `biliPoolLanePort` 之后，界面会提示需要重启；只改实例数、基准端口、状态目录、探测间隔则立刻生效。
@@ -699,35 +707,37 @@ DSH 宿主 ──bili 插件（attach 到 BILLION_CONTEXT_ATTACH）──▶ 127
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `biliPool` | `false` | 总开关。开才起路由与 lane |
+| `biliPoolSharedStore` | `true` | `true` = 单 DB 多实例（全部实例共用 bili 的 `sessions.dir`，关池不丢会话）；`false` = 多 DB 多实例（每个 lane 独立 `BILI_SESSIONS_DIR`，写锁隔离但关池后 lane 会话对默认实例不可见） |
 | `biliPoolLanes` | `2` | 实例数（1..16）。单核打满的瓶颈按实例数线性摊开，但每个都吃内存 |
 | `biliPoolBasePort` | `18800` | 第一个 lane 的端口，第 N 个是 `base + N` |
 | `biliPoolLanePort` | `18793` | bili 自己那个实例的端口，路由把它当**默认实例**（一切认不出的流量都交给它）。改它要跟 bili 的 `port-zone.json` 一致 |
 | `biliPoolRouterPort` | `18999` | 本插件路由的端口，`BILLION_CONTEXT_ATTACH` 指向它。不能与默认实例端口、lane 端口段相同 |
 | `biliPoolHomeMaxBytes` | `1048576` | 首次见到的会话，请求体超过它（或体积未知）就留在默认实例 |
-| `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 目录、池清单 `pool.json`、粘性表 `sticky.json` 的根。与 bili 自己的 `sessions.dir` 同根不同文件（lane 在子目录里）。默认跟着 `DSH_HOME` 走，换机器不用改；要放到别的盘就在设置页改（写进 `settings.json`，`bili-pool.mjs` 也会读这个值） |
+| `biliPoolStateDir` | `$DSH_HOME/bili-state` | 池自己的元数据根：lane 日志目录 `lane-N`、`pool.json`、`sticky.json`。**不是**会话库位置；共享模式下会话库由 bili 自己的 `sessions.dir` 决定，独立多库模式下 lane 库在 `<stateDir>/lane-N/sessions/index.db`。改它会重建 lane/粘性表位置，但不迁移 bili 会话库 |
 | `biliPoolHealthMs` | `5000` | 上游健康探测间隔（毫秒，≥1000）。探测只影响"哪些 lane 能接流量"，不改已经粘好的分配 |
 | `biliPoolPageCacheKib` | `0` | 每个实例 `index.db` 的 SQLite 页缓存（KiB，0..1048576）。**0 = 不调整**，沿用 SQLite 出厂的 2 MB。见下面「页缓存」一节 |
 | `biliPoolScript` | `$DSH_HOME/profiles/web/node_modules/billion-context/dist/index.js` | lane 实际执行的 bili 入口 |
 
-这一组也能在 **设置 → 模型故障转移 → 「bili 多实例池（压缩并发）」** 里改：开关、实例数、基准端口、默认实例端口、路由端口、首见上限、状态目录、探测间隔、页缓存，外加「重启池」和「跟随配置」。界面上的值存 `settings.json`（`null` = 跟随上面这张表），改动由宿主**停旧起新**完成——实例数、端口、状态目录任何一项变化都要换掉整棵进程树，重建是唯一能保证新参数全量生效、旧 lane 不残留的顺序。对应的接口是 `POST /api/model-failover/bili-pool`，请求体 `{ enabled, lanes, basePort, lanePort, routerPort, homeMaxBytes, healthMs, pageCacheKib, stateDir, restart }`，返回重建后的 `/status.biliPool`。
+这一组也能在 **设置 → 模型故障转移 → 「bili 多实例池（压缩并发）」** 里改：开关、共享数据库开关、实例数、基准端口、默认实例端口、路由端口、首见上限、状态目录、探测间隔、页缓存，外加「重启池」和「跟随配置」。界面上的值存 `settings.json`（`null` = 跟随上面这张表），改动由宿主**停旧起新**完成——实例数、端口、状态目录任何一项变化都要换掉整棵进程树，重建是唯一能保证新参数全量生效、旧 lane 不残留的顺序。对应的接口是 `POST /api/model-failover/bili-pool`，请求体 `{ enabled, sharedStore, lanes, basePort, lanePort, routerPort, homeMaxBytes, healthMs, pageCacheKib, stateDir, restart }`，返回重建后的 `/status.biliPool`。
 
-**怎么确认它在工作**：`GET /status` 的 `biliPool` 段给出 `attached`、`bili`（安装检测结果）、`router`（`listening` / `port` / `byPort` 各实例实际分流计数 / `modelRouted` / `modelHome` / `keptIndexed` / `keptNoIndex` / `degradedHome` / `adoptedOwner` / `forkRouted` / `forkHome` / `controlLane` / `fallbackHome` / `sticky` / `indexComplete` / `errors`），以及每个 lane 的 `alive`/`health`。`attached: false` 时 `reason` 会说清是路由没绑上、bili 没装、还是 lane 全都没通过探测。
+**怎么确认它在工作**：`GET /status` 的 `biliPool` 段给出 `attached`、`sharedStore`、`bili`（安装检测结果）、`router`（`listening` / `port` / `byPort` 各实例实际分流计数 / `modelRouted` / `modelHome` / `keptIndexed` / `keptNoIndex` / `degradedHome` / `adoptedOwner` / `forkRouted` / `forkHome` / `controlLane` / `fallbackHome` / `sticky` / `indexComplete` / `errors`），以及每个 lane 的 `alive`/`health`。`attached: false` 时 `reason` 会说清是路由没绑上、bili 没装、还是 lane 全都没通过探测。
 
-新增的几个计数怎么读：`adoptedOwner` 是靠归属扫描认领回来的会话数（粘性表里没有、但某台实例的索引里有它）；`degradedHome` 是"归属实例暂时不可用、这一条先发给它、连接建不起来才回落默认实例"的次数（`ownerTried` 是其中真的先试了归属实例的次数）；`keptNoIndex` 是"归属扫描没读全、因此没敢新分配"的次数；`forkRouted` / `forkHome` 是子代理采纳请求分别去了 lane 还是默认实例；`indexComplete` 为 `false` 说明至少有一台实例的索引读不到，此刻新会话会一律留在默认实例；`retiredLanes` 列出已被移出扫描目标、正在被低频试探的 lane 端口；`splitSessions` 列出跨实例分裂的会话及各副本。
+新增的几个计数怎么读：`adoptedOwner` 是靠共享索引把已有会话留在默认实例的次数；`degradedHome` 是"粘性实例暂时不可用、仍先试它"的次数（`ownerTried` 是其中真的先试了归属实例的次数；连接建不起来才 503，粘性不改）；`keptNoIndex` 是"共享索引读不到、因此不敢新分配"的次数；`forkRouted` / `forkHome` 是子代理采纳请求分别去了 lane 还是默认实例；`indexComplete` 为 `false` 说明共享索引读不到，此刻新会话会一律留在默认实例。共享单库模式不再做逐实例归属/分裂扫描，`splitSessions` 与 `retiredLanes` 恒为空；独立多库模式会报告这两项。
 
 判断"真生效"只看两个数：**发过消息之后 `router.requests` 必须增长，且 `router.modelRouted` 增长**。`requests` 一直是 0 说明 bili 没有附着到路由上（多半是宿主启动时本插件还没绑好端口，或路由端口在它校验之后才生效）——此时池等于没接管，重启宿主即可。`requests` 增长而 `modelRouted` 不增长，说明流量都按规则留在了默认实例（全是老会话或体积超限），这也是正确行为。
 
 不开宿主也能单独验池：
 
 ```sh
-node bili-pool.mjs start --lanes 2 --base-port 18800
+node bili-pool.mjs start --lanes 2 --base-port 18800            # 默认共享单库
+node bili-pool.mjs start --lanes 2 --base-port 18800 --isolated # 独立多库
 node bili-pool.mjs status
 node bili-pool.mjs stop
 ```
 
-它会看和宿主同一份配置：状态目录按 `BILI_POOL_STATE` → 设置页写进 `settings.json` 的 `biliPoolStateDir` → `$DSH_HOME/bili-state` 的顺序取，bili 入口按 `BILI_POOL_SCRIPT` → 本机 DSH profile 里的 `billion-context` 的顺序找；找不到就报出原因并退出，不会去起一堆注定失败的进程。
+它会看和宿主同一份配置：状态目录按 `BILI_POOL_STATE` → 设置页写进 `settings.json` 的 `biliPoolStateDir` → `$DSH_HOME/bili-state` 的顺序取，bili 入口按 `BILI_POOL_SCRIPT` → 本机 DSH profile 里的 `billion-context` 的顺序找；找不到就报出原因并退出，不会去起一堆注定失败的进程。存储拓扑按 `BILI_POOL_SHARED_STORE` / `--isolated` / `--shared-store` → 设置里的 `biliPoolSharedStore` → 默认共享单库的顺序取。
 
-路由本身的判定逻辑不依赖真 bili，自带一份自检（三个假实例顶在前面，读响应就知道请求去了哪台；覆盖粘性不改写、归属认领、索引读不全不分配、fork 跟随父会话与拒连回退、大 fork body 流式转发等）：
+路由本身的判定逻辑不依赖真 bili，自带一份自检（三个假实例顶在前面，读响应就知道请求去了哪台；覆盖粘性不改写、共享索引存在性检查、索引读不全不分配、多 DB 模式逐实例扫描与加权分配、fork 跟随父会话与拒连回退、大 fork body 流式转发，以及 lane 共用 sessions.dir 且串行启动等）：
 
 ```sh
 node bili-pool.selfcheck.mjs
@@ -752,8 +762,8 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 **池自己的两处开销控制**
 
-1. **健康检查不再重复读索引。** 路由的归属扫描本来就要向每个实例要一次 `/__bili/sessions`，而 bili 是在自己的事件循环里用同步存储调用回答它的——实测默认实例（344 MB）一次要 0.5–1 s，lane 一次 0.1 s 左右。原先池的健康探测、设置页每 5 秒的 `/status`、以及有流量时的归属扫描各读一遍，等于每个实例每 5 秒被读三次。现在健康与 `/status` 都复用路由那一次扫描（`router.scanNow()`），只有扫描没覆盖到或已超过一个探测间隔的实例才单独探测。默认实例因此从每 5 秒最多 ~2.9 s 的索引读降到 ~1 s。
-2. **新会话按库体积分配，不按哈希。** 哈希只能均衡会话条数：实测默认实例 344 MB、lane-3 140 MB、lane-2 94 MB、lane-0 只有 37 MB，一条长会话的体积抵得上二十条短的。池每次探测时 `stat` 各 lane 的 `index.db` 并把字节数发布给路由，新会话优先落到最轻的那台；权重缺失时退回原来的哈希。已粘住的会话不受影响——粘性一经认领就不会改写。
+1. **健康检查不读索引。** 存活判定先打 `/__bili/health`（实例从内存回答，实测 1–2 ms），只有它不应答才退到 `/__bili/sessions`。共享模式下路由读取共享索引只用于"首见会话是否已存在"和标题，TTL 5 秒，并且只读默认实例一次；多 DB 模式才逐实例扫描。
+2. **新会话默认按固定槽位哈希分配。** 共享库没有"哪台存得多"的区分（所有 lane 看到同一个文件），因此共享模式不按库体积加权；`hash(会话 id) % 16 % 当前 lane 数` 仍能把新会话摊开，且发布 lane 变少时槽位稳定。已粘住的会话不受影响。多 DB 模式恢复按各 lane 库体积选最轻实例。
 
 **没有做的两项（有意）**
 
@@ -770,7 +780,7 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 路由器在链路里先清账再重放之后，日志里的同一条 400 往往已经被它修好了；看护这时再清只会拿到 `hadLog: false`（账本本来就是空的）。这种「清了个空」的 reset 记为 `noop`，**不占全局限额**——否则一次重启后的集中故障就能把 20 次/小时的额度用光，真正卡住的会话反倒轮不到。只有真的删掉了账本行（`hadLog: true`）才计入额度。
 
-池启动时自动 spawn 它（单实例，pid 在 `bili-state/egress-guard.pid`，日志 `bili-state/egress-guard.log`）。
+宿主启动时只要检测到 bili 安装就自动 spawn 它（单实例，pid 在 `bili-state/egress-guard.pid`，日志 `bili-state/egress-guard.log`），**不依赖多实例池是否开启**：池关闭或没起来时，bili 自己的实例（例如 18794 车道）报出的 400 也由它兜底。设置 `BILI_EGRESS_GUARD=0` 可关闭看护（排查用）。
 
 它不能替客户端造 id：id 的语义是 bili 账本里的身份，mfm 既看不到账本也拿不到 dsh 的消息 id，所以"每轮稳定携带 `biliMsgIds`"在插件里没有落点——能做的只有把失败那一轮清账重来。
 
@@ -778,7 +788,7 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 看护是异步的：它从日志里读到 400 时，客户端那一轮已经失败、可能已经开始按规则重试。路由器（`bili-router.mjs`）在链路上直接处理同一个 400，两条路互补：
 
-- **先清账本。** 转发出去的模型请求带会话身份（会话头或查询串），上游回 400 且报文含 `egress_identity` 时，路由对**那台实例** `POST /__bili/egress/reset`，会话 id 的三种写法（原样、裸 uuid、`session-` 前缀）依次试，只认 `sessionLoaded: true` 的那种。按会话 60 s 限速，避免一次故障把账本反复清空。
+- **先清账本。** 转发出去的模型请求带会话身份（会话头或查询串），上游回 400 且报文含 `egress_identity` 时，路由对**那台实例** `POST /__bili/egress/reset`，会话 id 的三种写法（原样、裸 uuid、`session-` 前缀）依次试，认 `sessionLoaded: true` 或 `hadLog: true` 的响应：单库多进程下账本可能已被别的进程删掉，本实例没加载该会话也会回 `hadLog: true`、`sessionLoaded: false`。按会话 60 s 限速，避免一次故障把账本反复清空。
 - **再用原样字节重放一次。** bili 的这条 400 发生在"记账之前"，本轮字节没落到账本、也没有走到上游生成，所以重放不会重复计费。路由在连接建立后才把流过的 body 留一份副本（上限 32 MiB），命中该 400 就清账 + 重放，客户端只看到一次成功。重放自身标记 `retried`，绝不会再重放第二遍：第二次仍冲突就如实回传 400。
 - **超出上限不重放。** 请求体大于 32 MiB、或没有声明长度（chunked）时只清账本不重放——账本清了，客户端按规则重试的那一次就能过。
 
@@ -786,7 +796,12 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 ### 一个 400 归谁处置
 
-`egress_identity` 是"信封"问题，不是模型问题：模型没坏、账号没坏、也没生成过内容。所以主程序里它按**终态**处理——不标模型当日失败、不换账号、不换模型、不排队续跑，也不让内层按 10 s × 20 规则空转（`host.mjs` 的 `isEgressIdentityFailure`）。正常时请求在路线上就已经被清账 + 重放修好，这条分支根本走不到；走到它说明重放也没成，唯一有意义的动作是结束这一轮让用户重发，而不是把同一次拒绝再撞二十遍。
+`egress_identity` 是"信封"问题，不是模型问题：模型没坏、账号没坏、也没生成过内容。主程序里不让内层按 10 s × 20 规则空转，也不标模型当日失败、不换账号、不换模型、不排队续跑（`host.mjs` 的 `isEgressIdentityFailure` / `recoverEgressIdentity`）。
+
+正常时请求在路线上就已经被清账 + 重放修好，不会走到这里；**池关闭时**请求可能根本不经过本插件路由，直接打到 bili 自己的车道，这时由两个宿主入口兜底（`bili-egress-recovery.mjs` 按 bili 的 instance registry、`port-zone.json` 和默认端口找到实例，可用 `BILI_EGRESS_PORTS` / `BILI_GUARD_PORTS` 显式覆盖）：
+
+- **`agent/request-error`**：先清一次该会话的账本，成功后记 `egress-identity-recovered` 并返回**一次** `retry`（同一轮同一会话只允许一次，跨轮重新计）；重试仍撞 400 时记 `egress-identity`（detail「清账后重试仍冲突」）并结束本轮，让用户重发。清账失败同样结束本轮。
+- **`agent/error`**（请求没发出就抛）：best-effort 清账本，成功记 `egress-identity-recovered`，失败记 `egress-identity`，都不路由。
 
 
 ## 安装
@@ -822,7 +837,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 ### DSH 版本要求
 
-`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0 <0.3.0`，含 rc/alpha 等预发布）。DSH 的插件管理与装载按它校验：运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。宿主接口（`slots`、`modelDirectories`、`agent/request-error` 等）变动时同步更新此范围。
+`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0 <4.0.0`，即 0.2.1 起的全部正式版与预发布版，直到 4.0.0 之前；含 rc/alpha 等预发布）。DSH 的插件管理与装载按它校验：运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。宿主接口（`slots`、`modelDirectories`、`agent/request-error` 等）变动时同步更新此范围。
 
 
 ## 使用
@@ -1155,12 +1170,13 @@ curl http://192.168.0.100:47021/v1/responses \
 | `codeartsResignBridgeIntervalSeconds` | `10` | 镜像同步间隔（秒，下限 10、上限 3600）。界面里改过的值存 `settings.json`，优先于这里 |
 | `codeartsResignBridgeFallbackRefs` | `["CODEARTS_ACCOUNT_FFEFCE9A", "CODEARTS_ACCOUNT_8B3F0C8E"]` | `jet-hub/state.json` 里的候选 ref 不够分给每个账号时，按顺序用这些 ref 补齐 |
 | `biliPool` | `false` | bili 多实例池总开关：在本插件自己的端口上起会话感知路由，用 `BILLION_CONTEXT_ATTACH` 让 bili 附着过来，把模型调用与工具/控制面一起摊到 N 个进程（见「与 billion-context 的配合 → bili 多实例池」）。打开即替换宿主原本那条压缩链路；没装 bili 时自动不启用 |
+| `biliPoolSharedStore` | `true` | 存储拓扑：`true` = 单 DB 多实例（全部实例共用 bili 的 `sessions.dir`，关池不丢会话）；`false` = 多 DB 多实例（每个 lane 独立 `BILI_SESSIONS_DIR`，写锁隔离但关池后 lane 会话对默认实例不可见） |
 | `biliPoolLanes` | `2` | 池内实例数（1..16） |
 | `biliPoolBasePort` | `18800` | 第一个 lane 的端口 |
 | `biliPoolLanePort` | `18793` | bili 自己那个实例的端口；路由把它当默认实例 |
 | `biliPoolRouterPort` | `18999` | 本插件路由的端口，`BILLION_CONTEXT_ATTACH` 指向它。改它要重启宿主 |
 | `biliPoolHomeMaxBytes` | `1048576` | 首次见到的会话，请求体超过它就留在默认实例 |
-| `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 目录、`pool.json`、`sticky.json` 的根 |
+| `biliPoolStateDir` | `$DSH_HOME/bili-state` | lane 日志目录、`pool.json`、`sticky.json` 的根；共享模式下会话库在 bili 的 `sessions.dir`，多 DB 模式下 lane 库在 `<stateDir>/lane-N/sessions/index.db` |
 | `biliPoolHealthMs` | `5000` | 上游健康探测间隔（毫秒） |
 | `biliPoolScript` | `$DSH_HOME/profiles/web/node_modules/billion-context/dist/index.js` | lane 执行的 bili 入口 |
 
@@ -1183,9 +1199,11 @@ curl http://192.168.0.100:47021/v1/responses \
 | `lan-gateway.mjs` | 局域网转发网关（纯 Node `http`，不认识任何路由规则）：OpenAI 兼容的 `/v1/models`、`/v1/chat/completions` 与 `/v1/responses`（两种方言共用同一份候选循环）、SSE 与非流式两种回包、组内候选静默切换；`/healthz` 回传 `build` 字段，便于确认端口跑的是哪一版。路由解析、候选挑选与失败记账全部由 `host.mjs` 通过 `runtime` 注入 |
 | `codearts-resign-bridge.mjs` | CodeArts 凭据镜像（原独立插件 `dsh-codearts-resign-bridge` 的功能，已并进来）：读账号库与候选 ref，把每个可用账号写成 bili 认识的字段 |
 | `bili-pool-host.mjs` | bili 多实例池的宿主侧接线：起 lane、只把通过健康探测的实例发布给路由；探测失败要连续三次才摘除（进程没了立即摘）；**另有一个守护定时器把死掉/楔死的 lane 逐条重启**（退避 30s→10m，一次一条，规则同 `ensureLane`）；路由缺席（没装 bili / 端口被占）时整套不启动并把原因报给 `/status`。对外只暴露 `status()` / `stop()`，`status().revive` 给出守护现场 |
-| `bili-lanes.mjs` | lane 生命周期（纯 Node）：按 `BILI_SESSIONS_DIR` 起进程、探 `/__bili/sessions`、写 `pool.json`、按端口实况决定能不能杀旧 pid（端口空闲说明 pid 已被系统回收，绝不杀）。`ensureLanes` 是整份计划的全量对齐（池启动/重建用），`ensureLane` 只修一条（守护巡检用），两者共用同一套安全规则，后者只改自己那行记录 |
-| `bili-router.mjs` | 分流点本体：会话感知的反向代理，绑在本插件自己的端口上并由 `BILLION_CONTEXT_ATTACH` 宣告给 bili。模型请求按会话粘性分流，工具/控制面跟着会话走，fork 跟随父会话，插件注册扇出到全部实例，老会话与超限体积留在默认实例；粘性只认领一次、不因健康抖动改写，另有跨实例归属扫描兜底；流式直通、连接未建立才回退、已发出绝不重放。含 `detectBiliInstall()`（纯文件系统探测，没装 bili 就整套不启用） |
-| `bili-pool.selfcheck.mjs` | 路由的离线自检（不随包发布）：起三个假实例（各自回答自己的端口与可配置的会话索引），验证粘性不改写、归属认领、索引读不全不分配、死 lane 退役后恢复分流、fork 跟随父会话与拒连回退、大 body 流式转发、停路由拒连等 42 项断言 |
+| `bili-egress-guard.mjs` | 日志看护（随宿主启停，不依赖池）：跟 bili 日志，见到 `egress_identity` 400 就对那条会话发 `POST /__bili/egress/reset`，按会话 5 分钟 / 全局 20 次/小时限速；每次通过 `biliEgressPorts()` 动态发现当前实例，`BILI_GUARD_PORTS` 可覆盖 |
+| `bili-egress-recovery.mjs` | egress 账本找回工具（纯 Node）：`biliEgressPorts()` 发现实例端口（instance registry、`port-zone.json`、默认端口、`BILI_EGRESS_PORTS` 覆盖）；`resetBiliEgress(sessionId)` 依次试三种会话 id 写法，接受 `hadLog` / `sessionLoaded` 为 true 的 2xx |
+| `bili-lanes.mjs` | lane 生命周期（纯 Node）：默认共享单库（不设 `BILI_SESSIONS_DIR`、与默认实例共用 bili 配置里的 sessions.dir，串行起进程以免共享库冷启动抢写锁）；`sharedStore=false` 时每个 lane 用自己的 `BILI_SESSIONS_DIR` 并并行拉起。探 `/__bili/sessions`、写 `pool.json`、按端口实况决定能不能杀旧 pid（端口空闲说明 pid 已被系统回收，绝不杀）。`ensureLanes` 是整份计划的全量对齐（池启动/重建用），`ensureLane` 只修一条（守护巡检用），两者共用同一套安全规则，后者只改自己那行记录 |
+| `bili-router.mjs` | 分流点本体：会话感知的反向代理，绑在本插件自己的端口上并由 `BILLION_CONTEXT_ATTACH` 宣告给 bili。模型请求按会话粘性分流，工具/控制面跟着会话走，fork 跟随父会话，插件注册扇出到全部实例，老会话与超限体积留在默认实例；粘性只认领一次、不因健康抖动改写；共享模式只读默认实例索引做存在性检查，多 DB 模式恢复逐实例扫描/加权分配/分裂与退役检测；流式直通、连接未建立才回退、已发出绝不重放。含 `detectBiliInstall()`（纯文件系统探测，没装 bili 就整套不启用） |
+| `bili-pool.selfcheck.mjs` | 路由的离线自检（不随包发布）：起三个假实例（各自回答自己的端口与可配置的会话索引），验证粘性不改写、共享索引存在性检查、索引读不全不分配、死 lane 改钉默认实例、fork 跟随父会话与拒连回退、大 body 流式转发、停路由拒连，以及两种存储拓扑（共享单库串行启动 / 独立多库逐实例扫描与隔离）等断言 |
 | `bili-pool.mjs` | 池的 CLI（`start` / `status` / `stop`），不开宿主也能起停与体检 |
 | `metrics-writer.mjs` | 采样落盘的线程句柄：起 worker、投递一行增量、线程起不来时退回同步写整份 |
 | `metrics-writer.worker.mjs` | worker 本体：首次启动把旧 `metrics.json` 原样搬成快照行（不解析、不重写，65 MB 实测约 1 秒且不占主线程），之后逐条 `appendFileSync`；带 `metrics.migrated` 标记，删掉日志即可真正清空历史 |

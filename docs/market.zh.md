@@ -4,6 +4,10 @@
 一次安装带两件：依赖 [dsh-llm-error-retry](https://github.com/liaoyuqing/dsh-llm-error-retry)，并在弹窗里内嵌它的配置页 —— 重试规则不用另开一个界面改。
 弹窗里的**免费渠道**页签还把六个能直接补免费模型的插件聚在一起，一键装上就能让模型列表多出几十条可以白跑的模型。
 
+**免费模型路线**：免费渠道页签一键安装六个渠道插件，把华为云 CodeArts、腾讯 CodeBuddy、阿里 Qoder（通义灵码）、字节 TRAE、MiniMax Code、智谱 ZCode、Gemini Code Assist、Cline、魔搭 ModelScope、有道 LobsterAI 等 23 个平台的免费额度模型接进模型列表，其中不少平台有可观的免费积分或每日额度。
+
+**模型路由把多个免费平台编进同一个分组**：某个平台积分用完或请求失败时，自动切到组内下一个可用模型并继续本轮，会话不再中断。也支持把它们以 OpenAI 兼容接口转发到局域网内的其它程序，切换同样在服务端静默完成。
+
 ## 界面
 
 ![模型页签](preview-model-selection.png)
@@ -35,7 +39,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 ```
 
 这一条会把 `dsh-llm-error-retry` 一起装上（它在 `dependencies` 里，固定到具体 commit）。装完重启 DSH，模型位就会变成弹窗；不想用弹窗可以在 **设置 → 模型故障转移** 里关掉，退回紧凑下拉。
-要求 DSH `>=0.2.1-0 <0.3.0`（含 rc/alpha 等预发布）。
+要求 DSH `>=0.2.1-0 <4.0.0`（0.2.1 起到 4.0.0 之前的正式版与 rc/alpha 等预发布均包含）。
 
 ## 它解决什么
 
