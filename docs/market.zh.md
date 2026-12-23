@@ -39,7 +39,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 ```
 
 这一条会把 `dsh-llm-error-retry` 一起装上（它在 `dependencies` 里，固定到具体 commit）。装完重启 DSH，模型位就会变成弹窗；不想用弹窗可以在 **设置 → 模型故障转移** 里关掉，退回紧凑下拉。
-要求 DSH `>=0.2.1-0 <4.0.0`（0.2.1 起到 4.0.0 之前的正式版与 rc/alpha 等预发布均包含）。
+要求 DSH `>=0.2.1-0`（自 0.2.1 起不设上限，rc/alpha 等预发布也包含在内）。
 
 ## 它解决什么
 

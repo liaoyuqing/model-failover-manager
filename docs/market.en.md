@@ -42,7 +42,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 This also installs `dsh-llm-error-retry` (a pinned dependency). Restart DSH afterwards and the model seat becomes the dialog; turn the dialog off in **Settings → Model Failover** to get the compact dropdown back.
 
-Requires DSH `>=0.2.1-0 <4.0.0` (every release and pre-release from 0.2.1 up to, but not including, 4.0.0; rc/alpha included).
+Requires DSH `>=0.2.1-0` (every release and pre-release from 0.2.1 onward, with no upper bound; rc/alpha included).
 
 ## What it solves
 

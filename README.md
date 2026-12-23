@@ -837,7 +837,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 ### DSH 版本要求
 
-`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0 <4.0.0`，即 0.2.1 起的全部正式版与预发布版，直到 4.0.0 之前；含 rc/alpha 等预发布）。DSH 的插件管理与装载按它校验：运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。宿主接口（`slots`、`modelDirectories`、`agent/request-error`（旧宿主）/ `agent/request-finish`（0.4.0-alpha.1 起）等）变动时同步更新此范围。
+`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0`：0.2.1 起不设上限，含 rc/alpha 等预发布）。DSH 的插件管理与插件市场都按它判断兼容性；声明了 `engines.dsh` 时不再看 `@deepseek-ai/dsh-*` 的 peer 范围。运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。后续若宿主接口发生不兼容变动，再按实测结果收窄范围，而不是预先封顶。
 
 
 ## 使用
