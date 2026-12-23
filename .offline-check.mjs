@@ -6140,6 +6140,136 @@ ok('选 本段临时分组已清掉',
     await new Promise((resolve) => egressServer.close(resolve))
   }
 }
+/* ㊻ 新宿主（DSH 0.4.0-alpha.1 起）agent/request-finish 兼容路径
+ *
+ * 0.4.0-alpha.1 移除了 agent/request-error，改为每次请求尝试结束都派发
+ * agent/request-finish（含成功、工具调用、max-tokens）。只有 reason.kind 为
+ * error/aborted 才是失败；其余结束原因必须原样 next() 放行，不能在成功请求上
+ * 返回 retry。 */
+const finishHandler = handlers.one('agent/request-finish')
+ok('㊻ 旧宿主 agent/request-error 与新宿主 agent/request-finish 两个入口都已注册',
+  typeof errHandler === 'function' && typeof finishHandler === 'function',
+  `legacy=${typeof errHandler} finish=${typeof finishHandler}`)
+
+{
+  const rand = () => Math.random().toString(36).slice(2, 8)
+  const makeFinishAgent = async (sid, prefix) => {
+    const groupId = (await api('POST', '/groups', {
+      name: `zz-request-finish-${prefix}-${rand()}`,
+      models: [
+        { provider: 'p', model: `${prefix}-a`, priority: 1 },
+        { provider: 'p', model: `${prefix}-b`, priority: 2 },
+      ],
+    })).body.group.id
+    const agent = makeAgent(sid, {}, `${prefix}-a`)
+    agents.push(agent)
+    await api('POST', '/session-group', { sessionId: sid, groupId, mode: 'route' })
+    useModel(sid, `${prefix}-a`)
+    agent.status = 'running'
+    return agent
+  }
+  const finishPayload = (agent, provider, model, reason, extra = {}) => ({
+    agent,
+    turn: 1,
+    step: 1,
+    attemptId: `${agent.session.id}-attempt-1`,
+    config: { provider, model },
+    reason,
+    signal: new AbortController().signal,
+    startTime: 0,
+    endTime: 1,
+    ...extra,
+  })
+
+  // ① 成功结束（stop）：不得拦截、不得返回 retry、不得记账/切换
+  const stopAgent = await makeFinishAgent('rf-stop', 'rfs')
+  let stopNext = 0
+  const stopAction = await finishHandler(
+    finishPayload(stopAgent, 'p', 'rfs-a', { kind: 'stop' }),
+    () => { stopNext += 1; return Promise.resolve(undefined) },
+  )
+  const stopStatus = (await api('GET', '/status')).body
+  ok('㊻ 成功结束（stop）原样 next 放行：不切模型、不写失败记录',
+    stopNext === 1 && stopAction === undefined
+    && switchOf('rf-stop') === 'rfs-a'
+    && !stopStatus.failed.some(f => f.model === 'rfs-a')
+    && !stopStatus.failureLog.some(f => f.sessionId === 'rf-stop'),
+    `next=${stopNext} action=${JSON.stringify(stopAction)} current=${switchOf('rf-stop')}`)
+
+  // ② 非失败结束原因（max-tokens）：内层 retry 原样透传，插件不抢成失败切换
+  let maxTokensNext = 0
+  const innerRetry = { kind: 'retry' }
+  const maxTokensAction = await finishHandler(
+    finishPayload(stopAgent, 'p', 'rfs-a', { kind: 'max-tokens', maxTokens: 128 }),
+    () => { maxTokensNext += 1; return Promise.resolve(innerRetry) },
+  )
+  ok('㊻ max-tokens 等非失败结束原因不进入失败处置（内层 retry 原样透传）',
+    maxTokensNext === 1 && maxTokensAction === innerRetry && switchOf('rf-stop') === 'rfs-a')
+
+  // ③ error：provider 取 config.provider、失败取 reason.failure，走换模型 + 续跑
+  // 请求头里故意写一个别的 provider：插件必须优先取事件 config.provider。
+  const originalHeader = stopAgent.session.requestHeader
+  stopAgent.session.requestHeader = () => ({ config: { provider: 'stale-provider', model: 'rfs-a' } })
+  let errorNext = 0
+  const errorAction = await finishHandler(
+    finishPayload(stopAgent, 'p', 'rfs-a', {
+      kind: 'error',
+      failure: { code: 'QUOTA_EXCEEDED', message: '余额不足', status: 403 },
+    }),
+    () => { errorNext += 1; return Promise.resolve(undefined) },
+  )
+  stopAgent.session.requestHeader = originalHeader
+  ok('㊻ error 失败走失败切换：返回 undefined（不 retry），切到组内下一个',
+    errorNext === 1 && errorAction === undefined && switchOf('rf-stop') === 'rfs-b',
+    `next=${errorNext} action=${JSON.stringify(errorAction)} current=${switchOf('rf-stop')}`)
+  ok('㊻ 失败当下不投递续跑（驱动器还在跑，排队会被搁浅）',
+    !followups.some(f => f.id === 'rf-stop'))
+  stopAgent.status = 'idle'
+  for (const fn of handlers.getAll('agent/status')) fn({ agent: stopAgent, status: 'idle' })
+  await Promise.resolve()
+  ok('㊻ 本轮收尾（idle）后一个微任务内完成续跑投递',
+    followups.some(f => f.id === 'rf-stop' && f.message?.source?.kind === 'model-failover'))
+  const errorStatus = (await api('GET', '/status')).body
+  ok('㊻ 失败取自 reason.failure、provider 取自 config.provider（不被滞后的请求头带偏）',
+    errorStatus.failed.some(f => f.provider === 'p' && f.model === 'rfs-a' && f.code === 'QUOTA_EXCEEDED')
+    && errorStatus.failureLog.some(f => f.sessionId === 'rf-stop' && f.outcome === 'switched'),
+    JSON.stringify(errorStatus.failed.filter(f => f.model === 'rfs-a')))
+
+  // ④ aborted + 用户按停止：不换模型、不记账、不续跑
+  const abortAgent = await makeFinishAgent('rf-abort', 'rfa')
+  const ac = new AbortController()
+  ac.abort({ kind: 'user' })
+  const abortAction = await finishHandler(
+    finishPayload(abortAgent, 'p', 'rfa-a', {
+      kind: 'aborted',
+      failure: { code: 'ABORTED', message: 'aborted by user' },
+    }, { signal: ac.signal }),
+    () => Promise.resolve(undefined),
+  )
+  const abortStatus = (await api('GET', '/status')).body
+  ok('㊻ aborted + 用户停止：不换模型、不写失败、不续跑',
+    abortAction === undefined && switchOf('rf-abort') === 'rfa-a'
+    && !abortStatus.failed.some(f => f.model === 'rfa-a')
+    && !followups.some(f => f.id === 'rf-abort'))
+
+  // ⑤ 内层重试先表态：error 时把 retry 原样交回宿主，插件不抢着换模型
+  const retryAgent = await makeFinishAgent('rf-retry', 'rfr')
+  let retryNext = 0
+  const passthrough = { kind: 'retry', beforeResend: () => Promise.resolve() }
+  const retryAction = await finishHandler(
+    finishPayload(retryAgent, 'p', 'rfr-a', {
+      kind: 'error',
+      failure: { code: 'RATE_LIMIT', message: 'too many requests', status: 429 },
+    }),
+    () => { retryNext += 1; return Promise.resolve(passthrough) },
+  )
+  const retryStatus = (await api('GET', '/status')).body
+  ok('㊻ 失败时尊重内层 retry（原样返回动作，不换模型、不记失败）',
+    retryNext === 1 && retryAction === passthrough && switchOf('rf-retry') === 'rfr-a'
+    && !retryStatus.failed.some(f => f.model === 'rfr-a'),
+    `next=${retryNext} action=${JSON.stringify(retryAction)} current=${switchOf('rf-retry')}`)
+}
+
 const failed = checks.filter(c => !c.pass).length
 console.log(`\n${checks.length - failed}/${checks.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

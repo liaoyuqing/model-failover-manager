@@ -54,8 +54,8 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 - **两种绑定模式**
   - `route`：用绑定分组里的模型（会实际改变会话当前模型）。
   - `failover`：保持会话当前模型，只有它彻底失败后才兜底切到组内下一个。
-- **失败后自动续跑**：监听 `agent/request-error`，以 prepend 注册并先 `await next()`，因此**一定是在所有重试策略都表态放弃之后**才接手。接手后标记失败、切换到组内下一个可用模型，并自动续跑，不用你重发。
-  - 两条入口都接：`agent/request-error`（流开起来后以 error/aborted 结束）与 `agent/error`（请求还没发出就抛，例如 `UNKNOWN_MODEL`、适配器同步报错）。任一条处置过的轮次，另一条按 `turn` 认出并跳过，不会一次失败连跳两个模型——所以本插件不依赖「自己恰好是最外层」这个前提，内层重试插件即使短路了整条瀑布链，失败仍会从 `agent/error` 那条入口被路由出去。
+- **失败后自动续跑**：监听请求失败事件（旧宿主为 `agent/request-error`；DSH 0.4.0-alpha.1 起该事件被 `agent/request-finish` 取代，只取其中的 error/aborted 结束原因。两个事件都注册，实际只会触发当前宿主对应的那个），以 prepend 注册并先 `await next()`，因此**一定是在所有重试策略都表态放弃之后**才接手。接手后标记失败、切换到组内下一个可用模型，并自动续跑，不用你重发。
+  - 两条入口都接：请求失败事件（旧 `agent/request-error` / 新 `agent/request-finish` 的 error/aborted：流开起来后以 error/aborted 结束）与 `agent/error`（请求还没发出就抛，例如 `UNKNOWN_MODEL`、适配器同步报错）。任一条处置过的轮次，另一条按 `turn` 认出并跳过，不会一次失败连跳两个模型——所以本插件不依赖「自己恰好是最外层」这个前提，内层重试插件即使短路了整条瀑布链，失败仍会从 `agent/error` 那条入口被路由出去。新宿主上 `agent/request-finish` 对每次尝试结束都会派发（含成功、工具调用、max-tokens），插件只处理 `reason.kind` 为 `error`/`aborted` 的失败，其余结束原因原样 `next()` 放行，绝不在成功请求上返回 `retry`。
   - 续跑不是「同一轮内重试」：新版 dsh 在**步骤准备（pre-step）**时就把本步用于请求的 `provider/model/effort` 固定下来，`agent/request` 已废弃，在那里改模型会让宿主直接报错并让整轮崩掉。所以失败后切换走 `agent.model.select()`（写一条 durable `model/selection`，从下一个步骤生效），并在该会话回到 `idle` 后补一条续跑消息开下一轮。
 - **每轮健康检查**：每次发消息（驱动器刚启动、尚未进入 `pre-step` 的窗口）都判定一次「这个会话此刻要用的模型现在还能不能用」——仍可用就保留（不覆盖你手选的模型），只有它此刻在分组内不可用（被标记当日失败、此刻不在任何启用的闸门内）才切到组内下一个可用模型；当前模型压根不在分组里时不插手。判据都是「此刻」的，时间闸门随时间变化、失败标记会被重置或过期。
 - **子代理继承路由（默认行为）**：「子代理跑什么模型」由宿主在创建时决定——它把父会话请求头里的 `provider/model/effort` 复制成子代理的 AgentOptions。本插件**不写任何选择去覆盖它**，所以子代理天然继承父会话当前实际在用的模型（父会话切到组内第 2 个，子代理也跑第 2 个，不会被拽回第 1 个）。分组绑定同样沿 `session.header.parentSession` 向上继承；只有继承来的模型此刻不可路由（已失败、被禁用、此刻不在任何启用的闸门内）时才按组内优先级换一个。
@@ -800,7 +800,7 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 
 正常时请求在路线上就已经被清账 + 重放修好，不会走到这里；**池关闭时**请求可能根本不经过本插件路由，直接打到 bili 自己的车道，这时由两个宿主入口兜底（`bili-egress-recovery.mjs` 按 bili 的 instance registry、`port-zone.json` 和默认端口找到实例，可用 `BILI_EGRESS_PORTS` / `BILI_GUARD_PORTS` 显式覆盖）：
 
-- **`agent/request-error`**：先清一次该会话的账本，成功后记 `egress-identity-recovered` 并返回**一次** `retry`（同一轮同一会话只允许一次，跨轮重新计）；重试仍撞 400 时记 `egress-identity`（detail「清账后重试仍冲突」）并结束本轮，让用户重发。清账失败同样结束本轮。
+- **`agent/request-error`（旧宿主）/ `agent/request-finish` 的 error/aborted 分支（DSH 0.4.0-alpha.1 起）**：先清一次该会话的账本，成功后记 `egress-identity-recovered` 并返回**一次** `retry`（同一轮同一会话只允许一次，跨轮重新计）；重试仍撞 400 时记 `egress-identity`（detail「清账后重试仍冲突」）并结束本轮，让用户重发。清账失败同样结束本轮。
 - **`agent/error`**（请求没发出就抛）：best-effort 清账本，成功记 `egress-identity-recovered`，失败记 `egress-identity`，都不路由。
 
 
@@ -810,7 +810,7 @@ SQLite 的 `cache_size` 是**连接级** PRAGMA：谁设只影响谁那条连接
 dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 ```
 
-这一条会连 `dsh-llm-error-retry` 和 `compat/` 下的六个兼容插件一起装上：`dsh-llm-error-retry` 在 `dependencies` 里，固定到 [5543c34](https://github.com/liaoyuqing/dsh-llm-error-retry/commit/5543c344e926edb1b3a7c9872af92934be897deb)（0.20.0），它不在 npm 上，拉的是 GitHub 源，所以这一步要能连上 github.com；兼容插件用 `file:./compat/<包名>` 声明，随包一起落地，不需要网络。拉不下来时整次安装会失败并报错，不会留下半个插件。
+这一条会连 `dsh-llm-error-retry` 和 `compat/` 下的六个兼容插件一起装上：`dsh-llm-error-retry` 在 `dependencies` 里，固定到 [9be504c](https://github.com/liaoyuqing/dsh-llm-error-retry/commit/9be504cf9d5a92d22251c404aab3274456bd4f8b)（0.24.0），它不在 npm 上，拉的是 GitHub 源，所以这一步要能连上 github.com；兼容插件用 `file:./compat/<包名>` 声明，随包一起落地，不需要网络。拉不下来时整次安装会失败并报错，不会留下半个插件。
 
 六个兼容插件是包内的子包，各自保留自己的 `package.json` 和包名（不能并进本包：浏览器半边按包名归并，同名会直接让宿主启动失败），由本包的 `cordis.patch.yml` 插入同名 Loader 条目：
 
@@ -837,7 +837,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 
 ### DSH 版本要求
 
-`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0 <4.0.0`，即 0.2.1 起的全部正式版与预发布版，直到 4.0.0 之前；含 rc/alpha 等预发布）。DSH 的插件管理与装载按它校验：运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。宿主接口（`slots`、`modelDirectories`、`agent/request-error` 等）变动时同步更新此范围。
+`package.json` 用 `engines.dsh` 声明兼容范围（当前 `>=0.2.1-0 <4.0.0`，即 0.2.1 起的全部正式版与预发布版，直到 4.0.0 之前；含 rc/alpha 等预发布）。DSH 的插件管理与装载按它校验：运行时版本不落在范围内会拦下安装/激活并给出诊断；确需强装用 `dsh plugin allow-version` 对该 `name@version` + 精确运行时版本放行。宿主接口（`slots`、`modelDirectories`、`agent/request-error`（旧宿主）/ `agent/request-finish`（0.4.0-alpha.1 起）等）变动时同步更新此范围。
 
 
 ## 使用
@@ -851,7 +851,7 @@ dsh plugin add https://github.com/liaoyuqing/model-failover-manager
 ## 失败切换的判定过程
 
 1. 一次请求失败，内层重试策略（内置 `llm-retry`、本插件带进来的 `dsh-llm-error-retry` 等）先依次表态；后者的规则就在弹窗的「错误重试」页签里。
-2. 只有它们都放弃后，本插件才接手。**两条入口**都接：`agent/request-error`（流已经开起来、随后以 error/aborted 结束）与 `agent/error`（请求还没发出就抛，例如 `UNKNOWN_MODEL`、适配器同步报错）。任一条入口处置过的轮次，另一条按 `turn` 认出并跳过，不会一次失败连跳两个模型——所以本插件不再依赖「自己恰好是最外层」这个前提。
+2. 只有它们都放弃后，本插件才接手。**两条入口**都接：`agent/request-error`（旧宿主）或 `agent/request-finish` 的 error/aborted 分支（DSH 0.4.0-alpha.1 起；流已经开起来、随后以 error/aborted 结束）与 `agent/error`（请求还没发出就抛，例如 `UNKNOWN_MODEL`、适配器同步报错）。任一条入口处置过的轮次，另一条按 `turn` 认出并跳过，不会一次失败连跳两个模型——所以本插件不再依赖「自己恰好是最外层」这个前提。
 3. 若错误是 `dsh-codearts` 的「本地池挑不出号」那句 429：重启它的 Loader 条目重建账号池，等适配器就绪后同一步重试（见「与 dsh-codearts 的配合」）。
 4. 若失败模型属于 Our Free Model 且该 provider 不在 `ofmHandoffExcludeProviders` 里：先换账号重试（见上一节）。
 5. 请求本身被拒（上下文超限 / 参数不合法 / 该模型不支持这个模态）不写「当日失败」：模型没坏，只是这条请求它吃不下。判据同时看机器码（`CONTEXT_WINDOW_EXCEEDED`、`INVALID_ARGS`，以及上游透传的 `INVALID_REQUEST` 等）与上游文案（`prompt is too long`、「超过模型上限」、「内容太长了，请精简输入或开启新对话」等），命中即跳过换号、直接换模型，并把该模型记进「本轮已被拒」名单，避免下一轮又选回它。
@@ -1227,7 +1227,7 @@ curl http://192.168.0.100:47021/v1/responses \
 
 ## 已知限制
 
-- 依赖 DSH 的 `slots`、`modelDirectories`、`sessions`、`remote`、`remote.session` 服务与 `agent/request-error` 事件；宿主接口变动时需同步跟进。
+- 依赖 DSH 的 `slots`、`modelDirectories`、`sessions`、`remote`、`remote.session` 服务与 `agent/request-error`（旧宿主）/ `agent/request-finish`（DSH 0.4.0-alpha.1 起）事件；宿主接口变动时需同步跟进。
 - 失败状态有两层：**软有效期**（`softFailTtlMs`，**出厂 `0` = 无软有效期**）与日界线。出厂情况下非额度耗尽的失败也一律挡到日界，插件不会自己推翻「这个模型今天失败了」的结论；想要「挡一会儿就自动放行」可以配一个正数（如 `softFailTtlMs: 1800000` = 30 分钟），到期自动回到候选。额度耗尽这类要人工介入的失败（余额、积分、订阅）始终不设软有效期，挡住到日界。此外还有**自愈巡检**兜底（默认关闭，设置页可开；见「当日失败的自愈」）。跨日界时全部清空。并发类失败不进这套状态，走的是几十秒的临时冷却。
 - **「已禁用」与「当日失败」是两件不同的事，界面上是两个标签，但用户心智里常被当成一件。** 「禁用」写在 `groups.json` 的条目上，**只由用户显式点「禁用/启用」写入**（宿主半只有 `/groups/model-disabled` 这一处写它，失败记账走的是另一个文件 `failed.json`，两者在 `routable()` 里并列判定、互不写入）；「当日失败」是运行时结论，会自愈。于是「模型被挡住了」有两种成因，处置也分两种：先看它是哪个标签，再决定是点「启用」（解禁用）还是点「恢复」（解失败）。只点其中一个，另一个可能还挂着——这正是「点了恢复却还是被挡住」的来源。
 - **本机链路故障会伪装成「模型坏了」。** 压缩旁路（bili 路由）没起来时，渠道插件报的「所有账号均不可用（bili router: no instance answered / connect ECONNREFUSED 127.0.0.1:18793）」字面上像账号池空了，实际坏的是本机到账号池之间的那一段路。插件现在把这类失败单独归类：换模型续跑 + 60 秒短冷却，**不写当日失败**（实测这一类误伤过 `ofm-trae`、`caa-minimax`、`dsh-opencode-go`、`myopencode-go`、`cw-workbuddy` 五个模型 92 次）。
@@ -1239,7 +1239,7 @@ curl http://192.168.0.100:47021/v1/responses \
 - 判断 qoder 到底有没有压缩，只认 `/status.qoderShim.effective` 与 `folded`，不要看 `installed`：`installed` 在「补丁挂在没人用的那份加密器上」时同样为 `true`，2026-10-26 就是这样静默失效过一整天。
 - 「免费渠道」页签只负责安装，不负责登录与账号配置：六个推荐插件各自的登录、换号、积分都在它们自己的界面里。推荐表固定六条，也只在这六个包缺失时显示「安装」按钮；已安装的渠道不提供卸载入口（用插件管理或 `dsh plugin remove`）。
 - 页签里的安装 spec 一律是 npm 包名，不推荐 `github:` / `git+` 源：那类依赖要拉整个仓库 tarball（`dsh-our-free-model` 有 83MB），pnpm 在每次安装 profile 时都会重拉没缓存的那份、codeload 又不支持断点，GitHub 一慢就把插件市场的更新拖过 15 分钟上限并整批回滚——2026-11-01 这台机器就是这样卡死的。`dsh-llm-error-retry` 没有 npm 包，是本条唯一的例外，它体积很小。
-- 对 `dsh-llm-error-retry` 的依赖固定到具体 commit（`5543c34`，0.20.0），不是版本范围：「错误重试」页签内嵌的是它的页面与 `/llm-error-retry/api/config`，字段或路径一变页签就空，所以升级它要连这个页签一起验。
+- 对 `dsh-llm-error-retry` 的依赖固定到具体 commit（`9be504c`，0.24.0），不是版本范围：「错误重试」页签内嵌的是它的页面与 `/llm-error-retry/api/config`，字段或路径一变页签就空，所以升级它要连这个页签一起验。
 - `pack.js` 有两份副本（`$DSH_HOME/plugins/` 下的开发副本与 `$DSH_HOME/profiles/<name>/node_modules/` 下宿主真正 import 的那份），尺寸与 mtime 会不同。插件对每一份都做检查，`hookRepair.copies` 逐份列出；只补 `plugins` 那份是不够的。
 - 局域网转发监听 `0.0.0.0`，凭据是必选的 Bearer 令牌（首次开启自动生成，页签里可复制与重置），跨站请求默认不返回任何 CORS 头。这挡住的是「随手打开一个网页就能调」与「同网段设备直接白嫖」，挡不住拿到令牌的人：不要把它映射到公网，要跨网访问请自己套一层反向代理与认证。令牌以明文存在 `lan-token.txt`（0600），本机同用户可读。
 - cordis 4.0.0-rc.12（dsh 0.2.2-rc.3）把 `ctx.root` 换成了 `ctx[Context.root]`。插件给仍未适配的仓库外插件恢复了一个只读别名（否则它们抛 `cannot get property "root" without inject`，门面 pending、免费渠道零 provider）；这是垫片不是修根因，门面自身用的是新写法。
@@ -1269,7 +1269,7 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
 - Models that share a `priority` form one **tier**: tiers are still tried by the smaller number first, and the group's **same-priority selection mode** decides the pick inside a tier — *sequence* (the first entry in registration order), *round-robin* (the tier rotates, advancing a cursor each round), or *weighted* (random by weight). The mode only governs inside a tier and never changes the order between tiers. Each model carries a **weight** (a positive integer, default 1) that is only used in weighted mode, and the weight input itself only appears while the group's mode is weighted (switching back redisplays it without losing the setting). In the routing-groups tab each model row can edit priority, weight and the concurrency cap in place and shows the live in-flight count; the group editor does the same.
 - Two binding modes per session: `route` (use the group's models) and `failover` (keep the current model, switch only after it fails completely). Bindings persist across restarts.
 - Every model change leaves a grey card in the conversation (the route it moved from, the route it moved to, why, and when). The card is **UI-only**: it costs no tokens and the model never reads it as an instruction. The host's own `[model changed: …]` notice is filtered out by default (`keepHostSwitchNotice`) — the details reach the model through the plugin's continuation message instead, which is the one channel that tells it why the previous turn was cut short. "Route adoption" and fresh sessions are not recorded by default (`recordAdoptSwitch` / `recordFreshSessionSwitch`).
-- On `agent/request-error` — prepended, and only after every inner retry policy has declined — it marks the model failed for the current day and continues the same turn on the next routable model. It also watches `agent/error` for failures that never reach a stream, and either entry recognises the turn the other one already handled, so one failure never skips two models. It therefore does not rely on being the outermost listener: an inner retry plugin that short-circuits the waterfall cannot keep the failure from being routed.
+- On `agent/request-error` (older hosts) or the error/aborted branch of `agent/request-finish` (DSH 0.4.0-alpha.1+, where the event fires after every attempt, so non-failure finish reasons are passed straight through to `next()`) — prepended, and only after every inner retry policy has declined — it marks the model failed for the current day and continues the same turn on the next routable model. It also watches `agent/error` for failures that never reach a stream, and either entry recognises the turn the other one already handled, so one failure never skips two models. It therefore does not rely on being the outermost listener: an inner retry plugin that short-circuits the waterfall cannot keep the failure from being routed.
 - The switch takes effect from the next step, and the interrupted work continues on its own: the
   plugin queues a continuation message once the session is idle again. If that idle edge never
   arrives, a 30-second failsafe delivers it, and a delivery that throws keeps the message queued

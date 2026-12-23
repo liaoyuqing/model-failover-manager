@@ -22,7 +22,9 @@
  *   model/selection 事件，从**下一个步骤**起生效。
  * - 路由健康检查挂在 `agent/status` 的 running 边沿——驱动器刚启动、尚未进入
  *   pre-step，此时 `select()` 写入的正是本轮第一步要读的 selection。
- * - 失败切换挂在 `agent/request-error`：`await next()` 让内层重试策略先表态，
+ * - 失败切换挂在请求失败事件：旧宿主是 `agent/request-error`，DSH 0.4.0-alpha.1 起
+ *   换成了 `agent/request-finish` 的 error/aborted 分支（两个都注册，只有当前宿主会
+ *   触发）。`await next()` 让内层重试策略先表态，
  *   都放弃后才接手。此时当前步骤的 selection 已冻结、改不动，所以选好新模型后
  *   **排队一条续跑消息**（followup），让失败的一轮结束、下一轮带着新模型接着跑。
  *   followup 必须**推迟到微任务**再投递：它会同步唤醒驱动器并在同一个调用栈里
@@ -221,7 +223,7 @@ const PLUGIN_FILE = (() => {
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v169' // 本次：并发上限的读端与写端终于同一把钥匙。写端会顺手清掉同一路由的历史写法（同一模型同时躺着「原文键」与「归一化键」时，读端会翻回旧值），清除时连裸名别名一起清（否则「跟随默认」当场被别名读回）；读端的「按归一化模型名逐键比对」一层改成**两趟**（先严格路由身份，再裸名别名，趟序固定，不再按 Map 插入顺序返回被淘汰的那条旧写法）；带前缀的查询仍停在严格身份那一级——把早已失效的「原文模型名」旧键认回来等于升级时悄悄改用户配置，真要清理走写入口的 prune。/status 与 /metrics 的每个条目/行新增 concurrencyExplicit（Host 按写入口那把钥匙算出的显式上限，null = 没配），界面读数以它为准。上一次：「在跑的请求正常收尾就自愈」**出厂改为开**，并加了设置页开关（`settings.inflightSuccessSelfHeal`，null = 跟随 config 的 `inflightSuccessSelfHeal`，出厂 true；POST /settings 改完立刻生效，流收尾时实时读）。它不花任何额外上游请求，只是把「已经在跑的那条流正常收尾」这个现成证据用上；不想让插件自己放行失败记录的，写 config false 或在设置页关掉。/status 回传生效值与出厂值。上一次：新增「在跑的请求正常收尾就自愈」模式 `config.inflightSuccessSelfHeal`（出厂关）：模型被记成当日失败后，同一条路由上**正在跑的**请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的当日失败——不出任何额外请求，只认已经在跑的那条流正常收尾（收到过 finish 且不是 error/aborted；被调用方提前掐断的不算）。只清当日失败这一张表，按路由身份匹配；临时失败与并发冷却不动（本来就到点自恢复）。/status 回传 inflightSuccessSelfHeal。上一次：软有效期的**出厂值改成 0（无软有效期）**——`config.softFailTtlMs` 不写时，非额度耗尽的失败（含手动标记）一律挡到日界，不再 30 分钟后自动回到候选；配正数（如 1800000）才按到期自动放行。失败记录只由日界线、手动「恢复」、会话成功一轮清掉（后台探测自愈另有开关 failedSelfHeal，出厂也关着）。上一次：「当日失败」的软有效期可配——`config.softFailTtlMs`（0..86400000 的整数，缺省 30 分钟）；配 0 = 无软有效期，非额度耗尽的失败（含手动标记）一律挡到日界（`until` 落 null），已记下的带到期时刻的记录也按一直挡住算（isFailureRecordLive），不必改写 failed.json；非法值回退出厂值并告警。/status 回传生效值 softFailTtlMs。上一次：分组前端接管时**外层失败不再记账、不再换模型**（原先 provider 取事件里的 mfm-group-front、model 取 overrides 里的真实模型，落进失败表的是 `mfm-group-front/<真实模型>`，不对应任何真实路由，失败页里却每个模型都有一条，实测 390/30/30/7 次；换模型也是假的——组里没有这个 provider，挑到的真实候选只改了 overrides，实际请求仍由前端自己挑，于是每轮换一个模型名落账）。外层改为只结束本轮，并按连续失败次数决定要不要排队续跑（上限 2 次，避免前端一直坏时无限空转）。局域网网关与前端共用的 lanNoteFailure 补上「限流/节流」分支（原先限流落到 markFailed，被写成当日失败）。候选循环新增 stopsRotation：账号级 hold（bili 按 host+凭据记、报文不带 model）时第一次撞上就停，不再把最多 8 个候选各记一笔。上一次：「当日失败」的自动自愈（后台探测巡检）默认关闭，并加了开关 settings.failedSelfHeal（null = 跟随 config 的 ofmFailedSelfHeal，出厂 false）。关闭时巡检只做过期记录清扫、不发任何探测；手动「立即探测并放行」不受影响。上一次：bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
+const HOST_VERSION = 'v170' // 本次：请求失败入口同时兼容旧宿主 agent/request-error 与新宿主 agent/request-finish（DSH 0.4.0-alpha.1 起后者取代前者，每次尝试结束都会派发，非失败必须原样 next 放行）；mounted 日志补上入口说明。上一次：并发上限的读端与写端终于同一把钥匙。写端会顺手清掉同一路由的历史写法（同一模型同时躺着「原文键」与「归一化键」时，读端会翻回旧值），清除时连裸名别名一起清（否则「跟随默认」当场被别名读回）；读端的「按归一化模型名逐键比对」一层改成**两趟**（先严格路由身份，再裸名别名，趟序固定，不再按 Map 插入顺序返回被淘汰的那条旧写法）；带前缀的查询仍停在严格身份那一级——把早已失效的「原文模型名」旧键认回来等于升级时悄悄改用户配置，真要清理走写入口的 prune。/status 与 /metrics 的每个条目/行新增 concurrencyExplicit（Host 按写入口那把钥匙算出的显式上限，null = 没配），界面读数以它为准。上一次：「在跑的请求正常收尾就自愈」**出厂改为开**，并加了设置页开关（`settings.inflightSuccessSelfHeal`，null = 跟随 config 的 `inflightSuccessSelfHeal`，出厂 true；POST /settings 改完立刻生效，流收尾时实时读）。它不花任何额外上游请求，只是把「已经在跑的那条流正常收尾」这个现成证据用上；不想让插件自己放行失败记录的，写 config false 或在设置页关掉。/status 回传生效值与出厂值。上一次：新增「在跑的请求正常收尾就自愈」模式 `config.inflightSuccessSelfHeal`（出厂关）：模型被记成当日失败后，同一条路由上**正在跑的**请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的当日失败——不出任何额外请求，只认已经在跑的那条流正常收尾（收到过 finish 且不是 error/aborted；被调用方提前掐断的不算）。只清当日失败这一张表，按路由身份匹配；临时失败与并发冷却不动（本来就到点自恢复）。/status 回传 inflightSuccessSelfHeal。上一次：软有效期的**出厂值改成 0（无软有效期）**——`config.softFailTtlMs` 不写时，非额度耗尽的失败（含手动标记）一律挡到日界，不再 30 分钟后自动回到候选；配正数（如 1800000）才按到期自动放行。失败记录只由日界线、手动「恢复」、会话成功一轮清掉（后台探测自愈另有开关 failedSelfHeal，出厂也关着）。上一次：「当日失败」的软有效期可配——`config.softFailTtlMs`（0..86400000 的整数，缺省 30 分钟）；配 0 = 无软有效期，非额度耗尽的失败（含手动标记）一律挡到日界（`until` 落 null），已记下的带到期时刻的记录也按一直挡住算（isFailureRecordLive），不必改写 failed.json；非法值回退出厂值并告警。/status 回传生效值 softFailTtlMs。上一次：分组前端接管时**外层失败不再记账、不再换模型**（原先 provider 取事件里的 mfm-group-front、model 取 overrides 里的真实模型，落进失败表的是 `mfm-group-front/<真实模型>`，不对应任何真实路由，失败页里却每个模型都有一条，实测 390/30/30/7 次；换模型也是假的——组里没有这个 provider，挑到的真实候选只改了 overrides，实际请求仍由前端自己挑，于是每轮换一个模型名落账）。外层改为只结束本轮，并按连续失败次数决定要不要排队续跑（上限 2 次，避免前端一直坏时无限空转）。局域网网关与前端共用的 lanNoteFailure 补上「限流/节流」分支（原先限流落到 markFailed，被写成当日失败）。候选循环新增 stopsRotation：账号级 hold（bili 按 host+凭据记、报文不带 model）时第一次撞上就停，不再把最多 8 个候选各记一笔。上一次：「当日失败」的自动自愈（后台探测巡检）默认关闭，并加了开关 settings.failedSelfHeal（null = 跟随 config 的 ofmFailedSelfHeal，出厂 false）。关闭时巡检只做过期记录清扫、不发任何探测；手动「立即探测并放行」不受影响。上一次：bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -5955,7 +5957,8 @@ export function apply(ctx, config = {}) {
 
   /* ============ 失败后的共同处置：标记失败 → 换下一个模型 → 排队续跑 ============ */
   //
-  // 两个入口共用这一段，语义必须一致：agent/request-error（流已经开起来、随后以
+  // 两个入口共用这一段，语义必须一致：请求失败事件（旧宿主 agent/request-error；
+  // 新宿主 agent/request-finish 的 error/aborted 分支——流已经开起来、随后以
   // error/aborted 结束）与 agent/error（请求还没起来就抛出，见文件后面的监听器）。
   // 一次失败被两条入口各处置一次，会话就会连跳两个模型。
   //
@@ -6273,7 +6276,19 @@ export function apply(ctx, config = {}) {
     return true
   }
 
-  const disposeError = ctx.on('agent/request-error', async ({ agent, turn, provider: eventProvider, failure, signal: eventSignal }, next) => {
+  /**
+   * 请求失败处置核心（与宿主版本无关）。
+   *
+   * 旧宿主（DSH < 0.4.0-alpha.1）由 `agent/request-error` 直接传入 provider/failure；
+   * 新宿主（DSH >= 0.4.0-alpha.1）已移除该事件，改为每次请求尝试结束都派发
+   * `agent/request-finish`，由下面的注册处把 `config.provider` 与 `reason.failure`
+   * 归一化成同一组字段再调这里。两条宿主事件只会在各自版本上触发，不会重复处置。
+   *
+   * @param {{agent: any, turn: number, provider?: string, failure?: any, signal?: AbortSignal}} event - 归一化后的事件事实。
+   * @param {() => Promise<any>} next - 内层（更靠近宿主）监听器的 waterfall next。
+   * @returns {Promise<any>} 传给宿主的动作：{ kind: 'retry' } 或 undefined。
+   */
+  async function handleRequestFailure({ agent, turn, provider: eventProvider, failure, signal: eventSignal }, next) {
     // 内层先决定：任何重试策略表态重试，就尊重它（这才是“重试都完成之后”）
     //
     // 内层不表态时 next() 返回 undefined，这有两种含义，处置必须区分：
@@ -6440,10 +6455,30 @@ export function apply(ctx, config = {}) {
     // 已经 select 了新模型（切换成功时），但本步 selection 已冻结：等本轮收尾后排队续跑。
     // 不返回 retry：让这一轮以错误收尾，续跑消息开下一轮。
     return endTurn()
+  }
+
+  // 旧宿主（DSH < 0.4.0-alpha.1）：失败时派发 agent/request-error（waterfall）。
+  const disposeError = ctx.on('agent/request-error', (payload, next) => handleRequestFailure(payload, next), { prepend: true })
+
+  // 新宿主（DSH >= 0.4.0-alpha.1）：agent/request-error 已移除，改为每次请求尝试结束都派发
+  // agent/request-finish（含成功、工具调用、max-tokens）。只有 reason.kind 为 error/aborted
+  // 才是失败，才进入上面的失败处置；其余结束原因必须原样 `next()` 放行——尤其绝不能在
+  // 成功请求上返回 `{ kind: 'retry' }`，否则宿主会把正常回答丢弃并按原样重发，形成死循环。
+  const disposeRequestFinish = ctx.on('agent/request-finish', (payload, next) => {
+    const reason = payload?.reason
+    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return next()
+    const config = payload?.config
+    return handleRequestFailure({
+      agent: payload?.agent,
+      turn: payload?.turn,
+      provider: config?.provider,
+      failure: reason.failure,
+      signal: payload?.signal,
+    }, next)
   }, { prepend: true })
 
   // 同一段处置的第二条入口：请求还没起来就抛出的失败（UNKNOWN_MODEL / INVALID_CONFIG /
-  // stream 同步抛错 / 工具批处理失败）不会进 agent/request-error——那条 waterfall 只在
+  // stream 同步抛错 / 工具批处理失败）不会进请求失败事件——那条 waterfall 只在
   // live finish 是 error/aborted 时才触发——只在 agent/error 上可见。
   // 用户报的 `pi-ai provider "codearts" has no configured model "glm-5.3-flash"`
   // （prepareCall 同步抛，code UNKNOWN_MODEL）走的就是这一条：两条入口都接住，
@@ -9409,7 +9444,7 @@ export function apply(ctx, config = {}) {
     })()
   }
 
-  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default + route key = provider+model with model-name normalization + failure self-heal probe (off by default, settings.failedSelfHeal)`)
+  ctx.logger.info(`[model-failover-manager ${HOST_VERSION}] mounted from ${PLUGIN_FILE} (agent.model.select routing + request-finish/request-error compat + microtask auto continuation + compression guard + qoder compress shim + trae compress shim + codearts resign bridge + concurrency gate with temporary capacity switching + speed board + agent/error entry + continuation failsafe + routing time gates (multi-group windows / weekdays / allow-or-deny / enabled) + account handoff disabled by default + route key = provider+model with model-name normalization + failure self-heal probe (off by default, settings.failedSelfHeal)`)
 
   // 自愈巡检：模型被记成当日失败后就不再参与路由，于是它再也没机会「成功一轮」来自
   // 己清掉那条记录——没有这条巡检，失败记录只能等日界才消失，上游早就恢复的模型
@@ -9588,6 +9623,7 @@ export function apply(ctx, config = {}) {
     disposeLlmStream()
     disposeSessionEvent()
     disposeError()
+    disposeRequestFinish()
     disposeAgentError()
     disposeStop()
     // 自愈巡检定时器随插件一起结束：卸载后不该再往上游打探测请求。

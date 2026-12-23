@@ -1,7 +1,7 @@
 {
   "name": "model-failover-manager",
-  "version": "2.62.0",
-  "description": "免费模型＋模型路由：免费渠道页签一键安装六个渠道插件，把华为云 CodeArts、腾讯 CodeBuddy、阿里 Qoder（通义灵码）、字节 TRAE、MiniMax Code、智谱 ZCode、Gemini Code Assist、Cline、魔搭 ModelScope、有道 LobsterAI 等 23 个平台的免费额度模型接进模型列表。模型路由可把多个免费平台的模型放进同一个分组：某个平台积分用完或请求失败时，自动切到组内下一个可用模型并继续本轮，会话不再中断。支持局域网转发：把分组以 OpenAI 兼容接口（/v1/chat/completions、/v1/responses）开放给同网段其它程序，切换仍在服务端静默完成；局域网接口默认关闭、只能手动开启，开启后监听 0.0.0.0，除健康检查外每个请求都要带本机生成的 Bearer 令牌，默认不返回 CORS 头。",
+  "version": "2.63.0",
+  "description": "免费使用模型无限token，并带请求失败自动切换。模型选择弹窗＋路由分组：模型失败后自动换到组内下一个可用模型并继续本轮；免费渠道页签一键装 Providers Hub、Our Free Model、CodeArts、WorkBuddy、Trae、Qoder 六个插件，覆盖华为云 CodeArts、腾讯 CodeBuddy、有道 LobsterAI、TRAE、Cline、MiniMax、智谱 ZCode、Gemini、Accio、讯飞 AStudio 等 23 个免费平台；另含数据看板、错误重试配置，以及把路由分组以 OpenAI 兼容接口开放给同网段其它程序的局域网路由（/v1/chat/completions 与 /v1/responses，失败仍在服务端静默切换）；局域网路由默认关闭、只能手动开启，开启后监听 0.0.0.0，每个请求都要带 Bearer 令牌（首次开启自动生成、页签内可复制与重置），且默认不返回 CORS 头、浏览器里打开的网页调不动它。",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -13,7 +13,7 @@
     "dsh": ">=0.2.1-0 <4.0.0"
   },
   "dependencies": {
-    "dsh-llm-error-retry": "github:liaoyuqing/dsh-llm-error-retry#5543c344e926edb1b3a7c9872af92934be897deb",
+    "dsh-llm-error-retry": "github:liaoyuqing/dsh-llm-error-retry#9be504cf9d5a92d22251c404aab3274456bd4f8b",
     "dsh-connection-compat": "file:./compat/dsh-connection-compat",
     "dsh-connection-admit-compat": "file:./compat/dsh-connection-admit-compat",
     "dsh-sidebar-scroller-compat": "file:./compat/dsh-sidebar-scroller-compat",
