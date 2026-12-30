@@ -14,7 +14,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 | --- | --- |
 | **模型** | 左栏供应商、右栏模型，点 ＋ 加进分组（已在组内的那条再点一次即剔除）；顶部选路由分组、绑定模式与「新会话默认」。左栏顶部有**搜索框**（手机上在胶囊条上方），按供应商名或 id 筛 |
 | **路由分组** | 每组一份有序模型清单（数字越小越先试），可配多组时间闸门（每组多段时段、生效星期、仅此时段可路由或时段内禁用、启用开关），就地用 ↑ ↓ 调优先级、✕ 移出分组，分组数据行内可直接改优先级、权重与并发上限并显示当前并发，逐个开关失败/禁用 |
-| **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速；操作条上有区间请求次数、平均请求 token 与平均每 B token 请求次数 |
+| **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速；操作条上有区间请求次数、平均请求 token 与平均每 B token 请求次数（显示为 请求次数 / 平均 token / 每B token 次数） |
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 `dsh-llm-error-retry` 自己的配置页，保存即生效 |
 | **免费渠道** | Providers Hub / Our Free Model / CodeArts / WorkBuddy / Trae / Qoder 六个能直接补免费模型的插件，带 GitHub 地址与一键安装（Providers Hub 排第一张，其余按 Our Free Model、CodeArts、WorkBuddy、Trae、Qoder 的顺序） |
@@ -24,7 +24,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 
 ![路由分组页签：每组一份有序模型清单，每个模型带失败与禁用开关](docs/preview-routing-groups.png)
 
-![数据看板页签：首字延迟、输出速度、token 用量、并发与状态，操作条上有区间请求次数、平均请求 token 与平均每 B token 请求次数](docs/preview-dashboard.png)
+![数据看板页签：首字延迟、输出速度、token 用量、并发与状态，操作条上有请求次数、平均 token 与每B token 次数](docs/preview-dashboard.png)
 
 ![失败模型页签：当日彻底失败的模型与最近一次失败原因](docs/preview-failed-models.png)
 
@@ -1081,7 +1081,7 @@ curl http://192.168.0.100:47021/v1/responses \
 
 - **排序会被记住**：点表头（升序 → 降序 → 回到默认序）后写回 `settings.json`，刷新页面、换个浏览器、甚至重启宿主之后打开看板，仍是上次那一列与方向；认不出的旧值回落成默认序，不会让插件带病启动。
 - **token 列的大字是所选区间内的用量**：主行显示该模型**区间内**的输入+输出+缓存命中+缓存写入合计，**跟着日期筛选走**；副行是这段时间的**缓存命中率**（=（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）），区间内的四个拆分数放在副行的悬停提示里，**点副行则把它们展开在格子里**（手机上没有悬停），悬停大字看历史总量（不随筛选变化）与「有多少条样本带 token」。表头排序用的是同一个区间内数值。副行只写百分比数字（不写「缓存命中率」字样）。token 列 100px、成功率列 42px（只放百分比与「成功/总数」）。
-- **区间请求次数、平均请求 token 与平均每 B token 请求次数**：操作条左侧显示所选区间的「区间请求次数」「平均请求 token」「平均每 B token 请求次数」。「区间请求次数」是区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速），跟着日期筛选走；「平均请求 token」= 区间总 token ÷ 区间请求次数；「平均每 B token 请求次数」= 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数。
+- **区间请求次数、平均请求 token 与平均每 B token 请求次数**：操作条左侧显示所选区间的三个汇总，为了不换行、不出横向滚动条用了短名——「请求次数」（区间请求次数）、「平均 token」（平均请求 token）、「每B token 次数」（平均每 B token 请求次数），鼠标悬停时提示里写全称。请求次数是区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速），跟着日期筛选走；平均 token = 区间总 token ÷ 区间请求次数；每B token 次数 = 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数。
 - **一键测速**：对目标分组里未禁用的模型各发一次最小请求（真实走 `llm.stream`，所以这一次测量也会作为一条普通采样进入历史列），任务在后台执行、界面每 1.5 秒轮询进度，结果按模型显示在名称下方并注明「已计入统计」；同一时刻只允许一个测速任务——并测会把首字延迟测成排队时间。点测速时若已有任务在跑（409），界面接上那次任务的快照继续显示进度。
 - **单个模型单独测速**：每行模型名下方都有「测速」按钮，只测这一个模型，不牵连整组。它不受当前分组下拉的限制，**分组里已禁用的模型也能测**——单独点某一行的场景恰恰是排查「这个模型到底通不通」。要同时测整组还是用操作条上的「一键测速」。
 - **恢复失败模型**：当日失败的行在状态列直接给「恢复」按钮（只清这一个模型的失败记录）。
@@ -1348,10 +1348,11 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   writes it to `settings.json`, so a page reload, another browser, or a host restart all come back to
   the same column and direction. A stored value this build does not recognize falls back to the
   default order instead of failing activation.
-- The action bar shows three range figures: **区间请求次数** is the number of samples across all models in the
-  selected range (same denominator as the success rate, failed calls and probes included); **平均请求 token** is
-  the range total token divided by that request count; and **平均每 B token 请求次数** is the request count per
-  billion range tokens. All three follow the date filter.
+- The action bar shows three range figures with short display names so the row never wraps or scrolls
+  sideways: **请求次数** (range request count) is the number of samples across all models in the selected range
+  (same denominator as the success rate, failed calls and probes included); **平均 token** (average tokens per
+  request) is the range total token divided by that request count; and **每B token 次数** is the request count
+  per billion range tokens. The full names and formulas are in the hover tooltips. All three follow the date filter.
 - One-click speed test: every enabled model of the target group gets one minimal request through the
   real `llm.stream` (so the measurement also feeds the samples above). The run happens in the
   background while the dialog polls its progress every 1.5s, showing first-token latency and tokens/s

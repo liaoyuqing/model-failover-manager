@@ -9,7 +9,7 @@
  * 3. 数据看板：读 /metrics 展示每个模型的首字延迟、输出速度、并发占用与等槽，
  *    表头可点击排序（结果被记住）；并发上限在并发列直接改；模型行可单独测速、
  *    从路由移除，当日失败的行可恢复；也能对整组一键测速。
- *    操作条上还有区间请求次数 / 平均请求 token / 平均每 B token 请求次数 三项汇总；
+ *    操作条上还有请求次数 / 平均 token / 每 B token 请求次数 三项汇总（悬停提示写全称）；
  *    一行按「渠道 + 模型」去重、副行列出所属的全部分组；
  *    测速跑完立即回刷历史列，行内副行写明本次实测的实际路由与耗时。
  *
@@ -572,15 +572,16 @@ window.__ModuleLoader__.load({
        *  由外层容器把整组顶到右侧，自身不设 marginLeft。 */
       metricsLiveConc: {
         display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0,
-        padding: '2px 5px', whiteSpace: 'nowrap',
+        padding: '2px 4px', whiteSpace: 'nowrap',
         border: '0.5px solid var(--dsw-alias-border-l4)',
         borderRadius: 'var(--dsw-radius-sm)',
         background: 'var(--dsw-alias-bg-layer-2)',
       },
-      /** 操作条：分组选择 + 区间请求次数 / 平均请求 token / 平均每 B token 请求次数 汇总，右侧是区间合计 / 实时总并发 / 一键测速 */
+      /** 操作条：分组选择 + 请求次数 / 平均 token / 每 B token 请求次数 汇总，右侧是区间合计 / 实时总并发 / 一键测速。
+       *  用短名（悬停提示写全称），整行在 860px 弹框的内容区里既不换行也不出横向滚动条。 */
       metricsActions: {
         display: 'flex', alignItems: 'center', gap: '3px', flexWrap: 'nowrap',
-        padding: '5px 6px', marginBottom: '6px', overflowX: 'auto',
+        padding: '5px 6px', marginBottom: '6px', overflowX: 'hidden', minWidth: 0,
         border: '0.5px solid var(--dsw-alias-border-l2)',
         borderRadius: 'var(--dsw-radius-sm)',
         background: 'var(--dsw-alias-bg-layer-2)',
@@ -3770,9 +3771,9 @@ window.__ModuleLoader__.load({
             + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用），'
             + '副行是这段时间的缓存命中率 =（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）；'
             + '操作条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
-            + '「区间请求次数」是所选区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速）；'
-            + '「平均请求 token」= 区间总 token ÷ 区间请求次数；'
-            + '「平均每 B token 请求次数」= 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数；'
+            + '操作条上的「请求次数」是所选区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速）；'
+            + '「平均 token」= 区间总 token ÷ 区间请求次数；'
+            + '「每B token 次数」= 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数；'
             + '操作条右侧「一键测速」左边的「实时总并发」是采样时刻所有模型正在进行的请求数之和，与日期筛选无关、跟着请求实时涨落；'
             + '并发 = 正在进行的请求 / 生效上限（模型自己的上限直接在「并发」列改，按模型持久化、对所有分组统一生效；'
             + '没单独设上限的模型跟随标题栏的「默认并发」，那里改一次就全表生效；达到上限时立刻换组内其它模型，不排队）。'),
@@ -3795,45 +3796,45 @@ window.__ModuleLoader__.load({
           metrics !== null && rows.length === 0 && e('div', { style: S.hint }, '分组里还没有模型。'),
 
           // 操作条：把「这些模型现在到底通不通」的常用动作放在表格正上方，
-          // 不用再翻分组页签；左侧给出所选区间的区间请求次数、平均请求 token 与平均每 B token 请求次数。
+          // 不用再翻分组页签；左侧给出所选区间的请求次数、平均 token 与每 B token 请求次数（悬停提示写全称）。
           rows.length > 0 && e('div', { style: S.metricsActions },
-            e('span', { style: { fontSize: '11px', opacity: .6, flexShrink: 0 } }, '分组'),
+            e('span', { style: { fontSize: '11px', opacity: .6, flexShrink: 0, whiteSpace: 'nowrap' } }, '分组'),
             groupOptions.length > 1
               ? e('select', {
-                style: S.metricsDate,
+                style: Object.assign({}, S.metricsDate, { maxWidth: '96px', overflow: 'hidden', textOverflow: 'ellipsis' }),
                 value: effSpeedGroupId,
                 title: '一键测速作用于这个分组',
                 onChange: function (ev) { setSpeedGroupId(ev.target.value) },
               }, groupOptions.map(function (g) {
                 return e('option', { key: g.id, value: g.id }, g.name)
               }))
-              : e('span', { style: { fontSize: '11px', opacity: .8 } },
+              : e('span', { style: { fontSize: '11px', opacity: .8, whiteSpace: 'nowrap', maxWidth: '96px', overflow: 'hidden', textOverflow: 'ellipsis' } },
                 groupOptions.length === 1 ? groupOptions[0].name : '—'),
-            e('span', { style: { opacity: .3, fontSize: '11px' } }, '|'),
+            e('span', { style: { opacity: .3, fontSize: '11px', flexShrink: 0 } }, '|'),
             e('span', {
               style: S.metricsLiveConc,
-              title: '区间请求次数：所选区间内全部模型的采样条数之和（含失败与测速），\n'
+              title: '请求次数（区间请求次数）：所选区间内全部模型的采样条数之和（含失败与测速），\n'
                 + '与成功率的分母同口径，跟着日期筛选走。',
             },
-              e('span', { style: S.metricsRangeTotalLabel }, '区间请求次数'),
+              e('span', { style: S.metricsRangeTotalLabel }, '请求次数'),
               e('span', { style: S.metricsRangeTotalNum }, String(rangeRequestCount))),
             e('span', {
               style: S.metricsLiveConc,
-              title: '平均请求 token = 区间总 token ÷ 区间请求次数（每次请求平均消耗的 token）。\n'
+              title: '平均 token（平均请求 token）= 区间总 token ÷ 区间请求次数（每次请求平均消耗的 token）。\n'
                 + '区间总 token ' + (rangeTotals ? fmtTokens(rangeTotals.total) : '—')
                 + ' ÷ 区间请求次数 ' + rangeRequestCount + '。',
             },
-              e('span', { style: S.metricsRangeTotalLabel }, '平均请求 token'),
+              e('span', { style: S.metricsRangeTotalLabel }, '平均 token'),
               e('span', { style: S.metricsRangeTotalNum }, fmtAvgTokens(rangeAvgTokens))),
             e('span', {
               style: S.metricsLiveConc,
-              title: '平均每 B token 请求次数 = 区间请求次数 ÷ 区间总 token（十亿）。\n'
+              title: '每B token 次数（平均每 B token 请求次数）= 区间请求次数 ÷ 区间总 token（十亿）。\n'
                 + '每 10 亿 token 对应的请求次数；区间请求次数 ' + rangeRequestCount
                 + ' ÷ 区间总 token ' + (rangeTotals ? fmtTokens(rangeTotals.total) : '—') + '。',
             },
-              e('span', { style: S.metricsRangeTotalLabel }, '平均每 B token 请求次数'),
+              e('span', { style: S.metricsRangeTotalLabel }, '每B token 次数'),
               e('span', { style: S.metricsRangeTotalNum }, fmtReqPerBToken(rangeReqPerBToken))),
-            e('span', { style: { marginLeft: 'auto', display: 'flex', gap: '4px', alignItems: 'center' } },
+            e('span', { style: { marginLeft: 'auto', display: 'flex', gap: '4px', alignItems: 'center', flexShrink: 0 } },
               speedTest && speedTest.running && e('span', { style: { fontSize: '11px', opacity: .7 } },
                 '测速中 ' + (speedTest.done || 0) + '/' + (speedTest.total || 0)),
               speedTest && !speedTest.running && e('span', { style: { fontSize: '11px', opacity: .6 } },
@@ -3865,7 +3866,7 @@ window.__ModuleLoader__.load({
                 e('span', { style: S.metricsRangeTotalLabel }, '实时总并发'),
                 e('span', { style: S.metricsRangeTotalNum }, String(liveConcTotal))),
               e('button', {
-                style: S.btn,
+                style: Object.assign({}, S.btn, { whiteSpace: 'nowrap', flexShrink: 0 }),
                 disabled: !!(speedTest && speedTest.running),
                 title: '对当前分组里未禁用的模型各发一次最小请求，实测首字延迟与输出速度（结果同时进入采样）',
                 onClick: startSpeedTest,
