@@ -22,7 +22,7 @@ import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from './host.mjs'
+import { apply, inject } from './host.mjs'
 import { collectShimRegistrations } from './qoder-compress-shim.mjs'
 // connect-qoder（明文 loopback）的路由形态判定与图片预算运行时补丁，见两个模块顶部
 import { qoderRouteKindOf, adapterBaseUrlOf, isLoopbackBaseUrl } from './qoder-route-kind.mjs'
@@ -1816,54 +1816,6 @@ ok('㉑ 历史 token 样本数也不随筛选变化',
   emptyWin?.lifetimeTokenSamples === allTok?.lifetimeTokenSamples,
   JSON.stringify({ a: emptyWin?.lifetimeTokenSamples, b: allTok?.lifetimeTokenSamples }))
 
-// ── ㉒ 按看板当前排序重设路由优先级 ────────────────────────────────────────
-await api('POST', '/groups', { id: 'go', name: 'GO', models: [
-  { provider: 'p', model: 'm1', priority: 1 },
-  { provider: 'p', model: 'm2', priority: 2 },
-  { provider: 'p', model: 'm3', priority: 3 },
-] })
-const groupOf = async (id) => (await api('GET', '/groups')).body.groups.find(g => g.id === id)
-const prioOf = (g, model) => g.models.find(m => m.model === model)?.priority ?? null
-
-const reordered = await api('POST', '/groups/reorder-priority', { groupId: 'go', start: 10, order: [
-  { provider: 'p', model: 'm3' }, { provider: 'p', model: 'm1' },
-] })
-ok('㉒ 按给定顺序从起始序号写回优先级',
-  reordered.body.ok === true && reordered.body.start === 10 && reordered.body.applied === 2,
-  JSON.stringify(reordered.body))
-let goGroup = await groupOf('go')
-ok('㉒ 顺序里第一个拿到起始序号，第二个 +1',
-  prioOf(goGroup, 'm3') === 10 && prioOf(goGroup, 'm1') === 11,
-  JSON.stringify({ m3: prioOf(goGroup, 'm3'), m1: prioOf(goGroup, 'm1') }))
-ok('㉒ 没送进来的模型保持原优先级（排除无数据模型不会把它清空）', prioOf(goGroup, 'm2') === 2)
-ok('㉒ 一次落盘：groups.json 里就是新值',
-  JSON.parse(readFileSync(join(dir, 'groups.json'), 'utf8'))
-    .find(g => g.id === 'go').models.find(m => m.model === 'm3').priority === 10)
-ok('㉒ 起始序号可自定义（不传就默认 1）',
-  (await api('POST', '/groups/reorder-priority', { groupId: 'go', order: [{ provider: 'p', model: 'm3' }] })).body.start === 1)
-
-await api('POST', '/groups/reorder-priority', { groupId: 'go', start: 1, order: [
-  { provider: 'p', model: 'm1' }, { provider: 'p', model: 'm1' }, { provider: 'p', model: 'mX' }, { provider: 'p', model: 'm2' },
-] })
-goGroup = await groupOf('go')
-ok('㉒ 重复条目只认第一次、组外模型被忽略，序号仍然连续',
-  prioOf(goGroup, 'm1') === 1 && prioOf(goGroup, 'm2') === 2,
-  JSON.stringify({ m1: prioOf(goGroup, 'm1'), m2: prioOf(goGroup, 'm2') }))
-
-const reorderBad = (body) => api('POST', '/groups/reorder-priority', body)
-ok('㉒ start 越界被拒（挡住手改请求体写进来的天文数字）',
-  (await reorderBad({ groupId: 'go', start: 0, order: [{ provider: 'p', model: 'm1' }] })).status === 400)
-ok('㉒ start 非整数被拒',
-  (await reorderBad({ groupId: 'go', start: 1.5, order: [{ provider: 'p', model: 'm1' }] })).status === 400)
-ok('㉒ 空 order 被拒',
-  (await reorderBad({ groupId: 'go', order: [] })).status === 400)
-ok('㉒ 缺 groupId 被拒',
-  (await reorderBad({ order: [{ provider: 'p', model: 'm1' }] })).status === 400)
-ok('㉒ 分组不存在返回 404',
-  (await reorderBad({ groupId: 'no-such-group', order: [{ provider: 'p', model: 'm1' }] })).status === 404)
-ok('㉒ 全是组外模型时整批拒绝（不留半套优先级）',
-  (await reorderBad({ groupId: 'go', order: [{ provider: 'p', model: 'mX' }] })).status === 400)
-
 // ── ㉓ 一键测速 ────────────────────────────────────────────────────────────
 //     probeModel 走 ctx.get('llm').stream。这里给假 llm 补一个受闸门控制的流，
 //     好在「跑着的时候」验证并发保护与进度快照。
@@ -2327,6 +2279,12 @@ if (typeof agentErrorHandler !== 'function') throw new Error('agent/error 没有
 //     全部（/failed/reset 不带 provider/model 就是清全天），或以为「移除只动这一行」
 //     而 PUT 把整份分组清单顶掉。
 {
+  // 分组 go：m1 / m3 的当日常失败都在这个组里
+  await api('POST', '/groups', { id: 'go', name: 'GO', models: [
+    { provider: 'p', model: 'm1', priority: 1 },
+    { provider: 'p', model: 'm2', priority: 2 },
+    { provider: 'p', model: 'm3', priority: 3 },
+  ] })
   // 先造两个当日失败：m1 在分组 go 里、m3 在分组 go 里，另一个分组 g2 里的 m2
   await api('POST', '/failed/mark', { provider: 'p', model: 'm1' })
   await api('POST', '/failed/mark', { provider: 'p', model: 'm3' })
@@ -6147,6 +6105,9 @@ ok('选 本段临时分组已清掉',
  * error/aborted 才是失败；其余结束原因必须原样 next() 放行，不能在成功请求上
  * 返回 retry。 */
 const finishHandler = handlers.one('agent/request-finish')
+ok('㊻ 静态 inject 不绑定旧 timer 键（timer 服务跨宿主版本由 compatInterval 动态读取）',
+  Array.isArray(inject) && !inject.includes('timer') && !inject.includes('std:timer'),
+  JSON.stringify(inject))
 ok('㊻ 旧宿主 agent/request-error 与新宿主 agent/request-finish 两个入口都已注册',
   typeof errHandler === 'function' && typeof finishHandler === 'function',
   `legacy=${typeof errHandler} finish=${typeof finishHandler}`)

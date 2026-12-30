@@ -14,7 +14,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 | --- | --- |
 | **模型** | 左栏供应商、右栏模型，点 ＋ 加进分组（已在组内的那条再点一次即剔除）；顶部选路由分组、绑定模式与「新会话默认」。左栏顶部有**搜索框**（手机上在胶囊条上方），按供应商名或 id 筛 |
 | **路由分组** | 每组一份有序模型清单（数字越小越先试），可配多组时间闸门（每组多段时段、生效星期、仅此时段可路由或时段内禁用、启用开关），就地用 ↑ ↓ 调优先级、✕ 移出分组，分组数据行内可直接改优先级、权重与并发上限并显示当前并发，逐个开关失败/禁用 |
-| **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速、按当前排序重设优先级 |
+| **数据看板** | 每个模型的首字延迟、输出速度、token 用量、并发现场、成功率；可一键测速；操作条上有区间请求次数、平均请求 token 与平均每 B token 请求次数 |
 | **失败模型** | 当日彻底失败的模型与最近一次失败原因，逐个或一键全部恢复 |
 | **错误重试** | 内嵌 `dsh-llm-error-retry` 自己的配置页，保存即生效 |
 | **免费渠道** | Providers Hub / Our Free Model / CodeArts / WorkBuddy / Trae / Qoder 六个能直接补免费模型的插件，带 GitHub 地址与一键安装（Providers Hub 排第一张，其余按 Our Free Model、CodeArts、WorkBuddy、Trae、Qoder 的顺序） |
@@ -24,7 +24,7 @@ DSH 插件：把 composer 的模型选择位换成带「路由分组」的选择
 
 ![路由分组页签：每组一份有序模型清单，每个模型带失败与禁用开关](docs/preview-routing-groups.png)
 
-![数据看板页签：首字延迟、输出速度、token 用量、并发与状态，可按当前排序重设优先级](docs/preview-dashboard.png)
+![数据看板页签：首字延迟、输出速度、token 用量、并发与状态，操作条上有区间请求次数、平均请求 token 与平均每 B token 请求次数](docs/preview-dashboard.png)
 
 ![失败模型页签：当日彻底失败的模型与最近一次失败原因](docs/preview-failed-models.png)
 
@@ -579,7 +579,7 @@ shim 的做法是**把协议差异挪到压缩的两端**，让会话在 bili �
 3. **压缩后还原 Anthropic**：shim 拿到**已压缩**的 OpenAI body，以**原始 Anthropic body 为底**还原，再用**原始请求头**直发上游（**优先复用 adapter 自己的 fetcher**：渠道代理、按 `(channel, accountId)` 的隔离连接池、国际站的 `X-Forwarded-For` 都在那一层；只有拿不到 fetcher 时才回落 `node:https`）——**刻意绕开 bili**，否则它会按 anthropic wire 再改写一次，等于把刚修好的 wire 又切回去。还原时逐条守住 Anthropic 的硬约束（`tool_result` 紧跟它的 `tool_use`、孤儿块两边都删、不出现连续同角色、首条必须是 user），守不住就**整轮改用原始 body 直发**（那一轮不压缩，但绝不发一个会被 400 的序列）。**除 `messages` / `system` 外，bili 对请求的其它改写也必须听它的**：`tools`（ACP 通道会往工具表里增删/改写，模型靠它认识压缩工具的契约；丢了模型就会照着系统提示猜，实测反复提交被 `no net shrink` 拒收的折叠）、`max_tokens`（bili 会按窗口夹紧）、采样参数与 `tool_choice`。同名工具以原始对象为底还原，保住 OpenAI 形状里没有的字段（如 `cache_control`）。
 4. **回程不走 bili**：bili 的返回腿只透传 OpenAI `data:` 帧，Anthropic 的 `event:` 行会被整段丢弃。所以 shim 逐帧把上游 SSE 折成 OpenAI chunk 写回（**必须逐帧流式**，攒完整段会让 bili 的 first-byte 看门狗与 adapter 的首字超时整轮收不到字节），同时把上游**逐字节原文**留在进程内；包装器拿到响应后把那份原文**流式**交回 adapter——压缩只作用于上行，下行零损耗。
 
-5. **会话身份与窗口**：bili 靠请求头认会话（`x-session-id` / `x-bili-plugin-conversation`），而 adapter 的出站头里**没有任何会话标识**——一条匿名回环请求会给同一个对话建**第二条** bili 会话，账本各折各的。所以 shim 包住 `stream()`/`send()`，通过 `AsyncLocalStorage` 把 `sessionId` 播种到 `next()` 里（生成器体是在 `next()` 那一刻建立异步上下文的，创建时播种无效），回环请求带上 `x-session-id`。同时按同一份上下文里的模型 spec 取真实窗口，节流 POST 到 bili 的 `/__bili/plugin/runtime-info`（`{agent:'dsh',model,contextWindow,maxOutput,conversationId}`）——目录里没有的型号（`MiniMax-M3.1-Flash` 就不在 Providers Hub 的兜底目录里）靠它拿到真窗口，否则 bili 只能按 1M 的匿名默认估。
+5. **会话身份与窗口**：bili 靠请求头认会话（`x-session-id` / `x-bili-plugin-conversation`），而 adapter 的出站头里**没有任何会话标识**——一条匿名回环请求会给同一个对话建**第二条** bili 会话，账本各折各的。所以 shim 在宿主 `llm.adapters` 注册表项上把 `registration.adapter` 换成最外层会话代理（同时包住 `stream()`/`send()` 与 `prepareCall()` 返回的 `call.stream()`），通过 `AsyncLocalStorage` 把 `sessionId` 播种到 `next()` 里（生成器体是在 `next()` 那一刻建立异步上下文的，创建时播种无效），回环请求带上 `x-session-id`。它**不改写**原 adapter 或门面 Proxy 的 `stream`：Providers Hub 的 token 记账代理与前缀门面会动态读取底层 `stream`，写回会形成 `seam → 门面 → seam` 的同步自递归（`RangeError: Maximum call stack size exceeded`，且请求根本到不了 fetcher）。同时按同一份上下文里的模型 spec 取真实窗口，节流 POST 到 bili 的 `/__bili/plugin/runtime-info`（`{agent:'dsh',model,contextWindow,maxOutput,conversationId}`）——目录里没有的型号（`MiniMax-M3.1-Flash` 就不在 Providers Hub 的兜底目录里）靠它拿到真窗口，否则 bili 只能按 1M 的匿名默认估。
 
 **任何一步失败都退回原始行为**：折不成 OpenAI、shim 没起来、回环请求失败、还原不合法——一律按原始请求直发；上游的非 2xx 与流内错误原样穿回，绝不改写成别的码。
 
@@ -1065,7 +1065,6 @@ curl http://192.168.0.100:47021/v1/responses \
 | POST | `/model-concurrency` | 设置/清除某个模型的并发上限（`concurrency` 正整数即设置，`null`/`0`/`""` 清除覆盖回落到 `defaultConcurrency`）；按模型索引，作用于所有分组 |
 | POST | `/lan-gateway` | 局域网转发的开关与端口：`{enabled?, port?, restart?}`。`port` 可传 `null`/空串清除界面覆盖、回落到 config 的 `lanGatewayPort`；非 1..65535 的整数返回 400。开关有变化时先停旧监听再按新值起，响应 `{ok, lanGateway}`（即 `/status.lanGateway` 的现场）。`restart: true` 只重启不改开关 |
 | POST | `/resign-bridge/sync` | 立刻同步一轮 CodeArts 凭据镜像：成功回 200 `{ok:true, resignBridge}`；镜像没挂载时回 503 |
-| POST | `/groups/reorder-priority` | 按看板当前排序重设某个分组的优先级：`{groupId, start, order: [{provider, model}]}`，按 `order` 的顺序从 `start` 起连续写回（`start` 缺省 1，需 1..999）。不在该分组里的名字被忽略，重复条目只认第一次 |
 | GET | `/speedtest` | 测速的进度快照：`{running, startedAt, finishedAt, total, done, targets, results}`；`targets` 是本次覆盖的模型清单（界面用它标出「哪几行正在测」），`results` 每项含 `provider/model/route/ok/ttftMs/tps/inTokens/outTokens/elapsedMs/errorCode`（`route` 是这次实际命中的注册表 provider id，`probe: true` 标记它同时也是看板里的一条采样） |
 | POST | `/speedtest` | 启动一次测速：`{models: [{provider, model}]}`（整组或**单个模型**都走这里）或 `{groupId}`（整组，跳过已禁用的模型；显式点名的清单不排除禁用模型，方便排查一个被禁用的模型到底通不通），可选 `timeoutMs`（5s..120s，默认 45s）与 `parallel`（1..6，默认 2）。立即返回任务快照，任务在后台跑；已有任务在跑时返回 409 |
 | GET | `/free-channels` | 免费渠道推荐现场：`{managerAvailable, channels:[{id, pkg, spec, installed, version, providers}], degradedChannels}`。`degradedChannels` 是「装了却一条在线 provider 都没有」的渠道 id（门面失效或插件 pending 的典型哑故障，同一渠道只告警一次）——没有这一项时那种状态在界面上看起来完全正常。`installed` 读 `pluginManager.listBundles()`（`null` = 取不到插件管理服务，界面显示「状态未检测」），`providers` 是此刻 `llm` 注册表里匹配该渠道的 provider id；被前面已安装的渠道认领走的 id 不重复列出（Trae / Qoder 与 Our Free Model 撞号时按安装状态归属） |
@@ -1082,10 +1081,10 @@ curl http://192.168.0.100:47021/v1/responses \
 
 - **排序会被记住**：点表头（升序 → 降序 → 回到默认序）后写回 `settings.json`，刷新页面、换个浏览器、甚至重启宿主之后打开看板，仍是上次那一列与方向；认不出的旧值回落成默认序，不会让插件带病启动。
 - **token 列的大字是所选区间内的用量**：主行显示该模型**区间内**的输入+输出+缓存命中+缓存写入合计，**跟着日期筛选走**；副行是这段时间的**缓存命中率**（=（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）），区间内的四个拆分数放在副行的悬停提示里，**点副行则把它们展开在格子里**（手机上没有悬停），悬停大字看历史总量（不随筛选变化）与「有多少条样本带 token」。表头排序用的是同一个区间内数值。副行只写百分比数字（不写「缓存命中率」字样）。token 列 100px、成功率列 42px（只放百分比与「成功/总数」）。
-- **按当前排序重设优先级**：操作条上的「优先级设置」按钮打开一个弹窗，起始优先级与「按当前排序重设」动作都收在里面，不再占操作条的位置。目标分组仍由操作条左侧的下拉选（一键测速、恢复本组失败也用它），弹窗里只读显示当前分组。点「按当前排序重设」把**有采样**的模型从起始序号连续编号；**没有数据的模型被排除**、保持原优先级不变（弹窗里写明这次有几个模型参与）。校验不通过（起始序号不是 1..999、当前分组没有带采样的模型）时弹窗保持打开、错误回执就地显示；请求发出后弹窗关闭，最终结果回执留在看板上。
+- **区间请求次数、平均请求 token 与平均每 B token 请求次数**：操作条左侧显示所选区间的「区间请求次数」「平均请求 token」「平均每 B token 请求次数」。「区间请求次数」是区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速），跟着日期筛选走；「平均请求 token」= 区间总 token ÷ 区间请求次数；「平均每 B token 请求次数」= 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数。
 - **一键测速**：对目标分组里未禁用的模型各发一次最小请求（真实走 `llm.stream`，所以这一次测量也会作为一条普通采样进入历史列），任务在后台执行、界面每 1.5 秒轮询进度，结果按模型显示在名称下方并注明「已计入统计」；同一时刻只允许一个测速任务——并测会把首字延迟测成排队时间。点测速时若已有任务在跑（409），界面接上那次任务的快照继续显示进度。
 - **单个模型单独测速**：每行模型名下方都有「测速」按钮，只测这一个模型，不牵连整组。它不受当前分组下拉的限制，**分组里已禁用的模型也能测**——单独点某一行的场景恰恰是排查「这个模型到底通不通」。要同时测整组还是用操作条上的「一键测速」。
-- **恢复失败模型**：当日失败的行在状态列直接给「恢复」按钮（只清这一个模型的失败记录）；操作条上的「恢复本组失败 (N)」只清当前分组里的失败模型——不带模型名的 `/failed/reset` 会清掉全天全部失败，跨了分组就是越权。
+- **恢复失败模型**：当日失败的行在状态列直接给「恢复」按钮（只清这一个模型的失败记录）。
 - **并发上限在看板上直接改**：「并发」列的主值位置换成输入框（`type: 'text'` + `inputMode: 'numeric'`、40px 宽、最多 3 位，不再是 `type: 'number'`——数字框自带的上下箭头会吃掉两位数的一半宽度），与「模型」页签的模型行共用同一份提交逻辑：**敲键只写本地草稿，失焦或回车才 POST**（按模型持久化、对所有分组统一生效），正整数即写死，留空或 0 = 跟随 `defaultConcurrency`。没有单独设上限的模型跟的是数据看板标题栏那个「默认并发」（输入框就在标题栏上，改一次全表生效，存 `settings.json`）。这一格分两行：上行是输入框，下行是「进行中 / 生效上限」——有上限时是 `N/上限`，没配上限时是 `N（不限）`，两种写法都带**当前进行中**的实时值，不因为没设上限就把这一格留空；等槽时间与等槽位数（只有整组都满时才有人等）接在下行后面。并排一行放不下：76px 的列里输入框先占掉一半，剩下的读数只剩省略号。
 - **从路由移除**：模型名下方的「移除」按钮把这个模型从**它所属的那个分组**里摘掉（看板一行可能同时属于多个分组，这一行只按首个分组动，想彻底离开路由要到每个分组里各移除一次），分组里其它模型与它们的优先级都不动。与「禁用」的区别：禁用留着条目、只是不参与路由；移除连条目一起删，想加回来得从「模型」页签重新 ＋。
 
@@ -1349,9 +1348,10 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   writes it to `settings.json`, so a page reload, another browser, or a host restart all come back to
   the same column and direction. A stored value this build does not recognize falls back to the
   default order instead of failing activation.
-- The action bar above the table applies the current sort as routing priorities: pick the target group
-  and a starting number, and every model **with samples** is numbered consecutively from it, in the
-  order shown. Models without data are excluded and keep their existing priority.
+- The action bar shows three range figures: **区间请求次数** is the number of samples across all models in the
+  selected range (same denominator as the success rate, failed calls and probes included); **平均请求 token** is
+  the range total token divided by that request count; and **平均每 B token 请求次数** is the request count per
+  billion range tokens. All three follow the date filter.
 - One-click speed test: every enabled model of the target group gets one minimal request through the
   real `llm.stream` (so the measurement also feeds the samples above). The run happens in the
   background while the dialog polls its progress every 1.5s, showing first-token latency and tokens/s
@@ -1361,11 +1361,6 @@ A DSH plugin that replaces the composer's model seat with a grouped model picker
   just that model. It ignores the group selector and, unlike the group run, also probes a model the
   group has disabled — checking whether a disabled model actually answers is exactly why you would
   click a single row.
-- Restore failed models from the dashboard: a row that failed today gets a *恢复 / restore* button in
-  the state column (clears that model's failure record only), and the action bar gets a
-  *恢复本组失败 (N)* / *restore this group's failures (N)* button that clears the failures of the
-  models in the selected group only — an unqualified `/failed/reset` clears every failure of the day,
-  which would overreach into other groups.
 - The concurrency cap is editable right on the dashboard: the 并发 / concurrency column's main value is
   an input box sharing the model row's submit logic (persisted per model, applying to every group): a
   positive integer sets it, empty or 0 follows `defaultConcurrency`. It is `type: 'text'` with

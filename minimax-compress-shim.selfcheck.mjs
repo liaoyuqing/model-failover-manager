@@ -252,6 +252,7 @@ const optionAdapter = {
     },
   },
 }
+const originalAdapterStream = adapter.stream
 const registry = new Map([
   ['caa-minimax', { adapter }],
   ['some-anthropic-channel', { adapter: optionAdapter }],
@@ -263,6 +264,13 @@ check('shim 监听成功', shim.status().listening === true, JSON.stringify(shim
 check('shim 接管到 adapter', shim.status().effective === true && shim.status().targets.includes('caa-minimax'),
   JSON.stringify(shim.status()))
 check('默认接管全部渠道（不是只认 minimax）', shim.status().providers === 'all', JSON.stringify(shim.status().providers))
+// 会话播种现在装在宿主的注册表项上（最外层代理）。原始 adapter 的 stream/send 由
+// Providers Hub 等下层持有，绝不能改写，否则经由动态读取 target.stream 的门面会自递归。
+const wrappedAdapter = registry.get('caa-minimax').adapter
+check('通过注册表最外层代理播种会话，不改写原始 adapter.stream',
+  wrappedAdapter !== adapter && adapter.stream === originalAdapterStream
+  && typeof wrappedAdapter.stream === 'function',
+  `wrapped=${wrappedAdapter !== adapter}, originalStream=${adapter.stream === originalAdapterStream}`)
 
 // 扮演 bili：回环请求进来时把中段历史折成一条摘要（保留 system 与结尾），其余原样转发。
 const realFetch = globalThis.fetch
@@ -338,7 +346,7 @@ check('上行腿复用渠道 fetcher 直发上游',
 // 会话身份：adapter 的调用参数里有 sessionId，回环请求必须把它带给 bili。
 // 否则同一个对话在 Anthropic 侧与 openai 侧会是**两条** bili 会话，折叠账本各折各的。
 const streamed = []
-for await (const piece of adapter.stream({ sessionId: 'sess-bili-1', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
+for await (const piece of wrappedAdapter.stream({ sessionId: 'sess-bili-1', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
   streamed.push(piece)
 }
 check('stream() 拿回上游原文', streamed.length === 1 && streamed[0].text.includes('来自上游'),
@@ -362,7 +370,7 @@ const runtimeServer = createServer((req, res) => {
 await new Promise((resolve) => { runtimeServer.listen(0, '127.0.0.1', resolve) })
 const runtimePort = runtimeServer.address().port
 globalThis[Symbol.for('billion-context.native-intercept-state')] = { origin: `http://127.0.0.1:${runtimePort}` }
-for await (const piece of adapter.stream({ sessionId: 'sess-bili-2', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
+for await (const piece of wrappedAdapter.stream({ sessionId: 'sess-bili-2', model: { contextWindow: 1_000_000, maxOutput: 128_000 } })) {
   void piece
 }
 await sleep(300)
@@ -419,6 +427,8 @@ await shim.stop()
 await new Promise((resolve) => upstream.close(resolve))
 check('stop 之后还原包装', typeof adapter.fetcherFor === 'function' && adapter.fetcherFor.__mfMinimaxShimPortal === undefined)
 check('stop 之后还原 options.fetchImpl', optionAdapter.options.fetchImpl.__mfMinimaxShimWrapped !== true)
+check('stop 后注册表恢复原始 adapter，原始 stream 一直未变',
+  registry.get('caa-minimax').adapter === adapter && adapter.stream === originalAdapterStream)
 
 process.stdout.write(`\n通过 ${passed} 项，失败 ${failures.length} 项\n`)
 for (const line of failures) process.stdout.write(`  ✗ ${line}\n`)

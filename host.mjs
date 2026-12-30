@@ -171,7 +171,8 @@ const DOUBAO_SHIM_PROVIDERS = new Set(['doubao'])
 // 直发上游；回程把上游原文流式交回 adapter。
 const MINIMAX_SHIM_MODULE = './minimax-compress-shim.mjs'
 /** 构建号：改动 minimax-compress-shim.mjs 后必须 +1，否则 ESM 缓存仍用旧模块。 */
-const MINIMAX_SHIM_BUILD = '4'
+const MINIMAX_SHIM_BUILD = '5'
+// 5：会话播种改为装在注册表最外层代理上，不再改写 adapter.stream/send。
 /** 旧配置里的「只接管 minimax」名单（新版默认接管全部渠道，按端点判定）。 */
 const MINIMAX_SHIM_PROVIDERS = new Set(['minimax'])
 // 局域网网关（见 lan-gateway.mjs）：把路由分组以 OpenAI 兼容接口开放给局域网。
@@ -202,7 +203,9 @@ const GROUP_FRONT_PROVIDER_ID = 'mfm-group-front'
 const BILI_POOL_HOST_MODULE = './bili-pool-host.mjs'
 
 export const name = 'model-failover-manager'
-export const inject = ['timer']
+// 不把 timer 写进静态 inject：DSH 0.4.0-alpha.2 起 timer 服务键从 timer 迁到 std:timer，
+// 注入旧键的插件不再激活。改由 compatInterval 按宿主实际提供的键用 ctx.get 读取，两版都能启动。
+export const inject = []
 
 const DATA_DIR_DEFAULT = 'model-failover-manager'
 const API_PATH = '/api/model-failover'
@@ -218,12 +221,30 @@ const API_PATH = '/api/model-failover'
 const PLUGIN_FILE = (() => {
   try { return new URL(import.meta.url).pathname.split('/').pop() ?? null } catch { return null }
 })()
+
+/**
+ * 跨宿主版本的周期定时器：旧宿主 timer 服务键是 `timer`，DSH 0.4.0-alpha.2 起改为
+ * `std:timer`（ctx.timer 移除、注入旧键的插件不再激活）。这里用无需 inject 的
+ * ctx.get() 读当前宿主提供的那个键；返回的是绑定本插件 ctx 的可追踪服务，effect 随
+ * 插件卸载释放。两个键都没有时退回原生 setInterval。
+ * @param {any} ctx - 宿主上下文。
+ * @param {() => void} callback - 到点回调。
+ * @param {number} delayMs - 间隔毫秒。
+ * @returns {() => void} 停止定时器的 disposer。
+ */
+function compatInterval(ctx, callback, delayMs) {
+  let service
+  try { service = ctx.get('std:timer') ?? ctx.get('timer') } catch { service = undefined }
+  if (service && typeof service.interval === 'function') return service.interval(callback, delayMs)
+  const handle = setInterval(callback, delayMs)
+  return () => clearInterval(handle)
+}
 /**
  * 代码版本，仅用于日志与 `/status` 对账，不参与任何逻辑。
  *
  * 改功能时手工改这一行：没换文件名以后，「跑的是哪版」只能靠它回答。
  */
-const HOST_VERSION = 'v170' // 本次：请求失败入口同时兼容旧宿主 agent/request-error 与新宿主 agent/request-finish（DSH 0.4.0-alpha.1 起后者取代前者，每次尝试结束都会派发，非失败必须原样 next 放行）；mounted 日志补上入口说明。上一次：并发上限的读端与写端终于同一把钥匙。写端会顺手清掉同一路由的历史写法（同一模型同时躺着「原文键」与「归一化键」时，读端会翻回旧值），清除时连裸名别名一起清（否则「跟随默认」当场被别名读回）；读端的「按归一化模型名逐键比对」一层改成**两趟**（先严格路由身份，再裸名别名，趟序固定，不再按 Map 插入顺序返回被淘汰的那条旧写法）；带前缀的查询仍停在严格身份那一级——把早已失效的「原文模型名」旧键认回来等于升级时悄悄改用户配置，真要清理走写入口的 prune。/status 与 /metrics 的每个条目/行新增 concurrencyExplicit（Host 按写入口那把钥匙算出的显式上限，null = 没配），界面读数以它为准。上一次：「在跑的请求正常收尾就自愈」**出厂改为开**，并加了设置页开关（`settings.inflightSuccessSelfHeal`，null = 跟随 config 的 `inflightSuccessSelfHeal`，出厂 true；POST /settings 改完立刻生效，流收尾时实时读）。它不花任何额外上游请求，只是把「已经在跑的那条流正常收尾」这个现成证据用上；不想让插件自己放行失败记录的，写 config false 或在设置页关掉。/status 回传生效值与出厂值。上一次：新增「在跑的请求正常收尾就自愈」模式 `config.inflightSuccessSelfHeal`（出厂关）：模型被记成当日失败后，同一条路由上**正在跑的**请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的当日失败——不出任何额外请求，只认已经在跑的那条流正常收尾（收到过 finish 且不是 error/aborted；被调用方提前掐断的不算）。只清当日失败这一张表，按路由身份匹配；临时失败与并发冷却不动（本来就到点自恢复）。/status 回传 inflightSuccessSelfHeal。上一次：软有效期的**出厂值改成 0（无软有效期）**——`config.softFailTtlMs` 不写时，非额度耗尽的失败（含手动标记）一律挡到日界，不再 30 分钟后自动回到候选；配正数（如 1800000）才按到期自动放行。失败记录只由日界线、手动「恢复」、会话成功一轮清掉（后台探测自愈另有开关 failedSelfHeal，出厂也关着）。上一次：「当日失败」的软有效期可配——`config.softFailTtlMs`（0..86400000 的整数，缺省 30 分钟）；配 0 = 无软有效期，非额度耗尽的失败（含手动标记）一律挡到日界（`until` 落 null），已记下的带到期时刻的记录也按一直挡住算（isFailureRecordLive），不必改写 failed.json；非法值回退出厂值并告警。/status 回传生效值 softFailTtlMs。上一次：分组前端接管时**外层失败不再记账、不再换模型**（原先 provider 取事件里的 mfm-group-front、model 取 overrides 里的真实模型，落进失败表的是 `mfm-group-front/<真实模型>`，不对应任何真实路由，失败页里却每个模型都有一条，实测 390/30/30/7 次；换模型也是假的——组里没有这个 provider，挑到的真实候选只改了 overrides，实际请求仍由前端自己挑，于是每轮换一个模型名落账）。外层改为只结束本轮，并按连续失败次数决定要不要排队续跑（上限 2 次，避免前端一直坏时无限空转）。局域网网关与前端共用的 lanNoteFailure 补上「限流/节流」分支（原先限流落到 markFailed，被写成当日失败）。候选循环新增 stopsRotation：账号级 hold（bili 按 host+凭据记、报文不带 model）时第一次撞上就停，不再把最多 8 个候选各记一笔。上一次：「当日失败」的自动自愈（后台探测巡检）默认关闭，并加了开关 settings.failedSelfHeal（null = 跟随 config 的 ofmFailedSelfHeal，出厂 false）。关闭时巡检只做过期记录清扫、不发任何探测；手动「立即探测并放行」不受影响。上一次：bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
+const HOST_VERSION = 'v171' // 本次：timer 服务跨版本兼容（DSH 0.4.0-alpha.2 起服务键从 timer 迁到 std:timer，静态 inject 不再写 timer，唯一一处 ctx.interval 改用 compatInterval 按宿主实际键读取并退回原生 setInterval）；卸载清理同步。上一次：请求失败入口同时兼容旧宿主 agent/request-error 与新宿主 agent/request-finish（DSH 0.4.0-alpha.1 起后者取代前者，每次尝试结束都会派发，非失败必须原样 next 放行）；mounted 日志补上入口说明。上一次：并发上限的读端与写端终于同一把钥匙。写端会顺手清掉同一路由的历史写法（同一模型同时躺着「原文键」与「归一化键」时，读端会翻回旧值），清除时连裸名别名一起清（否则「跟随默认」当场被别名读回）；读端的「按归一化模型名逐键比对」一层改成**两趟**（先严格路由身份，再裸名别名，趟序固定，不再按 Map 插入顺序返回被淘汰的那条旧写法）；带前缀的查询仍停在严格身份那一级——把早已失效的「原文模型名」旧键认回来等于升级时悄悄改用户配置，真要清理走写入口的 prune。/status 与 /metrics 的每个条目/行新增 concurrencyExplicit（Host 按写入口那把钥匙算出的显式上限，null = 没配），界面读数以它为准。上一次：「在跑的请求正常收尾就自愈」**出厂改为开**，并加了设置页开关（`settings.inflightSuccessSelfHeal`，null = 跟随 config 的 `inflightSuccessSelfHeal`，出厂 true；POST /settings 改完立刻生效，流收尾时实时读）。它不花任何额外上游请求，只是把「已经在跑的那条流正常收尾」这个现成证据用上；不想让插件自己放行失败记录的，写 config false 或在设置页关掉。/status 回传生效值与出厂值。上一次：新增「在跑的请求正常收尾就自愈」模式 `config.inflightSuccessSelfHeal`（出厂关）：模型被记成当日失败后，同一条路由上**正在跑的**请求只要正常跑完（别的会话的在飞请求、摘要/标题等辅助调用、局域网转发那条腿、测速），就立刻放行它的当日失败——不出任何额外请求，只认已经在跑的那条流正常收尾（收到过 finish 且不是 error/aborted；被调用方提前掐断的不算）。只清当日失败这一张表，按路由身份匹配；临时失败与并发冷却不动（本来就到点自恢复）。/status 回传 inflightSuccessSelfHeal。上一次：软有效期的**出厂值改成 0（无软有效期）**——`config.softFailTtlMs` 不写时，非额度耗尽的失败（含手动标记）一律挡到日界，不再 30 分钟后自动回到候选；配正数（如 1800000）才按到期自动放行。失败记录只由日界线、手动「恢复」、会话成功一轮清掉（后台探测自愈另有开关 failedSelfHeal，出厂也关着）。上一次：「当日失败」的软有效期可配——`config.softFailTtlMs`（0..86400000 的整数，缺省 30 分钟）；配 0 = 无软有效期，非额度耗尽的失败（含手动标记）一律挡到日界（`until` 落 null），已记下的带到期时刻的记录也按一直挡住算（isFailureRecordLive），不必改写 failed.json；非法值回退出厂值并告警。/status 回传生效值 softFailTtlMs。上一次：分组前端接管时**外层失败不再记账、不再换模型**（原先 provider 取事件里的 mfm-group-front、model 取 overrides 里的真实模型，落进失败表的是 `mfm-group-front/<真实模型>`，不对应任何真实路由，失败页里却每个模型都有一条，实测 390/30/30/7 次；换模型也是假的——组里没有这个 provider，挑到的真实候选只改了 overrides，实际请求仍由前端自己挑，于是每轮换一个模型名落账）。外层改为只结束本轮，并按连续失败次数决定要不要排队续跑（上限 2 次，避免前端一直坏时无限空转）。局域网网关与前端共用的 lanNoteFailure 补上「限流/节流」分支（原先限流落到 markFailed，被写成当日失败）。候选循环新增 stopsRotation：账号级 hold（bili 按 host+凭据记、报文不带 model）时第一次撞上就停，不再把最多 8 个候选各记一笔。上一次：「当日失败」的自动自愈（后台探测巡检）默认关闭，并加了开关 settings.failedSelfHeal（null = 跟随 config 的 ofmFailedSelfHeal，出厂 false）。关闭时巡检只做过期记录清扫、不发任何探测；手动「立即探测并放行」不受影响。上一次：bili 池不再随插件重载永久消失：停池改成**先同步收路由线程、再停 lane**（旧版先 await 池再 await 路由，而卸载路径又是 void 不等待，新挂载于是绑不上端口，5 条 lane 被杀光后再没人拉起，真机 2026-12-11 09:32）；绑定失败时**无条件**撤回 BILLION_CONTEXT_ATTACH（旧版 restoreAttachEnv 依赖「本挂载写过」才动作，旧挂载留下的死宣告会被当成原值还回去，bili 因此拒绝派生兜底实例，模型流量整片直连）；附着宣告的归属改记在模块级，跨挂载也能认领并清掉上一任留下的那条；路由线程绑定失败重试 3 次（刚放掉的端口有几百毫秒 EADDRINUSE 窗口）；池开着但路由/池没起来时每 30s 自愈重试（带退避）。上一次：禁用/启用接口改成**单条路由**语义：分组里同名多路由（ofm-trae / ct-trae / caa-trae 连着三批账号）时，裸名请求不再一次钳死全部，而是回 409 并列出候选，由界面把话说清楚（见 /groups/model-disabled 与 route-key.mjs 的 resolveGroupEntryMatch）。这是用户报的「ofm-TRAE 的 DeepSeek-V4.1-Flash 被禁用」的直接成因。上一次：TRAE 的 bili 压缩兼容加固（端口被占时换端口继续压缩、listen 失败不清定时器、端口腾出后自动恢复监听）。再上一次：识别 key 改为「provider + model」复合身份（见 route-key.mjs）：provider 段保留插件前缀（ofm-trae 与 ct-trae 是两条路由、分开记账），model 段做书写归一化；失败表的旧 key 在启动时迁移；新增「本机链路故障」分类与当日失败自愈巡检；禁用/启用接口按归一化后的模型名匹配
 /**
  * 模型端点注定绕过 billion-context 压缩代理的 provider（见文件头「压缩旁路」）。
  *
@@ -8371,62 +8392,6 @@ export function apply(ctx, config = {}) {
       return
     }
 
-    /* ----- 按看板当前排序重设分组内的路由优先级 ----- */
-    //
-    // 用户在看板上点了几次表头（比如按速度降序），看着这个顺序正好就是想要的路由
-    // 顺序，于是希望「把优先级按这个顺序重排」。界面把排序后的 provider/model 数组
-    // 按先后顺序原样送上来，这里只负责按起始序号依次写回 priority：
-    //  - 只看该分组里**实际存在**的条目，不在分组里的名字被忽略（界面不该送，但坏了
-    //    也不该整批失败）；
-    //  - 跳过的条目保持原优先级不变——「没有数据的模型排除」由界面决定要不要送，
-    //    Host 不替它判断有没有采样，避免两边口径不一致；
-    //  - 整批一次写入、一次落盘：失败不会留下半套优先级。
-    if (path === `${API_PATH}/groups/reorder-priority` && req.method === 'POST') {
-      try {
-        const body = JSON.parse((await readBody(req)) || '{}')
-        if (!body.groupId) { sendJson(res, 400, { ok: false, error: 'groupId 必填' }); return }
-        const group = groups.find(g => g.id === body.groupId)
-        if (!group) { sendJson(res, 404, { ok: false, error: '分组不存在' }); return }
-        const startRaw = body.start
-        const start = Number(startRaw)
-        // 起始序号：正整数；缺省 1。上限 999 与界面输入框一致（priority 只是排序键，
-        // 但上界能挡住手改请求体写进来的天文数字）。
-        if (startRaw !== undefined && startRaw !== null && startRaw !== ''
-          && (!Number.isInteger(start) || start < 1 || start > 999)) {
-          sendJson(res, 400, { ok: false, error: 'start 需为 1..999 的整数' }); return
-        }
-        const order = Array.isArray(body.order) ? body.order : []
-        if (order.length === 0) { sendJson(res, 400, { ok: false, error: 'order 不能为空' }); return }
-        const base = Number.isInteger(start) && start >= 1 ? start : 1
-        const byKey = new Map()
-        for (const m of group.models || []) byKey.set(`${m.provider}/${m.model}`, m)
-        const applied = []
-        let next = base
-        const touched = new Set()
-        for (const entry of order) {
-          const provider = String(entry?.provider ?? '')
-          const model = String(entry?.model ?? '')
-          if (!provider || !model) continue
-          const k = `${provider}/${model}`
-          // 同一条目在 order 里出现两次时只认第一次，否则后面那次会把它顶到两位数
-          if (touched.has(k)) continue
-          const member = byKey.get(k)
-          if (!member) continue
-          touched.add(k)
-          member.priority = Math.min(999, next)
-          applied.push({ provider, model, priority: member.priority })
-          next++
-        }
-        if (applied.length === 0) {
-          sendJson(res, 400, { ok: false, error: 'order 里没有任何属于该分组的模型' }); return
-        }
-        saveGroups()
-        ctx.logger.info(`[model-failover] 分组「${group.name}」按看板排序重设了 ${applied.length} 个模型的优先级（${base} 起）`)
-        sendJson(res, 200, { ok: true, groupId: group.id, start: base, applied: applied.length, models: applied })
-      } catch (e) { sendJson(res, 400, { ok: false, error: String(e) }) }
-      return
-    }
-
     /* ----- 一键测速：对给的模型清单各打一次最小请求，测首字与速度 ----- */
     if (path === `${API_PATH}/speedtest` && req.method === 'POST') {
       try {
@@ -8502,7 +8467,7 @@ export function apply(ctx, config = {}) {
     if (!tryRegister(scope.webServer)) {
       ctx.logger.warn('[model-failover] API 路由被占用，稍后重试')
       let retries = 0
-      const stop = ctx.interval(() => {
+      const stop = compatInterval(ctx, () => {
         retries++
         if (tryRegister(scope.webServer)) { ctx.logger.info(`[model-failover] API 已挂载（重试 ${retries} 次）`); stop() }
         if (retries >= 50) { stop(); ctx.logger.error('[model-failover] API 路由放弃注册') }
@@ -9632,6 +9597,8 @@ export function apply(ctx, config = {}) {
     if (qoderImageBudgetHandle) qoderImageBudgetHandle.stop()
     if (traeShimHandle) traeShimHandle.stop()
     if (doubaoShimHandle) doubaoShimHandle.stop()
+    // 会话播种装在宿主的适配器注册表上，卸载时必须停掉并还原，否则重载后会残留旧代理。
+    if (minimaxShimHandle) void minimaxShimHandle.stop()
     void stopLanGatewayNow()
     void stopGroupFrontNow()
     void stopBiliPoolNow()

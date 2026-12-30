@@ -1539,7 +1539,7 @@ function createImpl(context) {
  * 收集注册表里的活 adapter。
  * @param {object} ctx Cordis 上下文
  * @param {Set<string>|null} [providers] 裸 id 白名单；空 = 全部
- * @returns {{adapters: Array<{id: string, adapter: object}>, notes: string[], registeredIds: string[]}} 收集结果
+ * @returns {{adapters: Array<{id: string, adapter: object, registration: object|null}>, notes: string[], registeredIds: string[]}} 收集结果
  */
 function collectAdapters(ctx, providers) {
   const notes = []
@@ -1560,7 +1560,10 @@ function collectAdapters(ctx, providers) {
     try { registration = registry.get?.(id) ?? null } catch { registration = null }
     const adapter = registration === null || registration === undefined ? null : (registration.adapter ?? registration)
     if (adapter === null || !isPlainObject(adapter)) { notes.push(id + ' 取不到 adapter'); continue }
-    adapters.push({ id, adapter })
+    // 会话接缝装在注册表最外层：优先持有可替换 adapter 字段的注册表项，
+    // 绝不拿原始 adapter 当 holder 回写方法。
+    const replaceable = registration !== adapter && isPlainObject(registration)
+    adapters.push({ id, adapter, registration: replaceable ? registration : null })
   }
   if (adapters.length === 0) {
     notes.push('注册表里没有可接管的 adapter（已判定 ' + registeredIds.length + ' 个键）')
@@ -1643,6 +1646,10 @@ export async function startMinimaxCompressShim(options) {
   const wrappedList = samePort && Array.isArray(previous.wrappedList) ? previous.wrappedList : []
   /** 已装包装的 adapter 数（WeakMap 不可枚举）。 */
   let wrappedCount = samePort && typeof previous.wrappedCount === 'number' ? previous.wrappedCount : 0
+  /** 原 adapter → 注册表里实际使用的会话包装器（幂等，跨热替换沿用）。 */
+  const seamed = samePort && previous.seamed instanceof WeakMap ? previous.seamed : new WeakMap()
+  /** 会话包装器 → 原 adapter；rebind 时据此识别已经装过的包装器，避免叠层。 */
+  const seamSource = samePort && previous.seamSource instanceof WeakMap ? previous.seamSource : new WeakMap()
 
   /**
    * 把一个原始 fetcher 包成「Anthropic Messages 走压缩腿、其余原样透传」。
@@ -1680,11 +1687,8 @@ export async function startMinimaxCompressShim(options) {
     return wrappedFetcher
   }
 
-  /** 已包过「会话播种」接缝的 adapter（幂等，跨热替换沿用）。 */
-  const seeded = samePort && previous.seeded instanceof WeakSet ? previous.seeded : new WeakSet()
-
   /**
-   * 包 `stream()` / `send()`：在 `next()` 的那一刻把 `{sessionId, model}` 播进 REQUEST_SCOPE。
+   * 在 `next()` 的那一刻把 `{sessionId, model}` 播进 REQUEST_SCOPE。
    *
    * 为什么必须包方法而不只是 fetcher：会话 id 只出现在 adapter 的调用参数里，而出站头里
    * 没有任何会话标识。没有它，回环请求落到 bili 就是一条匿名会话，同一个对话的折叠账本
@@ -1692,35 +1696,110 @@ export async function startMinimaxCompressShim(options) {
    *
    * 只认「末参是对象且带 sessionId」这一种形状；不认识就原样调用，绝不改造参数。
    *
-   * @param {object} adapter adapter 实例
-   * @returns {void}
+   * @param {unknown} options 调用参数
+   * @param {() => unknown} open 实际发起调用
+   * @returns {unknown} 原返回值（异步可迭代时套一层上下文包装）
    */
-  const wrapSessionSeams = (adapter) => {
-    if (seeded.has(adapter)) return
-    seeded.add(adapter)
+  const runScoped = (options, open) => {
+    const store = contextStoreOf(options)
+    if (store === null) return open()
+    const result = REQUEST_SCOPE.run(store, open)
+    if (result !== null && typeof result === 'object' && typeof result[Symbol.asyncIterator] === 'function') {
+      return scopeAsyncIterable(result, store)
+    }
+    return result
+  }
+
+  /**
+   * 给一个 adapter 套上会话播种代理，返回代理本身，**不写回 adapter 的任何方法**。
+   *
+   * Providers Hub 与模型前缀门面都用 Proxy 暴露 `stream`：前者在每次读取时转发
+   * `target.stream`，后者把动态绑定结果按属性名缓存。若在这里执行 `adapter.stream = seam`，
+   * 写入会穿透 Proxy 改掉底层方法；下一次解析又会得到 `seam` 自己，形成
+   * `seam → 门面 → seam` 的同步无限递归（RangeError: Maximum call stack size exceeded，
+   * 请求还没到 fetcher 就栈溢出）。所以会话播种只能装在**注册表最外层**的独立代理上。
+   *
+   * 宿主生产路径走 `prepareCall()` 返回的 `call.stream`，因此该代理也必须包装
+   * `prepareCall` 的返回值；只包顶层 `stream` 会静默漏掉会话身份与拦截统计。
+   *
+   * @param {object} adapter 原 adapter
+   * @returns {object} 会话播种代理
+   */
+  const createSessionSeamProxy = (adapter) => {
+    const methodSeams = new Map()
     for (const key of ['stream', 'send']) {
       let original = null
       try { original = adapter[key] } catch { original = null }
       if (typeof original !== 'function' || original.__mfMinimaxShimSeam === true) continue
-      /**
-       * 播种后的调用：生成器的每次 next() 都在同一上下文里跑（见 scopeAsyncIterable）。
-       * @param {...unknown} args 原样参数
-       * @returns {unknown} 原返回值（异步可迭代时套一层上下文包装）
-       */
       const seam = function (...args) {
-        const store = contextStoreOf(args[0])
-        if (store === null) return original.apply(this, args)
-        const result = REQUEST_SCOPE.run(store, () => original.apply(this, args))
-        if (result !== null && typeof result === 'object' && typeof result[Symbol.asyncIterator] === 'function') {
-          return scopeAsyncIterable(result, store)
-        }
-        return result
+        return runScoped(args[0], () => Reflect.apply(original, adapter, args))
       }
       seam.__mfMinimaxShimSeam = true
       seam.__mfMinimaxShimOriginal = original
-      try { adapter[key] = seam } catch { continue }
-      wrappedList.push({ kind: 'method', holder: adapter, key, original, portal: seam, hadOwn: true })
+      methodSeams.set(key, seam)
     }
+
+    let originalPrepareCall = null
+    try { originalPrepareCall = adapter.prepareCall } catch { originalPrepareCall = null }
+    const preparedCall = typeof originalPrepareCall === 'function'
+      ? async function (...args) {
+          const call = await Reflect.apply(originalPrepareCall, adapter, args)
+          if (call === null || typeof call !== 'object' || typeof call.stream !== 'function') return call
+          const innerStream = call.stream
+          return {
+            ...call,
+            stream: (options) => runScoped(options, () => Reflect.apply(innerStream, call, [options])),
+          }
+        }
+      : null
+
+    const bound = new Map()
+    const bindMethod = (prop) => {
+      let value = bound.get(prop)
+      if (value === undefined) {
+        value = Reflect.get(adapter, prop, adapter)
+        if (typeof value === 'function') value = value.bind(adapter)
+        bound.set(prop, value)
+      }
+      return value
+    }
+
+    return new Proxy(adapter, {
+      get(target, prop) {
+        if (typeof prop === 'string' && methodSeams.has(prop)) return methodSeams.get(prop)
+        if (prop === 'prepareCall' && preparedCall !== null) return preparedCall
+        return bindMethod(prop)
+      },
+    })
+  }
+
+  /**
+   * 把会话代理装到注册表项上；已有的代理复用，不重复叠层。
+   * @param {object|null} registration 注册表项（其 adapter 字段可替换）
+   * @param {object} adapter 原 adapter
+   * @returns {boolean} 是否已就位
+   */
+  const installSessionSeams = (registration, adapter) => {
+    if (registration === null || !isPlainObject(registration)) return false
+    let wrapper = seamed.get(adapter)
+    if (wrapper === undefined) {
+      wrapper = createSessionSeamProxy(adapter)
+      seamed.set(adapter, wrapper)
+      seamSource.set(wrapper, adapter)
+    }
+    if (registration.adapter === wrapper) return true
+    if (registration.adapter !== adapter) {
+      stats.notes.push('注册表项已被其他包装器占用，未装会话接缝')
+      return false
+    }
+    try {
+      registration.adapter = wrapper
+    } catch (err) {
+      stats.notes.push('装会话包装器失败：' + describeError(err))
+      return false
+    }
+    wrappedList.push({ kind: 'adapter', holder: registration, key: 'adapter', original: adapter, portal: wrapper })
+    return true
   }
 
   /**
@@ -1732,12 +1811,22 @@ export async function startMinimaxCompressShim(options) {
    *  3. `options.fetchFor(accountId)` —— 按账号返回 fetcher 的工厂。
    * 三种都没有的适配器**不接管**（结构不认识就别乱碰），原因写进 /status。
    *
-   * @param {{id: string, adapter: object}} item 注册表条目
+   * @param {{id: string, adapter: object, registration: object|null}} item 注册表条目
    * @returns {boolean} 本次是否新装了包装
    */
   const wrapAdapter = (item) => {
     const adapter = item.adapter
-    if (wrapped.has(adapter)) return false
+    // 已经是本 shim 的会话代理：下一轮 rebind 只需登记，不能再套一层。
+    if (seamSource.has(adapter)) return false
+    // fetcher 已包过但注册表换回了原 adapter（例如被其他层重建）：只补会话代理。
+    if (wrapped.has(adapter)) {
+      installSessionSeams(item.registration ?? null, adapter)
+      return false
+    }
+    if (item.registration === null || item.registration === undefined) {
+      stats.notes.push(item.id + ' 注册表项不可替换，无法安装会话接缝，不接管')
+      return false
+    }
     let options = null
     try { options = adapter.options } catch { options = null }
 
@@ -1770,7 +1859,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
-      wrapSessionSeams(adapter)
+      installSessionSeams(item.registration, adapter)
       return true
     }
 
@@ -1794,7 +1883,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
-      wrapSessionSeams(adapter)
+      installSessionSeams(item.registration, adapter)
       return true
     }
 
@@ -1826,7 +1915,7 @@ export async function startMinimaxCompressShim(options) {
       wrapped.set(adapter, record)
       wrappedList.push(record)
       wrappedCount += 1
-      wrapSessionSeams(adapter)
+      installSessionSeams(item.registration, adapter)
       return true
     }
 
@@ -1882,7 +1971,8 @@ export async function startMinimaxCompressShim(options) {
     server: listening ? server : undefined,
     wrapped,
     wrappedList,
-    seeded,
+    seamed,
+    seamSource,
     allowAllHosts,
     get wrappedCount() { return wrappedCount },
     token,
@@ -1921,10 +2011,15 @@ export async function startMinimaxCompressShim(options) {
         if (slot.rebindTimer !== null) clearInterval(slot.rebindTimer)
         slot.rebindTimer = null
       }
-      // 还原包装：只动「还挂着我这份令牌」的槽位。
+      // 还原包装：只动「还挂着我这份令牌」的槽位。kind='adapter' 还原注册表项，
+      // 其余还原 fetcher/options；原 adapter 的 stream/send 从未被改写。
       for (const record of wrappedList) {
         try {
-          if (record.holder[record.key] !== record.portal) continue
+          // 前缀门面 Proxy 的 get 可能命中更早缓存的绑定函数；自有属性描述符
+          // 仍直达真正被改写的 target，用它确认这处包装还属于本 shim。
+          const own = Object.getOwnPropertyDescriptor(record.holder, record.key)
+          const current = own !== undefined && 'value' in own ? own.value : record.holder[record.key]
+          if (current !== record.portal) continue
           if (record.kind === 'option' && record.hadOwn !== true) delete record.holder[record.key]
           else record.holder[record.key] = record.original
         } catch { /* adapter 已经不在了 */ }

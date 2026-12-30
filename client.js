@@ -8,8 +8,9 @@
  * 2. 设置页「模型故障转移」：dialogMode 开关 + 分组 CRUD（含优先级）+ 失败模型恢复
  * 3. 数据看板：读 /metrics 展示每个模型的首字延迟、输出速度、并发占用与等槽，
  *    表头可点击排序（结果被记住）；并发上限在并发列直接改；模型行可单独测速、
- *    从路由移除，当日失败的行可恢复；排序顺眼时可按当前排序重设路由优先级，
- *    也能对整组一键测速。一行按「渠道 + 模型」去重、副行列出所属的全部分组；
+ *    从路由移除，当日失败的行可恢复；也能对整组一键测速。
+ *    操作条上还有区间请求次数 / 平均请求 token / 平均每 B token 请求次数 三项汇总；
+ *    一行按「渠道 + 模型」去重、副行列出所属的全部分组；
  *    测速跑完立即回刷历史列，行内副行写明本次实测的实际路由与耗时。
  *
  * 数据来自 Host 半的 /api/model-failover 接口。
@@ -561,25 +562,25 @@ window.__ModuleLoader__.load({
       },
       /** 「区间总 token」/「实时总并发」共用的标签与大数：两个块同款观感 */
       metricsRangeTotalLabel: {
-        fontSize: '11px', opacity: .6, flexShrink: 0,
+        fontSize: '10.5px', opacity: .6, flexShrink: 0, whiteSpace: 'nowrap',
       },
       metricsRangeTotalNum: {
         fontVariantNumeric: 'tabular-nums', fontSize: '13px', fontWeight: 600,
-        letterSpacing: '-.2px', color: 'var(--dsw-alias-label-primary)',
+        letterSpacing: '-.2px', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap',
       },
       /** 实时总并发块：与区间合计同款观感。它落在操作条右侧的 auto 容器里，
        *  由外层容器把整组顶到右侧，自身不设 marginLeft。 */
       metricsLiveConc: {
-        display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0,
-        padding: '2px 9px',
+        display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0,
+        padding: '2px 5px', whiteSpace: 'nowrap',
         border: '0.5px solid var(--dsw-alias-border-l4)',
         borderRadius: 'var(--dsw-radius-sm)',
         background: 'var(--dsw-alias-bg-layer-2)',
       },
-      /** 操作条：分组选择 + 优先级设置按钮 + 恢复失败，右侧是区间合计 / 实时总并发 / 一键测速 */
+      /** 操作条：分组选择 + 区间请求次数 / 平均请求 token / 平均每 B token 请求次数 汇总，右侧是区间合计 / 实时总并发 / 一键测速 */
       metricsActions: {
-        display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap',
-        padding: '6px 8px', marginBottom: '6px',
+        display: 'flex', alignItems: 'center', gap: '3px', flexWrap: 'nowrap',
+        padding: '5px 6px', marginBottom: '6px', overflowX: 'auto',
         border: '0.5px solid var(--dsw-alias-border-l2)',
         borderRadius: 'var(--dsw-radius-sm)',
         background: 'var(--dsw-alias-bg-layer-2)',
@@ -976,7 +977,7 @@ window.__ModuleLoader__.load({
      *
      * 先按 provider/model 原文精确匹配，再按裸 id 比对（providerSame）：/metrics 行
      * 的 provider 是注册表 id（门面之后是 ofm-trae），分组条目多半写裸 trae，原文
-     * 对不上会让优先级、移除、重设全部落空。
+     * 对不上会让优先级、移除全部落空。
      *
      * @param {Array<{id: string, models?: Array<object>}>} groups - /status 的路由分组。
      * @param {string} groupId - 目标分组 id。
@@ -1136,6 +1137,18 @@ window.__ModuleLoader__.load({
       if (v < 1e6) return (Math.round(v / 100) / 10).toFixed(1) + 'K'
       if (v < 1e9) return (Math.round(v / 1e5) / 10).toFixed(1) + 'M'
       return (Math.round(v / 1e8) / 10).toFixed(1) + 'B'
+    }
+    /** 平均请求 token：小于 1000 保留一位小数，大数沿用 fmtTokens 的 K/M/B 写法 */
+    function fmtAvgTokens(v) {
+      if (!isNum(v)) return '—'
+      if (v < 1000) return String(Math.round(v * 10) / 10)
+      return fmtTokens(v)
+    }
+    /** 每 B token 请求次数：小数保留一位，大数走 fmtTokens 的 K/M/B 缩写 */
+    function fmtReqPerBToken(v) {
+      if (!isNum(v)) return '—'
+      if (v < 1000) return String(Math.round(v * 10) / 10)
+      return fmtTokens(v)
     }
     /**
      * 成功率：ok / samples 的百分比。保留一位小数，但 100% 与 0% 不加小数——
@@ -1617,10 +1630,8 @@ window.__ModuleLoader__.load({
       var sortPair = React.useState(null); var sort = sortPair[0]; var setSort = sortPair[1]
       /** 用户是否已经自己点过表头：点过就不再让迟到的 status 覆盖排序 */
       var sortDirtyPair = React.useState(false); var sortDirty = sortDirtyPair[0]; var setSortDirty = sortDirtyPair[1]
-      /** 重设路由优先级的起始序号（只对当前排序里「有采样」的模型生效） */
-      var orderStartPair = React.useState('1'); var orderStart = orderStartPair[0]; var setOrderStart = orderStartPair[1]
-      /** 重设优先级的目标分组；空串 = 用第一行所属分组（看板通常只展示一个分组） */
-      var orderGroupPair = React.useState(''); var orderGroupId = orderGroupPair[0]; var setOrderGroupId = orderGroupPair[1]
+      /** 一键测速的目标分组；空串 = 用第一行所属分组（看板通常只展示一个分组） */
+      var speedGroupPair = React.useState(''); var speedGroupId = speedGroupPair[0]; var setSpeedGroupId = speedGroupPair[1]
       /** 测速进度（一键整组或单模型共用）：来自 GET /speedtest，null = 还没点过 */
       var speedTestPair = React.useState(null); var speedTest = speedTestPair[0]; var setSpeedTest = speedTestPair[1]
       /**
@@ -1628,14 +1639,12 @@ window.__ModuleLoader__.load({
        * 不说当前测到谁；界面上的「测速中」靠这份本地清单标出来。
        */
       var speedScopePair = React.useState([]); var speedScope = speedScopePair[0]; var setSpeedScope = speedScopePair[1]
-      /** 重设优先级 / 启动测速的操作回执：{ ok, text }，只保留最近一条 */
-      var orderNoticePair = React.useState(null); var orderNotice = orderNoticePair[0]; var setOrderNotice = orderNoticePair[1]
-      /** 路由分组页签的移动/移除回执：{ ok, text }。与看板的 orderNotice 分开，两边不会互相顶掉 */
+      /** 看板操作回执（启动测速 / 移除 / 恢复等）：{ ok, text }，只保留最近一条 */
+      var boardNoticePair = React.useState(null); var boardNotice = boardNoticePair[0]; var setBoardNotice = boardNoticePair[1]
+      /** 路由分组页签的移动/移除回执：{ ok, text }。与看板的 boardNotice 分开，两边不会互相顶掉 */
       var groupNoticePair = React.useState(null); var groupNotice = groupNoticePair[0]; var setGroupNotice = groupNoticePair[1]
       /** 数据看板的指标说明是否展开：默认收起，把高度留给表格 */
       var metricsHelpPair = React.useState(false); var metricsHelp = metricsHelpPair[0]; var setMetricsHelp = metricsHelpPair[1]
-      /** 看板「优先级设置」弹窗：把起始优先级与重设动作收进一层，操作条只留一个入口 */
-      var prioDialogPair = React.useState(false); var prioDialog = prioDialogPair[0]; var setPrioDialog = prioDialogPair[1]
       /**
        * 看板日期筛选：{ since, until } 均为 YYYY-MM-DD（北京时间整天）；空串 = 不限。
        *
@@ -3184,7 +3193,7 @@ window.__ModuleLoader__.load({
         if (text !== '') {
           var n = Number(text)
           if (!Number.isInteger(n) || n < 0 || n > 999) {
-            setOrderNotice({ ok: false, text: '默认并发需为 0..999 的整数（0 = 不限），或留空跟随配置' })
+            setBoardNotice({ ok: false, text: '默认并发需为 0..999 的整数（0 = 不限），或留空跟随配置' })
             setDefConcDraft(null)
             return
           }
@@ -3193,16 +3202,16 @@ window.__ModuleLoader__.load({
         apiSend(API + '/settings', 'POST', { defaultConcurrency: payload })
           .then(function (r) {
             if (r && r.ok === false) {
-              setOrderNotice({ ok: false, text: '默认并发保存失败：' + String(r.error || '未知原因') })
+              setBoardNotice({ ok: false, text: '默认并发保存失败：' + String(r.error || '未知原因') })
               setDefConcDraft(null)
               return null
             }
-            setOrderNotice(null)
+            setBoardNotice(null)
             setDefConcDraft(null)
             return refreshMetrics()
           })
           .catch(function (e) {
-            setOrderNotice({ ok: false, text: '默认并发保存失败：' + String(e && e.message ? e.message : e) })
+            setBoardNotice({ ok: false, text: '默认并发保存失败：' + String(e && e.message ? e.message : e) })
             setDefConcDraft(null)
           })
       }
@@ -3218,25 +3227,6 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * 看板操作条上的批量恢复：只清当前分组（分组下拉选的那个）里的失败模型。
-       * 不带 body 的 /failed/reset 会清掉全天全部失败，跨了分组就是越权，所以这里
-       * 逐个模型调。
-       */
-      function restoreFailedInScope(rows) {
-        if (rows.length === 0) return
-        setOrderNotice({ ok: true, text: '正在恢复 ' + rows.length + ' 个模型的失败状态…' })
-        Promise.all(rows.map(function (r) {
-          return apiSend(API + '/failed/reset', 'POST', { provider: r.provider, model: r.model })
-        })).then(function () {
-          setOrderNotice({ ok: true, text: '已恢复 ' + rows.length + ' 个模型，立即重新参与路由' })
-          return refreshMetrics()
-        }).then(function () { return refreshStatus() })
-          .catch(function (e) {
-            setOrderNotice({ ok: false, text: '恢复失败：' + String(e && e.message ? e.message : e) })
-          })
-      }
-
-      /**
        * 从路由移除：把这个模型从所在分组的模型清单里摘掉，分组里其余模型与
        * 它们的优先级都不动。与「禁用」的区别：禁用留着条目、只是不参与路由；
        * 移除连条目一起删，想加回来得从「模型」页签重新 ＋。
@@ -3247,25 +3237,25 @@ window.__ModuleLoader__.load({
        */
       function removeFromRouting(provider, model, groupId) {
         var g = routeGroups.find(function (x) { return x.id === groupId })
-        if (!g) { setOrderNotice({ ok: false, text: '分组信息已过期，刷新后再试' }); return }
+        if (!g) { setBoardNotice({ ok: false, text: '分组信息已过期，刷新后再试' }); return }
         var models = g.models || []
         // 按 providerSame 比对，不能按原文 ===：看板行上的 provider 是注册表 id
         // （ofm-trae），分组条目多半写裸 trae，原文相等会把「要点的那一行」过滤掉，
         // 于是 PUT 送上去的清单与原来一模一样，Host 看起来像成功、实际一条没删。
         var rest = models.filter(function (m) { return !(providerSame(m.provider, provider) && m.model === model) })
         if (rest.length === models.length) return
-        setOrderNotice({ ok: true, text: '正在把 ' + provider + '/' + model + ' 从「' + g.name + '」移除…' })
+        setBoardNotice({ ok: true, text: '正在把 ' + provider + '/' + model + ' 从「' + g.name + '」移除…' })
         apiSend(API + '/groups', 'PUT', { id: groupId, models: rest })
           .then(function (res) {
             if (res && res.ok) {
-              setOrderNotice({ ok: true, text: '已从「' + g.name + '」移除 ' + provider + '/' + model })
+              setBoardNotice({ ok: true, text: '已从「' + g.name + '」移除 ' + provider + '/' + model })
               return refreshMetrics()
             }
-            setOrderNotice({ ok: false, text: (res && res.error) || '移除失败' })
+            setBoardNotice({ ok: false, text: (res && res.error) || '移除失败' })
           })
           .then(function () { return refreshStatus() })
           .catch(function (e) {
-            setOrderNotice({ ok: false, text: '移除失败：' + String(e && e.message ? e.message : e) })
+            setBoardNotice({ ok: false, text: '移除失败：' + String(e && e.message ? e.message : e) })
           })
       }
 
@@ -3449,9 +3439,6 @@ window.__ModuleLoader__.load({
         return (read + write) / billedInput
       }
 
-      /** 某行是否有任何采样（决定它是否参与「按当前排序重设优先级」） */
-      function hasSamples(r) { return isNum(r.samples) && r.samples > 0 }
-
       /**
        * 这一行的错误详情：错误码 + 完整报错文案（悬停看）。
        *
@@ -3502,6 +3489,14 @@ window.__ModuleLoader__.load({
           && !(range.since === today && range.until === today)
         // 区间合计：把各行「区间内用量」加总，与每行 token 大字同口径，改日期即跟着变。
         var rangeTotals = rangeTokensTotal(rows)
+        // 区间请求次数：所选区间内所有模型的采样条数合计（与成功率的分母同口径，含失败与测速）。
+        var rangeRequestCount = rows.reduce(function (acc, r) {
+          return acc + (isNum(r.samples) ? r.samples : 0)
+        }, 0)
+        // 平均请求 token = 区间总 token ÷ 请求次数（没有 token 用量时无意义，画 —）。
+        var rangeAvgTokens = rangeTotals && rangeRequestCount > 0 ? rangeTotals.total / rangeRequestCount : null
+        // 平均每 B token 请求次数 = 请求次数 ÷ 区间总 token（十亿）：每 10 亿 token 对应多少次请求。
+        var rangeReqPerBToken = rangeTotals && rangeTotals.total > 0 ? rangeRequestCount / (rangeTotals.total / 1e9) : null
         // 实时总并发：把各行当前正在进行的请求数（inflight）加总。它是采样时刻的
         // 现场快照，与日期筛选无关、跟着在跑请求实时涨落，所以不跟区间合计一起隐藏
         // ——一条 usage 都没报时区间合计整块不画，实时并发仍要能看。
@@ -3509,12 +3504,10 @@ window.__ModuleLoader__.load({
           return acc + (Number(r.inflight) || 0)
         }, 0)
 
-        // ---- 「按当前排序重设优先级」与「一键测速」共用的一份目标清单 ----
+        // ---- 「一键测速」的目标清单 ----
         //
-        // 看板一次展示所有分组，而优先级是分组内的属性：重设必须落到某一个分组上。
-        // 由上面的分组下拉选择；缺省取排序后第一行所属分组（最常见的用法：看板里
-        // 就一个分组）。samplesOf 决定「有没有数据」——没有采样的模型被排除，
-        // 既不参与重排、也不重置它的优先级。
+        // 看板一次展示所有分组，而一键测速与分组下拉都作用于某一个分组：缺省取
+        // 排序后第一行所属分组（最常见的用法：看板里就一个分组）。
         var groupOptions = []
         var seenGroup = {}
         sorted.forEach(function (it) {
@@ -3527,8 +3520,8 @@ window.__ModuleLoader__.load({
           })
         })
         /**
-         * 这一行是否属于某个分组。跨分组的一行会同时算进每个它所属分组的目标清单，
-         * 否则「重设优先级 / 一键测速 / 批量恢复」会漏掉共享到别的分组里的模型。
+         * 这一行是否属于某个分组。跨分组的一行会同时算进每个它所属分组的清单，
+         * 否则「一键测速」会漏掉共享到别的分组里的模型。
          */
         function rowInGroup(it, gid) {
           if (!gid) return false
@@ -3538,106 +3531,14 @@ window.__ModuleLoader__.load({
           }
           return false
         }
-        var effOrderGroupId = orderGroupId || (groupOptions.length > 0 ? groupOptions[0].id : '')
-        /**
-         * 有采样、属于目标分组、且没被手动禁用的行：按当前排序的先后顺序。
-         *
-         * 还要求这一行在**该分组的条目清单里真的存在**（groupEntryIn 能找到）：
-         * /metrics 行由「分组目录」摊出来，正常必然能找到；但分组刚被别处改过、
-         * 而看板还拿着旧响应时，界面会列出一行、Host 却认为它不属于这个组。
-         * 用它过滤后，按钮的可点状态、提示里的数字与请求里的清单三者一致。
-         */
-        var orderTargets = sorted.filter(function (it) {
-          if (!rowInGroup(it, effOrderGroupId)) return false
-          if (!hasSamples(it.row) || it.row.disabled === true) return false
-          // 分组目录还没到（status 首次加载）时不拿它做判据，否则按钮会白闪一下
-          // 「无带数据模型」；清单本身仍会在 applyReorderPriority 里按条目现取。
-          if (routeGroups.length === 0) return true
-          return groupEntryIn(routeGroups, effOrderGroupId, it.row.provider, it.row.model) !== null
-        })
+        var effSpeedGroupId = speedGroupId || (groupOptions.length > 0 ? groupOptions[0].id : '')
         // 测速目标：同样只测有数据之外也要测——「一键测速」的价值恰恰在于给
         // 还没采样的模型补数据，所以这里不按 samples 过滤，只排除已禁用的。
         // 送行上的 provider（可能是注册表 id）：Host 的 probeModel 会用
         // liveProviderIdOf 解析成实际路由，注册表 id 与裸名都能落到同一条。
         var speedTargets = sorted.filter(function (it) {
-          return rowInGroup(it, effOrderGroupId) && it.row.disabled !== true
+          return rowInGroup(it, effSpeedGroupId) && it.row.disabled !== true
         }).map(function (it) { return it.row })
-        // 当前分组里当日失败的行：操作条上的批量「恢复」只清这些模型。
-        // 不带 body 的 /failed/reset 会清掉全天全部失败，跨了分组就是越权。
-        // 失败记录按裸 id 合计（Host 的 failKey），所以跨分组的一行在每个它所属
-        // 的分组里都算「本组失败」——恢复一个就等于恢复这条渠道全部失败记录，
-        // 这也正是 Host 按 providerEquals 清的行为，界面不该假装能只清一半。
-        var failedInScope = sorted.filter(function (it) {
-          return rowInGroup(it, effOrderGroupId) && it.row.failed === true
-        }).map(function (it) { return it.row })
-
-        /**
-         * 重设优先级的请求清单：把目标行换成**当前分组条目里的原文**。
-         *
-         * Host 用 group.models 里的 `provider/model` 精确匹配 order（见
-         * /groups/reorder-priority 的 byKey），而 /metrics 行的 provider 是注册表 id
-         * （门面之后是 ofm-trae），分组条目多半写裸 trae——直接送行上的 provider
-         * 一条都匹配不上，Host 会回 400「order 里没有任何属于该分组的模型」。
-         * 所以这里按当前选中分组逐行取条目原文，取不到的行不送（它不在这个组里）。
-         */
-        function reorderPayloadFor(gid) {
-          var out = []
-          var seen = {}
-          orderTargets.forEach(function (it) {
-            // orderTargets 已经要求「本组里能找到条目」，这里只取原文并去重：
-            // 同一分组里重复登记的同一条（历史数据）只送一次，否则 Host 那边的
-            // 序号会被自己顶成两位数。
-            var entry = groupEntryIn(routeGroups, gid, it.row.provider, it.row.model)
-            if (!entry) return
-            var k = keyOf(entry.provider, entry.model)
-            if (seen[k]) return
-            seen[k] = true
-            out.push({ provider: entry.provider, model: entry.model })
-          })
-          return out
-        }
-
-        /**
-         * 按当前排序重设优先级：把 orderTargets 的先后顺序写回 priority。
-         * 起始序号由弹窗给，缺省 1；Host 侧再校验一次（1..999）。
-         * 返回 false = 本地校验未过（回执已写进 orderNotice，弹窗保持打开）；
-         * 返回 true = 请求已发出，结果异步回到 orderNotice。
-         */
-        function applyReorderPriority() {
-          var start = parseInt(String(orderStart).trim(), 10)
-          if (!isFinite(start) || start < 1 || start > 999) {
-            setOrderNotice({ ok: false, text: '起始序号需为 1..999 的整数' })
-            return false
-          }
-          if (!effOrderGroupId) { setOrderNotice({ ok: false, text: '先选一个分组' }); return false }
-          if (orderTargets.length === 0) {
-            setOrderNotice({ ok: false, text: '当前分组里没有带采样的模型，无法按排序重设' })
-            return false
-          }
-          // 只送这个分组里确实有条目的行：跨分组的一行在别的组里也有一份，
-          // 但这次只重排当前组。提示里的数字也用这份清单，与实际 applied 对得上。
-          var order = reorderPayloadFor(effOrderGroupId)
-          if (order.length === 0) {
-            setOrderNotice({ ok: false, text: '当前分组里没有带采样的模型，无法按排序重设' })
-            return false
-          }
-          setOrderNotice({ ok: true, text: '正在重设 ' + order.length + ' 个模型的优先级…' })
-          apiSend(API + '/groups/reorder-priority', 'POST', {
-            groupId: effOrderGroupId,
-            start: start,
-            order: order,
-          }).then(function (res) {
-            if (res && res.ok) {
-              setOrderNotice({ ok: true, text: '已按当前排序重设 ' + res.applied + ' 个模型的优先级（' + res.start + ' 起）' })
-              return refreshMetrics()
-            }
-            setOrderNotice({ ok: false, text: (res && res.error) || '重设失败' })
-          }).catch(function (e) {
-            setOrderNotice({ ok: false, text: '重设失败：' + String(e && e.message ? e.message : e) })
-          })
-          // 校验通过、请求已发出：调用方（弹窗）据此关闭；异步结果仍走 orderNotice。
-          return true
-        }
 
         /**
          * 发起一次测速。`rows` 可以是一整组，也可以只是看板上的某一行——
@@ -3650,7 +3551,7 @@ window.__ModuleLoader__.load({
          */
         function launchSpeedTest(rows) {
           if (rows.length === 0) {
-            setOrderNotice({ ok: false, text: '没有可测速的模型（都被禁用了？）' })
+            setBoardNotice({ ok: false, text: '没有可测速的模型（都被禁用了？）' })
             return
           }
           setSpeedScope(rows.map(function (r) { return keyOf(r.provider, r.model) }))
@@ -3676,23 +3577,23 @@ window.__ModuleLoader__.load({
                 setSpeedScope([])
               }
               setSpeedTest(res)
-              setOrderNotice({ ok: false, text: (res.error || '测速正在进行中') + '（已在显示那次任务的进度）' })
+              setBoardNotice({ ok: false, text: (res.error || '测速正在进行中') + '（已在显示那次任务的进度）' })
               return
             }
             if (res) setSpeedTest(res)
             if (!res || res.ok === false) {
-              setOrderNotice({ ok: false, text: (res && res.error) || '测速启动失败' })
+              setBoardNotice({ ok: false, text: (res && res.error) || '测速启动失败' })
             }
           }).catch(function (e) {
             setSpeedTest(null)
-            setOrderNotice({ ok: false, text: '测速启动失败：' + String(e && e.message ? e.message : e) })
+            setBoardNotice({ ok: false, text: '测速启动失败：' + String(e && e.message ? e.message : e) })
           })
         }
 
         /** 一键测速：目标分组里所有未禁用的模型 */
         function startSpeedTest() {
           if (speedTargets.length === 0) {
-            setOrderNotice({ ok: false, text: '当前分组里没有可测速的模型（都被禁用了？）' })
+            setBoardNotice({ ok: false, text: '当前分组里没有可测速的模型（都被禁用了？）' })
             return
           }
           launchSpeedTest(speedTargets)
@@ -3780,78 +3681,7 @@ window.__ModuleLoader__.load({
             on && e('span', { style: S.metricsSortMark }, sort.dir === 'desc' ? '▼' : '▲'))
         }
 
-        /**
-         * 优先级设置弹窗：把「起始优先级 + 按当前排序重设」收进一层。
-         *
-         * 操作条只留一个入口按钮，参数在弹窗里改。分组仍由操作条那个 select 决定
-         * （一键测速、恢复失败也用它），弹窗里只读展示，避免两处各改一份。
-         * 校验失败时 applyReorderPriority 返回 false，弹窗保持打开，回执就地显示。
-         */
-        function priorityModal() {
-          var curGroupName = '—'
-          for (var gi = 0; gi < groupOptions.length; gi++) {
-            if (groupOptions[gi].id === effOrderGroupId) { curGroupName = groupOptions[gi].name; break }
-          }
-          var canApply = orderTargets.length > 0
-          var apply = function () {
-            if (applyReorderPriority() !== false) setPrioDialog(false)
-          }
-          var panel = e('div', {
-            style: S.modalBg,
-            // 点遮罩空白处关闭；点弹窗本体不关（只有 currentTarget 是遮罩）
-            onClick: function (ev) { if (ev.target === ev.currentTarget) setPrioDialog(false) },
-            // Esc 关闭：焦点在起始序号输入框里，按键会冒泡到这里
-            onKeyDown: function (ev) { if (ev.key === 'Escape') setPrioDialog(false) },
-          },
-            e('div', { style: Object.assign({}, S.modal, { maxWidth: '420px' }) },
-              e('div', { style: { fontSize: '13px', fontWeight: 600, marginBottom: '2px' } }, '优先级设置'),
-              e('div', { style: { fontSize: '11px', opacity: .55, marginBottom: '12px' } },
-                '当前分组：' + curGroupName + '（在操作条左侧切换）'),
-              e('div', { style: { fontSize: '11px', opacity: .7, marginBottom: '4px' } }, '起始优先级'),
-              e('input', {
-                type: 'number', min: 1, max: 999, step: 1,
-                style: Object.assign({}, S.input, { width: '96px' }),
-                value: orderStart,
-                autoFocus: true,
-                title: '1..999；当前排序里有采样的模型从它开始依次占用',
-                onChange: function (ev) { setOrderStart(ev.target.value) },
-                onKeyDown: function (ev) {
-                  if (ev.key === 'Enter' && canApply) apply()
-                },
-              }),
-              e('div', { style: { fontSize: '11px', opacity: .6, lineHeight: 1.7, marginTop: '10px' } },
-                '按看板当前的排序，把当前分组里带采样的模型从起始序号起依次加一。'
-                + (canApply
-                  ? '这次会重排 ' + orderTargets.length + ' 个模型；'
-                  : '当前分组里没有带采样的模型，先跑一次会话或点「一键测速」。')
-                + '跨分组的同一模型在别的分组里保持原优先级。'),
-              orderNotice && e('div', {
-                style: {
-                  fontSize: '11px', marginTop: '10px', lineHeight: 1.6,
-                  color: orderNotice.ok
-                    ? 'var(--dsw-alias-label-secondary)'
-                    : 'var(--dsw-alias-state-warn-label)',
-                },
-              }, orderNotice.text),
-              e('div', { style: S.foot },
-                e('button', {
-                  style: S.btn,
-                  onClick: function () { setPrioDialog(false) },
-                }, '关闭'),
-                e('button', {
-                  style: Object.assign({}, S.btnPrimary, canApply ? {} : { opacity: .5, cursor: 'not-allowed' }),
-                  disabled: !canApply,
-                  title: canApply
-                    ? '把 ' + orderTargets.length + ' 个模型的优先级从 ' + (orderStart || '1') + ' 起依次重排'
-                    : '当前分组里没有带采样的模型',
-                  onClick: apply,
-                }, '按当前排序重设'))))
-          return createPortal(panel, document.body)
-        }
-
         return e('div', { style: S.pane },
-          // 优先级设置弹窗：portal 到 body，放在 pane 根节点下不占布局
-          prioDialog && priorityModal(),
           e('div', { style: S.metricsHead },
             e('span', { style: { fontSize: '12px', fontWeight: 600 } }, '数据看板'),
             // 默认并发：直接在这里改（存 Host 的 settings.json，所有没单独设上限的
@@ -3940,6 +3770,9 @@ window.__ModuleLoader__.load({
             + 'token = 所选区间内该模型的输入/输出/缓存用量合计（只统计适配器报了 usage 的调用），'
             + '副行是这段时间的缓存命中率 =（缓存命中 + 缓存写入）÷（输入 + 缓存命中 + 缓存写入）；'
             + '操作条右侧的「区间总 token」是当前区间内所有模型的合计，口径与每行大字一致；'
+            + '「区间请求次数」是所选区间内全部模型的采样条数之和（与成功率的分母同口径，含失败与测速）；'
+            + '「平均请求 token」= 区间总 token ÷ 区间请求次数；'
+            + '「平均每 B token 请求次数」= 区间请求次数 ÷ 区间总 token（十亿），即每 10 亿 token 对应的请求次数；'
             + '操作条右侧「一键测速」左边的「实时总并发」是采样时刻所有模型正在进行的请求数之和，与日期筛选无关、跟着请求实时涨落；'
             + '并发 = 正在进行的请求 / 生效上限（模型自己的上限直接在「并发」列改，按模型持久化、对所有分组统一生效；'
             + '没单独设上限的模型跟随标题栏的「默认并发」，那里改一次就全表生效；达到上限时立刻换组内其它模型，不排队）。'),
@@ -3961,42 +3794,45 @@ window.__ModuleLoader__.load({
           metrics === null && e('div', { style: S.hint }, '正在读取采样数据…'),
           metrics !== null && rows.length === 0 && e('div', { style: S.hint }, '分组里还没有模型。'),
 
-          // 操作条：把「看着这个顺序顺眼，就照它排路由」和「这些模型现在到底通不通」
-          // 两件看板上最常用的动作放在表格正上方，不用再翻分组页签。
+          // 操作条：把「这些模型现在到底通不通」的常用动作放在表格正上方，
+          // 不用再翻分组页签；左侧给出所选区间的区间请求次数、平均请求 token 与平均每 B token 请求次数。
           rows.length > 0 && e('div', { style: S.metricsActions },
             e('span', { style: { fontSize: '11px', opacity: .6, flexShrink: 0 } }, '分组'),
             groupOptions.length > 1
               ? e('select', {
                 style: S.metricsDate,
-                value: effOrderGroupId,
-                title: '重设优先级、一键测速与批量恢复都作用于这个分组',
-                onChange: function (ev) { setOrderGroupId(ev.target.value) },
+                value: effSpeedGroupId,
+                title: '一键测速作用于这个分组',
+                onChange: function (ev) { setSpeedGroupId(ev.target.value) },
               }, groupOptions.map(function (g) {
                 return e('option', { key: g.id, value: g.id }, g.name)
               }))
               : e('span', { style: { fontSize: '11px', opacity: .8 } },
                 groupOptions.length === 1 ? groupOptions[0].name : '—'),
             e('span', { style: { opacity: .3, fontSize: '11px' } }, '|'),
-            e('button', {
-              style: S.btn,
-              title: '打开优先级设置：选择起始序号，把当前排序里的模型按顺序重排'
-                + (orderTargets.length > 0
-                  ? '（当前 ' + orderTargets.length + ' 个有数据）'
-                  : '（当前分组没有带采样的模型）'),
-              // 打开时清掉上一条回执，免得弹窗里先显示「正在重设…」这类旧状态
-              onClick: function () { setOrderNotice(null); setPrioDialog(true) },
-            }, '优先级设置'),
-            e('span', { style: { opacity: .3, fontSize: '11px' } }, '|'),
-            e('button', {
-              style: S.btn,
-              disabled: failedInScope.length === 0,
-              title: failedInScope.length === 0
-                ? '当前分组里没有当日失败的模型'
-                : '把当前分组里 ' + failedInScope.length + ' 个当日失败的模型立即恢复参与路由'
-                  + '（逐个清除，只清这些模型）。失败记录按渠道裸 id 记，'
-                  + '所以跨分组的同一模型恢复一次即在所有分组里同时恢复',
-              onClick: function () { restoreFailedInScope(failedInScope) },
-            }, failedInScope.length > 0 ? '恢复本组失败 (' + failedInScope.length + ')' : '本组无失败'),
+            e('span', {
+              style: S.metricsLiveConc,
+              title: '区间请求次数：所选区间内全部模型的采样条数之和（含失败与测速），\n'
+                + '与成功率的分母同口径，跟着日期筛选走。',
+            },
+              e('span', { style: S.metricsRangeTotalLabel }, '区间请求次数'),
+              e('span', { style: S.metricsRangeTotalNum }, String(rangeRequestCount))),
+            e('span', {
+              style: S.metricsLiveConc,
+              title: '平均请求 token = 区间总 token ÷ 区间请求次数（每次请求平均消耗的 token）。\n'
+                + '区间总 token ' + (rangeTotals ? fmtTokens(rangeTotals.total) : '—')
+                + ' ÷ 区间请求次数 ' + rangeRequestCount + '。',
+            },
+              e('span', { style: S.metricsRangeTotalLabel }, '平均请求 token'),
+              e('span', { style: S.metricsRangeTotalNum }, fmtAvgTokens(rangeAvgTokens))),
+            e('span', {
+              style: S.metricsLiveConc,
+              title: '平均每 B token 请求次数 = 区间请求次数 ÷ 区间总 token（十亿）。\n'
+                + '每 10 亿 token 对应的请求次数；区间请求次数 ' + rangeRequestCount
+                + ' ÷ 区间总 token ' + (rangeTotals ? fmtTokens(rangeTotals.total) : '—') + '。',
+            },
+              e('span', { style: S.metricsRangeTotalLabel }, '平均每 B token 请求次数'),
+              e('span', { style: S.metricsRangeTotalNum }, fmtReqPerBToken(rangeReqPerBToken))),
             e('span', { style: { marginLeft: 'auto', display: 'flex', gap: '4px', alignItems: 'center' } },
               speedTest && speedTest.running && e('span', { style: { fontSize: '11px', opacity: .7 } },
                 '测速中 ' + (speedTest.done || 0) + '/' + (speedTest.total || 0)),
@@ -4034,12 +3870,12 @@ window.__ModuleLoader__.load({
                 title: '对当前分组里未禁用的模型各发一次最小请求，实测首字延迟与输出速度（结果同时进入采样）',
                 onClick: startSpeedTest,
               }, speedTest && speedTest.running ? '测速进行中…' : '一键测速'))),
-          orderNotice && e('div', {
+          boardNotice && e('div', {
             style: {
               fontSize: '11px', padding: '0 2px 6px',
-              color: orderNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)',
+              color: boardNotice.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)',
             },
-          }, orderNotice.text),
+          }, boardNotice.text),
           // 并发上限保存失败（400 / 网络错）：必须说出来。旧版把它吞掉，输入框照旧
           // 显示用户敲的数，看着像存上了，实际配置一个字节都没写。
           concNotice && e('div', {
